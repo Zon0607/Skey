@@ -1,13 +1,23 @@
 /*
- * SKey Pro v2.0.3
+ * SKey Pro v2.0.4
  * -------------------------------------------------------------------
- * [v2.0.3 修復清單]
- * F1. 時間校正加入timezone offset，對應手機地區
- * F2. PIN顯示邏輯修正：確保所有輸入路徑都更新pinLastCharTime
- * F3. System Menu改為捲動式（前後各一項），亮度/震度改<N>數字顯示
- *     K1=加 K2=減，K4取消固定在底部不被遮蓋，右側保留指示點
- * F4. 網頁帳號排序改回上下按鈕（/moveup /movedown），
- *     按後location.reload()即時反映
+ * [v2.0.4 安全升級]
+ * S1.  PIN 改存 SHA-256(salt+PIN)，明文不落地
+ * S2.  /set_time 加 Session 驗證與時間戳範圍檢查
+ * S3.  AES 主密鑰移至 NVS（比 LittleFS 更難提取）
+ * S4.  四層防護：PIN/RC 失敗計數持久化，遞增鎖定時間
+ *      PIN 20次後永久鎖定，RC 50次後待確認清除
+ *      millis()溢出安全寫法：(int32_t)(lockUntil - now) > 0
+ *      NVS寫入節流：跨階時才寫（4→5/9→10/14→15/19→20/49→50）
+ * S5.  HMAC-SHA256 完整性驗證，HKDF衍生獨立AES/HMAC子金鑰
+ *      格式v2：0x02+IV+密文+HMAC，向下相容v1
+ *      開機自動升級vault.json至v2格式
+ * S6.  Web改PIN需先驗證舊PIN，pinChangeSession獨立5分鐘過期
+ * S7.  CSRF防護（session衍生token），/del改POST
+ *      Cookie加SameSite=Strict
+ * S8.  XSS Escape補完整（&優先處理）
+ * S9.  TOTP Secret格式驗證（Base32字元集）
+ * S10. Serial條件編譯（DEBUG_MODE）
  * -------------------------------------------------------------------
  */
 
@@ -29,7 +39,10 @@
 #include "mbedtls/aes.h"
 #include "mbedtls/base64.h"
 #include "mbedtls/sha256.h"
+#include "mbedtls/md.h"
+#include "mbedtls/hkdf.h"
 #include "esp_random.h"
+#include <Preferences.h>
 
 // ============================================================
 // 硬體引腳
@@ -40,34 +53,48 @@
 #define PIN_K2        16
 #define PIN_K3        17
 #define PIN_K4        18
-#define PIN_MOTOR     4
+#define PIN_MOTOR     13
 #define PIN_RGB_LED   48
 
 // ============================================================
 // 系統常數
 // ============================================================
-#define LONG_PRESS_MS         600
-#define COMBO_DETECT_MS       50
-#define PIN_TIMEOUT_MS        30000
-#define KBD_CHAR_DELAY_MS     8
-#define KBD_TAB_DELAY_MS      1000
-#define KBD_ENTER_DELAY_MS    4000
-#define MAX_PIN_FAIL          5
-#define PIN_LOCK_MS           60000
-#define MAX_ACCOUNTS          50
-#define INDICATOR_MAX         12
-#define INDICATOR_X           122
-#define INDICATOR_Y0          12
-#define INDICATOR_DY          4
-#define BRIGHT_LEVELS         5
-#define RECOVERY_LEN          12
-#define PIN_CHAR_SHOW_MS      3000
-#define FILL_DONE_MS          1500
-#define WEB_CONNECTED_MS      2000  // B5: 網頁連線提示顯示時間
-#define CONFIG_OLED_INTERVAL  500   // N1: Config模式OLED更新間隔(ms)
+#define LONG_PRESS_MS           600
+#define COMBO_DETECT_MS         50
+#define PIN_TIMEOUT_MS          30000
+#define KBD_CHAR_DELAY_MS       10
+#define KBD_TAB_DELAY_MS        1000
+#define KBD_ENTER_DELAY_MS      4000
+#define MAX_PIN_FAIL_PERM       20      // S4: 永久鎖定閾值
+#define MAX_RC_FAIL_WIPE        50      // S4: RC失敗清除閾值
+#define MAX_ACCOUNTS            50
+#define INDICATOR_MAX           12
+#define INDICATOR_X             122
+#define INDICATOR_Y0            12
+#define INDICATOR_DY            4
+#define BRIGHT_LEVELS           5
+#define RECOVERY_LEN            12
+#define PIN_CHAR_SHOW_MS        3000
+#define FILL_DONE_MS            1500
+#define WEB_CONNECTED_MS        2000
+#define CONFIG_OLED_INTERVAL    500
+#define PIN_CHANGE_SESS_MS      (5UL * 60UL * 1000UL)  // S6: 改PIN session 5分鐘
+
+// S4: 跨階閾值陣列（寫NVS的時機）
+static const int PIN_SAVE_THRESHOLDS[]  = {5, 10, 15, 20};
+static const int RC_SAVE_THRESHOLDS[]   = {5, 10, 15, 20, 50};
 
 static const uint8_t  BRIGHT_TABLE[BRIGHT_LEVELS] = {51, 102, 153, 204, 255};
 static const uint16_t MOTOR_TABLE[BRIGHT_LEVELS]  = {20, 40, 70, 110, 160};
+
+// S10: Serial 條件編譯
+#ifdef DEBUG_MODE
+  #define DBG_BEGIN()  Serial.begin(921600)
+  #define DBG_PRINT(x) Serial.print(x)
+#else
+  #define DBG_BEGIN()
+  #define DBG_PRINT(x)
+#endif
 
 // ============================================================
 // 型別定義
@@ -96,7 +123,9 @@ enum SystemMode {
   MODE_SET_PIN_CONF,
   MODE_RECOVERY_INPUT,
   MODE_CONFIG,
-  MODE_WEB_CONNECTED,   // B5: 網頁連線提示
+  MODE_WEB_CONNECTED,
+  MODE_PIN_LOCKED,     // S4: PIN 20次永久鎖定
+  MODE_RC_WIPE,        // S4: RC 50次待確認清除
 };
 
 enum FillMode {
@@ -108,9 +137,11 @@ enum FillMode {
 
 struct Account { String lb, sc, un, pw; };
 
+// S1: PIN 改存 Hash+Salt
 struct SystemConfig {
   bool    isInitialized;
-  char    masterPin[PIN_LEN + 1];
+  char    masterPin[65];   // SHA-256 hex
+  char    pinSalt[17];     // 16字元隨機 salt
   char    recoveryHash[65];
   uint8_t brightness;
   uint8_t vibration;
@@ -147,19 +178,32 @@ char          pinNewBuf[PIN_LEN + 1] = {0};
 unsigned long pinInputStart          = 0;
 unsigned long pinLastCharTime        = 0;
 
-// 失敗計數
-int           pinFailCount  = 0;
-unsigned long pinLockUntil  = 0;
+// S4: 失敗計數（持久化至 NVS）
+int           pinFailCount   = 0;
+unsigned long pinLockUntil   = 0;
+bool          pinLocked      = false;   // PIN 20次永久鎖定
+uint32_t      pinLockEndEpoch = 0;      // RTC epoch，reset 後仍維持鎖定
+int           rcFailCount    = 0;
+unsigned long rcLockUntil    = 0;
+bool          rcWipePending  = false;   // RC 50次待確認清除
+uint32_t      rcLockEndEpoch = 0;       // RTC epoch，reset 後仍維持鎖定
+
+// Web 端失敗計數（不寫 NVS，重開機歸零）
+static int           webPinFailCount  = 0;
+static unsigned long webPinLockUntil  = 0;
+
+// S6: 改PIN session
+static char          pinChangeSession[17]  = {0};
+static unsigned long pinChangeSessExpiry   = 0;
 
 // 填入選單
 int fillMenuSel = 0;
 const int FILL_MENU_COUNT = 4;
 
-// 設定選單 (N5: 共5項)
-int  sysMenuSel     = 0;
-bool sysMenuEditing = false;
+// 設定選單
+int     sysMenuSel      = 0;
+bool    sysMenuEditing  = false;
 uint8_t sysEditBackupVal = 0;
-// 0=Brightness, 1=Vibration, 2=Recovery Code, 3=Reset PIN, 4=Factory Reset
 const int SYS_MENU_COUNT = 5;
 
 // 填入完成提示
@@ -175,11 +219,13 @@ int           rcBufIdx = 0;
 static String s_recoveryCode = "";
 static bool   s_rcShown      = false;
 
-// N1: Config模式OLED更新計時
-unsigned long lastOledUpdate = 0;
-
-// B5: 網頁連線提示計時
+// Config 模式
+unsigned long lastOledUpdate   = 0;
 unsigned long webConnectedTime = 0;
+
+// S5: 衍生子金鑰
+uint8_t aesKey[32];
+uint8_t hmacKey[32];
 
 // ============================================================
 // 工具：Fatal Error
@@ -194,8 +240,35 @@ void showFatalError(const char* msg) {
   while (true) delay(1000);
 }
 
+// S4: 遞增鎖定時間（溢出安全）
+unsigned long getLockMs(int failCount) {
+  if (failCount < 5)   return 0;
+  if (failCount <= 10) return 1UL  * 60UL * 1000UL;
+  if (failCount <= 15) return 10UL * 60UL * 1000UL;
+  if (failCount <= 20) return 60UL * 60UL * 1000UL;
+  return                      24UL * 60UL * 60UL * 1000UL;
+}
+
+// S4: 判斷是否跨越寫入閾值
+bool crossedPinThreshold(int count) {
+  for (int t : PIN_SAVE_THRESHOLDS) if (count == t) return true;
+  return false;
+}
+bool crossedRcThreshold(int count) {
+  for (int t : RC_SAVE_THRESHOLDS) if (count == t) return true;
+  return false;
+}
+
+bool isLockActive(unsigned long lockUntil, unsigned long now) {
+  return lockUntil != 0 && (int32_t)(lockUntil - now) > 0;
+}
+
+uint32_t rtcEpochNow() {
+  return rtc.now().unixtime();
+}
+
 // ============================================================
-// 1. 加密 (AES-256-CBC)
+// 1. 加密工具
 // ============================================================
 String base64Encode(const uint8_t* data, size_t len) {
   size_t outLen = 0;
@@ -219,25 +292,56 @@ bool base64Decode(const String& in, uint8_t** outBuf, size_t* outLen) {
   return true;
 }
 
+// S5: HMAC 計算
+void computeHMAC(const uint8_t* data, size_t len, uint8_t* out) {
+  mbedtls_md_context_t ctx;
+  mbedtls_md_init(&ctx);
+  mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
+  mbedtls_md_hmac_starts(&ctx, hmacKey, 32);
+  mbedtls_md_hmac_update(&ctx, data, len);
+  mbedtls_md_hmac_finish(&ctx, out);
+  mbedtls_md_free(&ctx);
+}
+
+// S5: v2 加密（0x02 + IV + 密文 + HMAC）
 String encryptCBC(const String& pt, const uint8_t* key) {
   if (pt.isEmpty()) return "";
   uint8_t iv[16]; esp_fill_random(iv, 16);
-  int pLen = pt.length(), pad = 16 - (pLen % 16), total = pLen + pad;
-  uint8_t* inB = (uint8_t*)malloc(total); if (!inB) return "";
+  int pLen = pt.length(), pad = 16 - (pLen % 16), cLen = pLen + pad;
+  uint8_t* inB = (uint8_t*)malloc(cLen); if (!inB) return "";
   memcpy(inB, pt.c_str(), pLen); memset(inB + pLen, pad, pad);
-  uint8_t* outB = (uint8_t*)malloc(total); if (!outB) { free(inB); return ""; }
+  uint8_t* cipherB = (uint8_t*)malloc(cLen); if (!cipherB) { free(inB); return ""; }
   mbedtls_aes_context aes; mbedtls_aes_init(&aes);
   mbedtls_aes_setkey_enc(&aes, key, 256);
   uint8_t ivCopy[16]; memcpy(ivCopy, iv, 16);
-  mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, total, ivCopy, inB, outB);
+  mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, cLen, ivCopy, inB, cipherB);
   mbedtls_aes_free(&aes); free(inB);
-  uint8_t* combined = (uint8_t*)malloc(16 + total); if (!combined) { free(outB); return ""; }
-  memcpy(combined, iv, 16); memcpy(combined + 16, outB, total); free(outB);
-  String r = base64Encode(combined, 16 + total); free(combined); return r;
+
+  // combined = 0x02 + IV(16) + ciphertext
+  int preHmacLen = 1 + 16 + cLen;
+  uint8_t* preHmac = (uint8_t*)malloc(preHmacLen);
+  if (!preHmac) { free(cipherB); return ""; }
+  preHmac[0] = 0x02;
+  memcpy(preHmac + 1, iv, 16);
+  memcpy(preHmac + 17, cipherB, cLen);
+  free(cipherB);
+
+  // HMAC
+  uint8_t hmac[32]; computeHMAC(preHmac, preHmacLen, hmac);
+
+  // final = preHmac + HMAC(32)
+  uint8_t* final_buf = (uint8_t*)malloc(preHmacLen + 32);
+  if (!final_buf) { free(preHmac); return ""; }
+  memcpy(final_buf, preHmac, preHmacLen);
+  memcpy(final_buf + preHmacLen, hmac, 32);
+  free(preHmac);
+
+  String r = base64Encode(final_buf, preHmacLen + 32);
+  free(final_buf); return r;
 }
 
-String decryptCBC(const String& cb64, const uint8_t* key) {
-  if (cb64.isEmpty()) return "";
+// S5: v1 向下相容解密（舊格式 IV+密文）
+String decryptV1(const String& cb64, const uint8_t* key) {
   uint8_t* combined = nullptr; size_t combinedLen = 0;
   if (!base64Decode(cb64, &combined, &combinedLen)) return "";
   if (combinedLen < 32) { free(combined); return ""; }
@@ -253,6 +357,52 @@ String decryptCBC(const String& cb64, const uint8_t* key) {
   if (pad < 1 || pad > 16) { free(plainB); return ""; }
   plainB[cLen - pad] = '\0';
   String r = String((char*)plainB); free(plainB); return r;
+}
+
+// S5: v2 解密（驗 HMAC + 完整 PKCS#7 驗證）
+String decryptV2(const String& cb64, const uint8_t* key) {
+  uint8_t* buf = nullptr; size_t bufLen = 0;
+  if (!base64Decode(cb64, &buf, &bufLen)) return "";
+  // 最小長度：0x02(1) + IV(16) + 1塊密文(16) + HMAC(32) = 65
+  if (bufLen < 65) { free(buf); return ""; }
+
+  int preHmacLen = bufLen - 32;
+  uint8_t* preHmac = buf;
+  uint8_t* storedHmac = buf + preHmacLen;
+
+  // 驗證 HMAC
+  uint8_t calcHmac[32]; computeHMAC(preHmac, preHmacLen, calcHmac);
+  if (memcmp(calcHmac, storedHmac, 32) != 0) { free(buf); return ""; }
+
+  // 解密
+  uint8_t iv[16]; memcpy(iv, buf + 1, 16);
+  int cLen = preHmacLen - 17;
+  if (cLen % 16 != 0) { free(buf); return ""; }
+  uint8_t* plainB = (uint8_t*)malloc(cLen + 1); if (!plainB) { free(buf); return ""; }
+  mbedtls_aes_context aes; mbedtls_aes_init(&aes);
+  mbedtls_aes_setkey_dec(&aes, key, 256);
+  mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, cLen, iv, buf + 17, plainB);
+  mbedtls_aes_free(&aes); free(buf);
+
+  // 完整 PKCS#7 驗證
+  int pad = plainB[cLen - 1];
+  if (pad < 1 || pad > 16) { free(plainB); return ""; }
+  for (int i = cLen - pad; i < cLen; i++) {
+    if (plainB[i] != (uint8_t)pad) { free(plainB); return ""; }
+  }
+  plainB[cLen - pad] = '\0';
+  String r = String((char*)plainB); free(plainB); return r;
+}
+
+// S5: 自動判斷版本解密
+String decryptCBC(const String& cb64, const uint8_t* key) {
+  if (cb64.isEmpty()) return "";
+  uint8_t* buf = nullptr; size_t bufLen = 0;
+  if (!base64Decode(cb64, &buf, &bufLen)) return "";
+  bool isV2 = (bufLen > 0 && buf[0] == 0x02);
+  free(buf);
+  if (isV2) return decryptV2(cb64, key);
+  return decryptV1(cb64, key);
 }
 
 String encrypt(const String& p) { return encryptCBC(p, deviceMasterKey); }
@@ -285,29 +435,180 @@ int b32Decode(String s, uint8_t* out, int maxLen) {
 }
 
 // ============================================================
-// 3. 設備密鑰
+// 3. S3: 設備密鑰移至 NVS，S5: HKDF 衍生子金鑰
 // ============================================================
+void hkdfSha256(const uint8_t* ikm, size_t ikmLen,
+                const uint8_t* info, size_t infoLen,
+                uint8_t* out, size_t outLen) {
+  uint8_t zeroSalt[32] = {0};
+  uint8_t prk[32];
+  mbedtls_md_context_t ctx;
+  const mbedtls_md_info_t* md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+
+  mbedtls_md_init(&ctx);
+  mbedtls_md_setup(&ctx, md, 1);
+  mbedtls_md_hmac_starts(&ctx, zeroSalt, sizeof(zeroSalt));
+  mbedtls_md_hmac_update(&ctx, ikm, ikmLen);
+  mbedtls_md_hmac_finish(&ctx, prk);
+  mbedtls_md_free(&ctx);
+
+  uint8_t block[32];
+  uint8_t counter = 1;
+  mbedtls_md_init(&ctx);
+  mbedtls_md_setup(&ctx, md, 1);
+  mbedtls_md_hmac_starts(&ctx, prk, sizeof(prk));
+  mbedtls_md_hmac_update(&ctx, info, infoLen);
+  mbedtls_md_hmac_update(&ctx, &counter, 1);
+  mbedtls_md_hmac_finish(&ctx, block);
+  mbedtls_md_free(&ctx);
+
+  memcpy(out, block, min(outLen, sizeof(block)));
+}
+
+void deriveKeys() {
+  hkdfSha256(deviceMasterKey, 32, (const uint8_t*)"AES", 3, aesKey, 32);
+  hkdfSha256(deviceMasterKey, 32, (const uint8_t*)"HMAC", 4, hmacKey, 32);
+}
+
 void initDeviceKey() {
-  const char* kp = "/device.key";
-  if (LittleFS.exists(kp)) {
-    File f = LittleFS.open(kp, "r");
-    if (f && f.size() == 32) { f.read(deviceMasterKey, 32); f.close(); return; }
-    if (f) f.close();
+  Preferences prefs;
+  prefs.begin("skey", false);
+  size_t len = prefs.getBytes("devkey", deviceMasterKey, 32);
+  if (len != 32) {
+    esp_fill_random(deviceMasterKey, 32);
+    prefs.putBytes("devkey", deviceMasterKey, 32);
   }
-  esp_fill_random(deviceMasterKey, 32);
-  File f = LittleFS.open(kp, "w");
-  if (!f) showFatalError("Key write failed");
-  f.write(deviceMasterKey, 32); f.close();
+  prefs.end();
+  // 移除舊的 LittleFS 密鑰檔（若存在）
+  if (LittleFS.exists("/device.key")) LittleFS.remove("/device.key");
+  deriveKeys();
 }
 
 // ============================================================
-// 4. 設定讀寫
+// 4. S1: PIN Hash, S4: NVS 失敗計數
+// ============================================================
+
+// S1: 設定新 PIN（生成 salt + 存 hash）
+void setNewPin(const char* newPin) {
+  const char* chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+  for (int i = 0; i < 16; i++)
+    cfg.pinSalt[i] = chars[esp_random() % 36];
+  cfg.pinSalt[16] = '\0';
+  String salted = String(cfg.pinSalt) + String(newPin);
+  strncpy(cfg.masterPin, sha256Hex(salted).c_str(), 64);
+  cfg.masterPin[64] = '\0';
+}
+
+// S1: 驗證 PIN
+bool verifyPin() {
+  String salted = String(cfg.pinSalt) + String(pinBuf);
+  return (sha256Hex(salted) == String(cfg.masterPin));
+}
+
+bool verifyPinString(String pin) {
+  pin.toUpperCase();
+  if (pin.length() != PIN_LEN) return false;
+  String salted = String(cfg.pinSalt) + pin;
+  return (sha256Hex(salted) == String(cfg.masterPin));
+}
+
+// S4: NVS 失敗計數讀寫
+void saveFailCounts() {
+  Preferences prefs;
+  prefs.begin("skey", false);
+  prefs.putInt("pinFail",    pinFailCount);
+  prefs.putBool("pinLocked", pinLocked);
+  prefs.putUInt("pinLockEnd", pinLockEndEpoch);
+  prefs.putInt("rcFail",     rcFailCount);
+  prefs.putUInt("rcLockEnd", rcLockEndEpoch);
+  prefs.putBool("rcWipe",    rcWipePending);
+  prefs.end();
+}
+
+void loadFailCounts() {
+  Preferences prefs;
+  prefs.begin("skey", true);
+  pinFailCount   = prefs.getInt("pinFail",    0);
+  pinLocked      = prefs.getBool("pinLocked", false);
+  pinLockEndEpoch = prefs.getUInt("pinLockEnd", 0);
+  rcFailCount    = prefs.getInt("rcFail",     0);
+  rcLockEndEpoch = prefs.getUInt("rcLockEnd", 0);
+  rcWipePending  = prefs.getBool("rcWipe",    false);
+  prefs.end();
+
+  uint32_t now = rtcEpochNow();
+  if (pinLockEndEpoch > now) {
+    pinLockUntil = millis() + (unsigned long)(pinLockEndEpoch - now) * 1000UL;
+  } else {
+    pinLockEndEpoch = 0;
+    pinLockUntil = 0;
+  }
+
+  if (rcLockEndEpoch > now) {
+    rcLockUntil = millis() + (unsigned long)(rcLockEndEpoch - now) * 1000UL;
+  } else {
+    rcLockEndEpoch = 0;
+    rcLockUntil = 0;
+  }
+}
+
+void setPinLock(unsigned long lockMs) {
+  if (lockMs == 0) return;
+  pinLockUntil = millis() + lockMs;
+  pinLockEndEpoch = rtcEpochNow() + (uint32_t)((lockMs + 999UL) / 1000UL);
+}
+
+void setRcLock(unsigned long lockMs) {
+  if (lockMs == 0) return;
+  rcLockUntil = millis() + lockMs;
+  rcLockEndEpoch = rtcEpochNow() + (uint32_t)((lockMs + 999UL) / 1000UL);
+}
+
+void notePinSuccess() {
+  pinFailCount = 0;
+  pinLocked = false;
+  pinLockUntil = 0;
+  pinLockEndEpoch = 0;
+  saveFailCounts();
+}
+
+void notePinFailure() {
+  pinFailCount++;
+  unsigned long lockMs = getLockMs(pinFailCount);
+  if (lockMs > 0) setPinLock(lockMs);
+  if (pinFailCount >= MAX_PIN_FAIL_PERM) pinLocked = true;
+  if (lockMs > 0 || crossedPinThreshold(pinFailCount) || pinLocked) saveFailCounts();
+}
+
+void noteRcSuccess() {
+  rcFailCount = 0;
+  rcLockUntil = 0;
+  rcLockEndEpoch = 0;
+  rcWipePending = false;
+  pinLocked = false;
+  pinFailCount = 0;
+  pinLockUntil = 0;
+  pinLockEndEpoch = 0;
+  saveFailCounts();
+}
+
+void noteRcFailure() {
+  rcFailCount++;
+  unsigned long lockMs = getLockMs(rcFailCount);
+  if (lockMs > 0) setRcLock(lockMs);
+  if (rcFailCount >= MAX_RC_FAIL_WIPE) rcWipePending = true;
+  if (lockMs > 0 || crossedRcThreshold(rcFailCount) || rcWipePending) saveFailCounts();
+}
+
+// ============================================================
+// 5. 設定讀寫
 // ============================================================
 void saveConfig() {
   File f = LittleFS.open("/config.json", "w"); if (!f) return;
   JsonDocument doc;
   doc["init"]   = cfg.isInitialized;
-  doc["pin"]    = String(cfg.masterPin);
+  doc["pin"]    = String(cfg.masterPin);   // 已是 hash
+  doc["salt"]   = String(cfg.pinSalt);
   doc["rHash"]  = String(cfg.recoveryHash);
   doc["bright"] = cfg.brightness;
   doc["vib"]    = cfg.vibration;
@@ -316,7 +617,8 @@ void saveConfig() {
 
 void loadConfig() {
   cfg.isInitialized = false;
-  strncpy(cfg.masterPin, "111A", PIN_LEN); cfg.masterPin[PIN_LEN] = '\0';
+  memset(cfg.masterPin,    0, sizeof(cfg.masterPin));
+  memset(cfg.pinSalt,      0, sizeof(cfg.pinSalt));
   memset(cfg.recoveryHash, 0, sizeof(cfg.recoveryHash));
   cfg.brightness = 2; cfg.vibration = 2;
   if (!LittleFS.exists("/config.json")) return;
@@ -324,13 +626,19 @@ void loadConfig() {
   JsonDocument doc;
   if (deserializeJson(doc, f) != DeserializationError::Ok) { f.close(); return; }
   cfg.isInitialized = doc["init"] | false;
-  String pin = doc["pin"] | "111A";
-  strncpy(cfg.masterPin, pin.c_str(), PIN_LEN); cfg.masterPin[PIN_LEN] = '\0';
-  String rh = doc["rHash"] | "";
-  strncpy(cfg.recoveryHash, rh.c_str(), 64); cfg.recoveryHash[64] = '\0';
+  String pin  = doc["pin"]   | "";
+  String salt = doc["salt"]  | "";
+  String rh   = doc["rHash"] | "";
+  strncpy(cfg.masterPin,    pin.c_str(),  64); cfg.masterPin[64]    = '\0';
+  strncpy(cfg.pinSalt,      salt.c_str(), 16); cfg.pinSalt[16]      = '\0';
+  strncpy(cfg.recoveryHash, rh.c_str(),   64); cfg.recoveryHash[64] = '\0';
   cfg.brightness = doc["bright"] | 2;
   cfg.vibration  = doc["vib"]    | 2;
   f.close();
+  if (cfg.isInitialized && pin.length() == PIN_LEN && salt.isEmpty()) {
+    setNewPin(pin.c_str());
+    saveConfig();
+  }
 }
 
 void applyBrightness() { u8g2.setContrast(BRIGHT_TABLE[cfg.brightness]); }
@@ -350,8 +658,10 @@ String generateRecoveryCode() {
 }
 
 // ============================================================
-// 5. 帳號讀寫
+// 6. 帳號讀寫（含 S5: v1→v2 自動升級）
 // ============================================================
+void saveAccounts();
+
 void loadAccounts() {
   accounts.clear();
   if (!LittleFS.exists("/vault.json")) return;
@@ -363,6 +673,23 @@ void loadAccounts() {
     accounts.push_back({o["lb"], o["sc"], o["un"], o["pw"]});
   }
   f.close();
+
+  // S5: 開機自動升級 v1 → v2
+  bool needUpgrade = false;
+  auto tryUpgrade = [&](String& field) {
+    if (field.isEmpty()) return;
+    uint8_t* buf = nullptr; size_t len = 0;
+    if (base64Decode(field, &buf, &len) && len > 0 && buf[0] != 0x02) {
+      String plain = decryptV1(field, aesKey);
+      if (!plain.isEmpty()) { field = encryptCBC(plain, aesKey); needUpgrade = true; }
+    }
+    if (buf) free(buf);
+  };
+  for (auto& a : accounts) {
+    tryUpgrade(a.lb); tryUpgrade(a.sc);
+    tryUpgrade(a.un); tryUpgrade(a.pw);
+  }
+  if (needUpgrade) saveAccounts();
 }
 
 void saveAccounts() {
@@ -450,7 +777,6 @@ void clearPinBuf() {
   pinLastCharTime = 0;
 }
 
-// F2: 統一字元輸入，確保 pinLastCharTime 一定被更新
 inline void pinBufAddChar(char c) {
   if (pinBufIdx < PIN_LEN) {
     pinBuf[pinBufIdx++] = c;
@@ -469,10 +795,7 @@ inline void pinBufDelChar() {
 bool isPinChar(uint8_t v) {
   return (v=='1'||v=='2'||v=='3'||v=='A'||v=='B'||v=='C');
 }
-
-bool verifyPin() {
-  return (strncmp(pinBuf, cfg.masterPin, PIN_LEN) == 0);
-}
+// verifyPin() 已在 S1 區段定義
 
 // ============================================================
 // 10. 繪圖工具
@@ -531,7 +854,7 @@ void drawPinInput(const char* title, bool showChars = false) {
   }
 
   if (pinFailCount > 0) {
-    char fbuf[20]; sprintf(fbuf, "Fail:%d/%d", pinFailCount, MAX_PIN_FAIL);
+    char fbuf[20]; sprintf(fbuf, "Fail:%d/%d", pinFailCount, MAX_PIN_FAIL_PERM);
     u8g2.setFont(u8g2_font_5x7_tf);
     u8g2.drawStr(36, 62, fbuf);
   }
@@ -781,7 +1104,12 @@ void drawRecoveryInput() {
   }
 
   u8g2.setFont(u8g2_font_5x7_tf);
-  u8g2.drawStr(2, 63, "1/2/3/A/B/C  DEL  K4:Back");
+  if (rcFailCount > 0) {
+    char fbuf[24]; sprintf(fbuf, "Fail:%d/%d", rcFailCount, MAX_RC_FAIL_WIPE);
+    u8g2.drawStr(2, 63, fbuf);
+  } else {
+    u8g2.drawStr(2, 63, "1/2/3/A/B/C  DEL K4");
+  }
 }
 
 // ============================================================
@@ -805,6 +1133,49 @@ bool checkSession() {
   if (millis() > webSessionExpiry) { webSessionValid = false; return false; }
   String cookie = server.header("Cookie");
   return cookie.indexOf(String("sk=") + webSessionToken) >= 0;
+}
+
+String getCsrfToken() {
+  return sha256Hex(String(webSessionToken) + "csrf").substring(0, 16);
+}
+
+bool checkCsrf() {
+  return checkSession() && server.arg("_csrf") == getCsrfToken();
+}
+
+String escHtml(String s) {
+  s.replace("&",  "&amp;");
+  s.replace("<",  "&lt;");
+  s.replace(">",  "&gt;");
+  s.replace("\"", "&quot;");
+  s.replace("'",  "&#39;");
+  return s;
+}
+
+bool isValidTotpSecret(String s) {
+  s.trim();
+  if (s.isEmpty()) return true;
+  s.toUpperCase();
+  for (int i = 0; i < (int)s.length(); i++) {
+    char c = s[i];
+    if (c == ' ' || c == '-' || c == '\t' || c == '\r' || c == '\n') continue;
+    if (!((c >= 'A' && c <= 'Z') || (c >= '2' && c <= '7') || c == '=')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+String normalizeTotpSecret(String s) {
+  s.trim();
+  s.toUpperCase();
+  String out = "";
+  for (int i = 0; i < (int)s.length(); i++) {
+    char c = s[i];
+    if (c == ' ' || c == '-' || c == '\t' || c == '\r' || c == '\n') continue;
+    out += c;
+  }
+  return out;
 }
 
 String htmlHead(const char* title) {
@@ -908,11 +1279,18 @@ void handleWebRoot() {
 
 void handleWebAuth() {
   String pin = server.arg("pin"); pin.toUpperCase();
-  if (pin.length() == PIN_LEN && pin == String(cfg.masterPin)) {
-    pinFailCount = 0;
+  unsigned long now = millis();
+  if (isLockActive(webPinLockUntil, now)) {
+    server.send(429, "application/json", "{\"ok\":false,\"locked\":true}");
+    return;
+  }
+
+  if (verifyPinString(pin)) {
+    webPinFailCount = 0;
+    webPinLockUntil = 0;
     generateSessionToken();
     server.sendHeader("Set-Cookie",
-      String("sk=") + webSessionToken + "; Path=/; HttpOnly");
+      String("sk=") + webSessionToken + "; Path=/; HttpOnly; SameSite=Strict");
     server.send(200, "application/json", "{\"ok\":true}");
     // B5: 觸發連線提示
     webConnectedTime = millis();
@@ -920,12 +1298,11 @@ void handleWebAuth() {
     currentMode = MODE_WEB_CONNECTED;
     feedback(100, 0x00FF00);
   } else {
-    pinFailCount++;
-    int remain = MAX_PIN_FAIL - pinFailCount;
-    if (pinFailCount >= MAX_PIN_FAIL) {
-      pinLockUntil = millis() + PIN_LOCK_MS; pinFailCount = 0; remain = MAX_PIN_FAIL;
-    }
-    char buf[48]; sprintf(buf, "{\"ok\":false,\"remain\":%d}", remain);
+    webPinFailCount++;
+    unsigned long lockMs = getLockMs(webPinFailCount);
+    if (lockMs > 0) webPinLockUntil = millis() + lockMs;
+    int remain = max(0, MAX_PIN_FAIL_PERM - webPinFailCount);
+    char buf[64]; sprintf(buf, "{\"ok\":false,\"remain\":%d}", remain);
     server.send(200, "application/json", buf);
   }
 }
@@ -935,22 +1312,25 @@ void handleWebManage() {
   if (!checkSession()) { server.sendHeader("Location","/",true); server.send(302,"",""); return; }
 
   String h = htmlHead("SKey Manage");
+  String csrf = getCsrfToken();
   h += "<h2>&#128273; SKey Pro</h2><hr>";
   // F1: 自動校時加入 timezone offset
   h += "<script>"
+       "var CSRF='" + csrf + "';"
        "if(!sessionStorage.getItem('tsynced')){"
        "  var now=new Date();"
        // getTimezoneOffset() 回傳分鐘，負號因為它是UTC-local
        "  var localTs=Math.floor(now.getTime()/1000)-now.getTimezoneOffset()*60;"
-       "  fetch('/set_time?t='+localTs)"
+       "  fetch('/set_time',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},"
+       "    body:'t='+localTs+'&_csrf='+CSRF})"
        "  .then(()=>sessionStorage.setItem('tsynced','1'));}"
        "</script>";
 
   // F4: 帳號列表，改回上下按鈕
   h += "<div id='accList'>";
   for (int i = 0; i < (int)accounts.size(); i++) {
-    String lb = decrypt(accounts[i].lb); lb.replace("<","&lt;");
-    String un = decrypt(accounts[i].un); un.replace("<","&lt;");
+    String lb = escHtml(decrypt(accounts[i].lb));
+    String un = escHtml(decrypt(accounts[i].un));
     h += "<div class='card' id='acc" + String(i) + "'>";
     h += "<b>" + lb + "</b> <span class='sub'>" + un + "</span>";
     h += "<div style='margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;'>";
@@ -964,8 +1344,11 @@ void handleWebManage() {
       h += "<button onclick=\"moveAcc(" + String(i) + ",'dn')\" "
            "style='background:#555;color:#fff;'>&#8595;</button>";
     }
-    h += "<button class='btn-danger' onclick=\"if(confirm('Delete?'))"
-         "location.href='/del?i=" + String(i) + "'\">Del</button>";
+    h += "<form action='/del' method='POST' style='display:inline;margin:0;'>"
+         "<input type='hidden' name='_csrf' value='" + csrf + "'>"
+         "<input type='hidden' name='i' value='" + String(i) + "'>"
+         "<button type='submit' class='btn-danger' onclick=\"return confirm('Delete?')\">Del</button>"
+         "</form>";
     h += "</div></div>";
   }
   h += "</div>";
@@ -973,15 +1356,18 @@ void handleWebManage() {
   // F4: 上下移動JS，fetch完成後reload整頁
   h += "<script>"
        "function moveAcc(i,dir){"
-       "  fetch('/'+(dir==='up'?'moveup':'movedown')+'?i='+i)"
+       "  fetch('/'+(dir==='up'?'moveup':'movedown'),{method:'POST',"
+       "    headers:{'Content-Type':'application/x-www-form-urlencoded'},"
+       "    body:'i='+i+'&_csrf='+CSRF})"
        "  .then(function(r){if(r.ok)location.reload();});}"
        "</script>";
 
   if ((int)accounts.size() < MAX_ACCOUNTS) {
     h += "<hr><h3>Add Account</h3><div class='card'>"
          "<form action='/add' method='POST'>"
+         "<input type='hidden' name='_csrf' value='" + csrf + "'>"
          "Label: <input name='l' required maxlength='32'>"
-         "TOTP: <input name='s' maxlength='64'>"
+         "TOTP: <input name='s' maxlength='105'>"
          "Username: <input name='u' maxlength='64'>"
          "Password: <input name='p' type='password' maxlength='64'>"
          "<button type='submit' class='btn-ok btn-full'>&#10003; Save</button>"
@@ -1001,15 +1387,17 @@ void handleWebLogout() {
 }
 
 void handleWebSetTime() {
+  if (!checkCsrf()) { server.send(403, "", ""); return; }
   if (server.hasArg("t")) {
-    long ts = server.arg("t").toInt();
-    if (ts > 1000000000L) rtc.adjust(DateTime((uint32_t)ts));
+    unsigned long ts = strtoul(server.arg("t").c_str(), nullptr, 10);
+    if (ts > 1600000000UL && ts < 4102444800UL)
+      rtc.adjust(DateTime((uint32_t)ts));
   }
   server.send(200, "text/plain", "OK");
 }
 
 void handleWebDel() {
-  if (!checkSession()) { server.sendHeader("Location","/",true); server.send(302,"",""); return; }
+  if (!checkCsrf()) { server.send(403, "", ""); return; }
   int idx = server.arg("i").toInt();
   if (idx >= 0 && idx < (int)accounts.size()) {
     accounts.erase(accounts.begin() + idx);
@@ -1021,7 +1409,7 @@ void handleWebDel() {
 }
 
 void handleWebReorder() {
-  if (!checkSession()) { server.send(403,"",""); return; }
+  if (!checkCsrf()) { server.send(403,"",""); return; }
   String orderStr = server.arg("order");
   if (orderStr.isEmpty()) { server.send(400,"",""); return; }
   std::vector<int> newOrder;
@@ -1050,25 +1438,30 @@ void handleWebEdit() {
     server.sendHeader("Location","/manage",true); server.send(302,"",""); return;
   }
   Account& a = accounts[idx];
-  auto esc=[](String s){ s.replace("'","&#39;"); s.replace("<","&lt;"); return s; };
+  String csrf = getCsrfToken();
   String h = htmlHead("Edit Account");
   h += "<h2>Edit Account</h2><div class='card'>"
        "<form action='/update' method='POST'>"
+       "<input type='hidden' name='_csrf' value='" + csrf + "'>"
        "<input type='hidden' name='i' value='" + String(idx) + "'>"
-       "Label: <input name='l' value='" + esc(decrypt(a.lb)) + "' required maxlength='32'>"
-       "TOTP: <input name='s' value='" + esc(decrypt(a.sc)) + "' maxlength='64'>"
-       "Username: <input name='u' value='" + esc(decrypt(a.un)) + "' maxlength='64'>"
-       "Password: <input name='p' type='password' value='" + esc(decrypt(a.pw)) + "' maxlength='64'>"
+       "Label: <input name='l' value='" + escHtml(decrypt(a.lb)) + "' required maxlength='32'>"
+       "TOTP: <input name='s' value='" + escHtml(decrypt(a.sc)) + "' maxlength='105'>"
+       "Username: <input name='u' value='" + escHtml(decrypt(a.un)) + "' maxlength='64'>"
+       "Password: <input name='p' type='password' value='" + escHtml(decrypt(a.pw)) + "' maxlength='64'>"
        "<button type='submit' class='btn-ok btn-full'>Update</button>"
        "</form></div><a href='/manage'>&#8592; Back</a></body></html>";
   server.send(200, "text/html; charset=utf-8", h);
 }
 
 void handleWebUpdate() {
-  if (!checkSession()) { server.sendHeader("Location","/",true); server.send(302,"",""); return; }
+  if (!checkCsrf()) { server.send(403, "", ""); return; }
+  if (!isValidTotpSecret(server.arg("s"))) {
+    server.sendHeader("Location", "/manage", true); server.send(302, "", ""); return;
+  }
   int idx = server.arg("i").toInt();
   if (idx >= 0 && idx < (int)accounts.size()) {
-    accounts[idx] = {encrypt(server.arg("l")), encrypt(server.arg("s")),
+    String secret = normalizeTotpSecret(server.arg("s"));
+    accounts[idx] = {encrypt(server.arg("l")), encrypt(secret),
                      encrypt(server.arg("u")), encrypt(server.arg("p"))};
     saveAccounts();
   }
@@ -1076,9 +1469,13 @@ void handleWebUpdate() {
 }
 
 void handleWebAdd() {
-  if (!checkSession()) { server.sendHeader("Location","/",true); server.send(302,"",""); return; }
+  if (!checkCsrf()) { server.send(403, "", ""); return; }
+  if (!isValidTotpSecret(server.arg("s"))) {
+    server.sendHeader("Location", "/manage", true); server.send(302, "", ""); return;
+  }
   if ((int)accounts.size() < MAX_ACCOUNTS) {
-    accounts.push_back({encrypt(server.arg("l")), encrypt(server.arg("s")),
+    String secret = normalizeTotpSecret(server.arg("s"));
+    accounts.push_back({encrypt(server.arg("l")), encrypt(secret),
                         encrypt(server.arg("u")), encrypt(server.arg("p"))});
     saveAccounts();
   }
@@ -1088,25 +1485,54 @@ void handleWebAdd() {
 // N3: 改PIN兩步流程
 void handleWebChangePin() {
   if (!checkSession()) { server.sendHeader("Location","/",true); server.send(302,"",""); return; }
-  // step參數：1=輸入新PIN, 2=確認新PIN
+  String csrf = getCsrfToken();
+  // step參數：1=驗證舊PIN, 2=輸入新PIN, 3=確認新PIN
   String step = server.arg("step");
   if (step.isEmpty()) step = "1";
 
   String h = htmlHead("Change PIN");
   if (step == "1") {
     h += "<h2>Change PIN</h2><hr><div class='card'>"
-         "<p style='color:var(--sub);'>Enter new PIN</p>";
-    h += pinInputWidget("np", "npd", "submitStep1()");
-    h += "<script>"
+         "<p style='color:var(--sub);'>Enter current PIN</p>";
+    h += pinInputWidget("op", "opd", "submitStep1()");
+    h += "<div class='msg-error' id='errMsg'></div>"
+         "<script>"
          "function submitStep1(){"
+         "var op=document.getElementById('op').value.toUpperCase();"
+         "if(op.length!==4){alert('Enter 4 chars');return;}"
+         "fetch('/verifyoldpin',{method:'POST',"
+         "  headers:{'Content-Type':'application/x-www-form-urlencoded'},"
+         "  body:'pin='+op+'&_csrf=" + csrf + "'})"
+         ".then(r=>r.json()).then(d=>{"
+         "  if(d.ok){location.href='/changepin?step=2';}"
+         "  else{document.getElementById('errMsg').innerText='Wrong PIN';"
+         "    _p_op=[];_upd_op();}});}"
+         "</script>"
+         "</div><a href='/manage'>&#8592; Back</a></body></html>";
+  } else if (step == "2") {
+    if (strcmp(pinChangeSession, webSessionToken) != 0 ||
+        !isLockActive(pinChangeSessExpiry, millis())) {
+      pinChangeSession[0] = '\0';
+      server.sendHeader("Location","/changepin",true); server.send(302,"",""); return;
+    }
+    h += "<h2>Change PIN</h2><hr><div class='card'>"
+         "<p style='color:var(--sub);'>Enter new PIN</p>";
+    h += pinInputWidget("np", "npd", "submitStep2()");
+    h += "<script>"
+         "function submitStep2(){"
          "var np=document.getElementById('np').value.toUpperCase();"
          "if(np.length!==4){alert('Enter 4 chars');return;}"
          // 暫存到sessionStorage，進入第二步
          "sessionStorage.setItem('newpin',np);"
-         "location.href='/changepin?step=2';}"
+         "location.href='/changepin?step=3';}"
          "</script>"
          "</div><a href='/manage'>&#8592; Back</a></body></html>";
   } else {
+    if (strcmp(pinChangeSession, webSessionToken) != 0 ||
+        !isLockActive(pinChangeSessExpiry, millis())) {
+      pinChangeSession[0] = '\0';
+      server.sendHeader("Location","/changepin",true); server.send(302,"",""); return;
+    }
     h += "<h2>Change PIN</h2><hr><div class='card'>"
          "<p style='color:var(--sub);'>Confirm new PIN</p>";
     h += pinInputWidget("cp", "cpd", "submitStep2()");
@@ -1121,7 +1547,7 @@ void handleWebChangePin() {
          "  _p_cp=[];_upd_cp();return;}"
          "fetch('/updatepin',{method:'POST',"
          "  headers:{'Content-Type':'application/x-www-form-urlencoded'},"
-         "  body:'np='+np+'&cp='+cp})"
+         "  body:'np='+np+'&cp='+cp+'&_csrf=" + csrf + "'})"
          ".then(r=>r.json()).then(d=>{"
          "  if(d.ok){sessionStorage.removeItem('newpin');"
          "    alert('PIN updated!');location.href='/manage';}"
@@ -1134,8 +1560,27 @@ void handleWebChangePin() {
   server.send(200, "text/html; charset=utf-8", h);
 }
 
+void handleWebVerifyOldPin() {
+  if (!checkCsrf()) { server.send(403, "", ""); return; }
+  if (verifyPinString(server.arg("pin"))) {
+    strncpy(pinChangeSession, webSessionToken, 16);
+    pinChangeSession[16] = '\0';
+    pinChangeSessExpiry = millis() + PIN_CHANGE_SESS_MS;
+    server.send(200, "application/json", "{\"ok\":true}");
+  } else {
+    server.send(200, "application/json", "{\"ok\":false}");
+  }
+}
+
 void handleWebUpdatePin() {
-  if (!checkSession()) { server.sendHeader("Location","/",true); server.send(302,"",""); return; }
+  if (!checkCsrf()) { server.send(403, "", ""); return; }
+  if (strcmp(pinChangeSession, webSessionToken) != 0 ||
+      !isLockActive(pinChangeSessExpiry, millis())) {
+    pinChangeSession[0] = '\0';
+    server.send(403, "", ""); return;
+  }
+  pinChangeSession[0] = '\0';
+  pinChangeSessExpiry = 0;
   String np = server.arg("np"); np.toUpperCase();
   String cp = server.arg("cp"); cp.toUpperCase();
   bool valid = (np.length() == PIN_LEN && np == cp);
@@ -1146,7 +1591,7 @@ void handleWebUpdatePin() {
     }
   }
   if (valid) {
-    strncpy(cfg.masterPin, np.c_str(), PIN_LEN); cfg.masterPin[PIN_LEN]='\0';
+    setNewPin(np.c_str());
     saveConfig();
     server.send(200, "application/json", "{\"ok\":true}");
   } else {
@@ -1156,7 +1601,7 @@ void handleWebUpdatePin() {
 
 // F4: 上移路由
 void handleWebMoveUp() {
-  if (!checkSession()) { server.sendHeader("Location","/",true); server.send(302,"",""); return; }
+  if (!checkCsrf()) { server.send(403, "", ""); return; }
   int idx = server.arg("i").toInt();
   if (idx > 0 && idx < (int)accounts.size()) {
     std::swap(accounts[idx], accounts[idx-1]);
@@ -1169,7 +1614,7 @@ void handleWebMoveUp() {
 
 // F4: 下移路由
 void handleWebMoveDown() {
-  if (!checkSession()) { server.sendHeader("Location","/",true); server.send(302,"",""); return; }
+  if (!checkCsrf()) { server.send(403, "", ""); return; }
   int idx = server.arg("i").toInt();
   if (idx >= 0 && idx < (int)accounts.size() - 1) {
     std::swap(accounts[idx], accounts[idx+1]);
@@ -1189,15 +1634,16 @@ void setupWebServer() {
   server.on("/auth",      HTTP_POST, handleWebAuth);
   server.on("/manage",    handleWebManage);
   server.on("/logout",    handleWebLogout);
-  server.on("/set_time",  handleWebSetTime);
-  server.on("/del",       handleWebDel);
-  server.on("/moveup",    handleWebMoveUp);    // F4: 新增
-  server.on("/movedown",  handleWebMoveDown);  // F4: 新增
+  server.on("/set_time",  HTTP_POST, handleWebSetTime);
+  server.on("/del",       HTTP_POST, handleWebDel);
+  server.on("/moveup",    HTTP_POST, handleWebMoveUp);    // F4: 新增
+  server.on("/movedown",  HTTP_POST, handleWebMoveDown);  // F4: 新增
   server.on("/reorder",   HTTP_POST, handleWebReorder);
   server.on("/edit",      handleWebEdit);
   server.on("/update",    HTTP_POST, handleWebUpdate);
   server.on("/add",       HTTP_POST, handleWebAdd);
   server.on("/changepin", handleWebChangePin);
+  server.on("/verifyoldpin", HTTP_POST, handleWebVerifyOldPin);
   server.on("/updatepin", HTTP_POST, handleWebUpdatePin);
   server.onNotFound([](){
     server.sendHeader("Location","/",true); server.send(302,"","");
@@ -1209,7 +1655,7 @@ void setupWebServer() {
 // 19. Setup
 // ============================================================
 void setup() {
-  Serial.begin(921600);
+  DBG_BEGIN();
   pinMode(PIN_K1, INPUT_PULLUP); pinMode(PIN_K2, INPUT_PULLUP);
   pinMode(PIN_K3, INPUT_PULLUP); pinMode(PIN_K4, INPUT_PULLUP);
   pinMode(PIN_MOTOR, OUTPUT); digitalWrite(PIN_MOTOR, LOW);
@@ -1221,6 +1667,7 @@ void setup() {
   if (!LittleFS.begin(true)) showFatalError("LittleFS failed");
   initDeviceKey();
   loadConfig();
+  loadFailCounts();
   applyBrightness();
   generateWifiPassword();
   loadAccounts();
@@ -1246,28 +1693,112 @@ void loop() {
 
   ButtonEvt e = getButton();
 
-  // ── 全域鎖定 ───────────────────────────────────────────────
-  if (millis() < pinLockUntil) {
+  // ── S4: 全域鎖定（溢出安全寫法）──────────────────────────────
+  unsigned long now_ms = millis();
+  bool pinTimeLocked = isLockActive(pinLockUntil, now_ms);
+  bool rcTimeLocked  = isLockActive(rcLockUntil, now_ms);
+
+  if (!pinTimeLocked && pinLockUntil != 0) {
+    pinLockUntil = 0;
+    pinLockEndEpoch = 0;
+    saveFailCounts();
+  }
+  if (!rcTimeLocked && rcLockUntil != 0) {
+    rcLockUntil = 0;
+    rcLockEndEpoch = 0;
+    saveFailCounts();
+  }
+
+  // S4: 永久鎖定畫面
+  if (pinLocked || currentMode == MODE_PIN_LOCKED) {
+    currentMode = MODE_PIN_LOCKED;
     if (shouldUpdateOled) {
       u8g2.clearBuffer();
       u8g2.setFont(u8g2_font_helvB10_tr);
-      long rem = ((long)pinLockUntil - (long)millis()) / 1000;
+      u8g2.drawStr(8, 18, "DEVICE LOCKED");
+      u8g2.setFont(u8g2_font_5x7_tf);
+      u8g2.drawStr(4, 34, "Too many wrong PINs");
+      u8g2.drawStr(4, 48, "Use Recovery Code");
+      u8g2.drawStr(4, 62, "K3-hold: Enter RC");
+      u8g2.sendBuffer();
+    }
+    if (e.val == 'C') {
+      currentMode = MODE_RECOVERY_INPUT;
+      memset(rcBuf,0,sizeof(rcBuf)); rcBufIdx=0;
+      pinLastCharTime=0; pinInputStart=millis();
+    }
+    delay(100); return;
+  }
+
+  // S4: RC 待清除確認畫面
+  if (rcWipePending || currentMode == MODE_RC_WIPE) {
+    currentMode = MODE_RC_WIPE;
+    if (shouldUpdateOled) {
+      u8g2.clearBuffer();
+      u8g2.setFont(u8g2_font_helvB10_tr);
+      u8g2.drawStr(4, 16, "!! WARNING !!");
+      u8g2.setFont(u8g2_font_5x7_tf);
+      u8g2.drawStr(4, 30, "50 RC failures");
+      u8g2.drawStr(4, 42, "Hold K1+K3 5sec");
+      u8g2.drawStr(4, 54, "to wipe device");
+      u8g2.drawStr(4, 63, "Any other key: cancel");
+      u8g2.sendBuffer();
+    }
+    // K1+K3 長按 5 秒確認清除
+    static unsigned long wipeHoldStart = 0;
+    bool k1held = (digitalRead(PIN_K1) == LOW);
+    bool k3held = (digitalRead(PIN_K3) == LOW);
+    if (k1held && k3held) {
+      if (wipeHoldStart == 0) wipeHoldStart = millis();
+      if (millis() - wipeHoldStart > 5000) {
+        Preferences prefs; prefs.begin("skey",false); prefs.clear(); prefs.end();
+        LittleFS.format(); ESP.restart();
+      }
+    } else {
+      if (wipeHoldStart > 0) {
+        // 放開了，取消
+        wipeHoldStart = 0;
+        if (e.val != KEY_VAL_NONE) {
+          rcWipePending = false; saveFailCounts();
+          currentMode = MODE_BROWSE;
+        }
+      }
+    }
+    delay(100); return;
+  }
+
+  // S4: 時間鎖定（非永久）
+  if (pinTimeLocked && currentMode != MODE_RECOVERY_INPUT) {
+    if (shouldUpdateOled) {
+      u8g2.clearBuffer();
+      u8g2.setFont(u8g2_font_helvB10_tr);
+      long rem = (long)(pinLockUntil - now_ms) / 1000;
       char buf[28]; sprintf(buf, "Locked %lds", rem);
       int bw = u8g2.getStrWidth(buf);
       u8g2.drawStr((128-bw)/2, 28, buf);
       u8g2.setFont(u8g2_font_5x7_tf);
       u8g2.drawStr(8, 42, "Too many wrong PINs");
-      // B7: Recovery Code提示
-      u8g2.drawStr(4, 56, "K3(hold): Recovery Code");
+      u8g2.drawStr(4, 56, "K3-hold: Recovery Code");
       u8g2.sendBuffer();
     }
-    // B7: 鎖定期間長按K3進入Recovery Code輸入
-    if (e.val == 'C') {  // K3長按
-      pinLockUntil = 0;  // 解除鎖定計時，讓Recovery流程可以進行
+    if (e.val == 'C') {
       currentMode = MODE_RECOVERY_INPUT;
-      memset(rcBuf, 0, sizeof(rcBuf)); rcBufIdx = 0;
-      pinLastCharTime = 0;
-      pinInputStart = millis();
+      memset(rcBuf,0,sizeof(rcBuf)); rcBufIdx=0;
+      pinLastCharTime=0; pinInputStart=millis();
+    }
+    delay(200); return;
+  }
+
+  // S4: RC 時間鎖定
+  if (rcTimeLocked && currentMode == MODE_RECOVERY_INPUT) {
+    if (shouldUpdateOled) {
+      u8g2.clearBuffer();
+      u8g2.setFont(u8g2_font_helvB10_tr);
+      long rem = (long)(rcLockUntil - now_ms) / 1000;
+      char buf[28]; sprintf(buf, "RC Locked %lds", rem);
+      int bw = u8g2.getStrWidth(buf);
+      u8g2.drawStr((128-bw)/2, 32, buf);
+      u8g2.sendBuffer();
     }
     delay(200); return;
   }
@@ -1287,13 +1818,11 @@ void loop() {
     return;
   }
 
-  // B5: 網頁連線提示超時
   if (currentMode == MODE_WEB_CONNECTED &&
       (millis() - webConnectedTime) > WEB_CONNECTED_MS) {
-    currentMode = MODE_CONFIG; // 回到Config模式繼續服務網頁
+    currentMode = MODE_CONFIG;
   }
 
-  // ── 填入完成提示超時 (S2: 任意鍵也可返回)
   if (currentMode == MODE_FILL_DONE) {
     if ((millis() - fillDoneTime) > FILL_DONE_MS || e.val != KEY_VAL_NONE) {
       currentMode = MODE_BROWSE;
@@ -1340,8 +1869,9 @@ void loop() {
     }
     if (pinBufIdx==PIN_LEN) {
       if (strncmp(pinBuf,pinNewBuf,PIN_LEN)==0) {
-        strncpy(cfg.masterPin,pinNewBuf,PIN_LEN); cfg.masterPin[PIN_LEN]='\0';
+        setNewPin(pinBuf);                  // S1: hash+salt
         cfg.isInitialized=true; saveConfig();
+        notePinSuccess();
         feedback(300,0x00FF00); currentMode=MODE_BROWSE;
       } else { feedback(500,0xFF0000); currentMode=MODE_SET_PIN; }
       clearPinBuf(); memset(pinNewBuf,0,sizeof(pinNewBuf));
@@ -1352,19 +1882,24 @@ void loop() {
     if (isPinChar(e.val)) {
       if (rcBufIdx < RECOVERY_LEN) {
         rcBuf[rcBufIdx++]=(char)e.val; rcBuf[rcBufIdx]='\0';
-        pinLastCharTime=millis(); feedback(20,0);  // rc用自己的buf但共用計時器
+        pinLastCharTime=millis(); feedback(20,0);
       }
     } else if (e.val==KEY_VAL_DEL && rcBufIdx>0) {
       rcBuf[--rcBufIdx]='\0'; pinLastCharTime=0;
     } else if (e.val==KEY_VAL_BACK) {
       memset(rcBuf,0,sizeof(rcBuf)); rcBufIdx=0;
-      currentMode=MODE_BROWSE;
+      currentMode=(pinLocked ? MODE_PIN_LOCKED : MODE_BROWSE);
     }
     if (rcBufIdx==RECOVERY_LEN) {
       if (sha256Hex(String(rcBuf))==String(cfg.recoveryHash)) {
+        // RC 成功
+        noteRcSuccess();
         memset(rcBuf,0,sizeof(rcBuf)); rcBufIdx=0;
         currentMode=MODE_SET_PIN; clearPinBuf(); feedback(300,0x00FF00);
       } else {
+        // S4: RC 失敗計數
+        noteRcFailure();
+        if (rcWipePending) currentMode = MODE_RC_WIPE;
         feedback(500,0xFF0000);
         memset(rcBuf,0,sizeof(rcBuf)); rcBufIdx=0; pinLastCharTime=0;
       }
@@ -1417,7 +1952,7 @@ void loop() {
     }
     if (pinBufIdx==PIN_LEN) {
       if (verifyPin()) {
-        pinFailCount=0; feedback(200,0x00FF00);
+        notePinSuccess(); feedback(200,0x00FF00);
         const char* modeNames[4]={"Password","Acct+PW(Ent)","Acct+PW(Tab)","TOTP"};
         fillDoneMode=modeNames[(int)activeFill];
         fillDoneLabel="";
@@ -1443,7 +1978,8 @@ void loop() {
               uint8_t sb[64]; int sl=b32Decode(sec,sb,64);
               if (sl>0) {
                 TOTP totp(sb,sl);
-                sendStringReliable(String(totp.getCode(rtc.now().unixtime())));
+                sendStringReliable(String(totp.getCode(rtc.now().unixtime())), 25);
+                Keyboard.write(KEY_RETURN);
               }
               break;
             }
@@ -1451,23 +1987,20 @@ void loop() {
         }
         fillDoneTime=millis(); currentMode=MODE_FILL_DONE;
       } else {
-        pinFailCount++;
-        if (pinFailCount>=MAX_PIN_FAIL) {
-          pinLockUntil=millis()+PIN_LOCK_MS; pinFailCount=0;
-          feedback(1000,0xFF0000); currentMode=MODE_BROWSE;
-        } else feedback(500,0xFF0000);
+        // S4: PIN 失敗遞增鎖定
+        notePinFailure();
+        if (pinLocked) currentMode = MODE_PIN_LOCKED;
+        else feedback(500,0xFF0000);
       }
       clearPinBuf();
     }
     break;
 
   case MODE_FILL_DONE:
-    // 超時和任意鍵已在狀態機前處理
     break;
 
   case MODE_SYS_MENU:
     if (!sysMenuEditing) {
-      // K1上 K2下（循環捲動）
       if (e.val=='1') sysMenuSel=(sysMenuSel-1+SYS_MENU_COUNT)%SYS_MENU_COUNT;
       else if (e.val=='2') sysMenuSel=(sysMenuSel+1)%SYS_MENU_COUNT;
       else if (e.val=='3') {
@@ -1482,16 +2015,11 @@ void loop() {
         else if (sysMenuSel==4) { currentMode=MODE_FACTORY_PIN; clearPinBuf(); }
       } else if (e.val==KEY_VAL_BACK) { saveConfig(); currentMode=MODE_BROWSE; }
     } else {
-      // 編輯模式：K1加 K2減（F3修正方向）
       uint8_t& val=(sysMenuSel==0)?cfg.brightness:cfg.vibration;
-      if (e.val=='1' && val<BRIGHT_LEVELS-1) {      // K1 = 加
-        val++;
-        if (sysMenuSel==0) applyBrightness();
-        feedback(20,0);
-      } else if (e.val=='2' && val>0) {             // K2 = 減
-        val--;
-        if (sysMenuSel==0) applyBrightness();
-        feedback(20,0);
+      if (e.val=='1' && val<BRIGHT_LEVELS-1) {
+        val++; if (sysMenuSel==0) applyBrightness(); feedback(20,0);
+      } else if (e.val=='2' && val>0) {
+        val--; if (sysMenuSel==0) applyBrightness(); feedback(20,0);
       } else if (e.val=='3') {
         saveConfig(); sysMenuEditing=false; feedback(100,0x00FF00);
       } else if (e.val==KEY_VAL_BACK) {
@@ -1503,27 +2031,25 @@ void loop() {
     break;
 
   case MODE_PIN_SETTING:
-    if (isPinChar(e.val)) {
-      pinBufAddChar((char)e.val);
-    } else if (e.val==KEY_VAL_DEL) { pinBufDelChar(); }
+    if (isPinChar(e.val)) { pinBufAddChar((char)e.val); }
+    else if (e.val==KEY_VAL_DEL) { pinBufDelChar(); }
     else if (e.val==KEY_VAL_BACK) { currentMode=MODE_SYS_MENU; clearPinBuf(); break; }
     if (pinBufIdx==PIN_LEN) {
       if (verifyPin()) {
-        pinFailCount=0; currentMode=MODE_PIN_NEW; clearPinBuf(); feedback(100,0x00FF00);
+        notePinSuccess();
+        currentMode=MODE_PIN_NEW; clearPinBuf(); feedback(100,0x00FF00);
       } else {
-        pinFailCount++;
-        if (pinFailCount>=MAX_PIN_FAIL) {
-          pinLockUntil=millis()+PIN_LOCK_MS; pinFailCount=0; currentMode=MODE_BROWSE;
-        } else feedback(500,0xFF0000);
+        notePinFailure();
+        if (pinLocked) currentMode=MODE_PIN_LOCKED;
+        else feedback(500,0xFF0000);
         clearPinBuf();
       }
     }
     break;
 
   case MODE_PIN_NEW:
-    if (isPinChar(e.val)) {
-      pinBufAddChar((char)e.val);
-    } else if (e.val==KEY_VAL_DEL) { pinBufDelChar(); }
+    if (isPinChar(e.val)) { pinBufAddChar((char)e.val); }
+    else if (e.val==KEY_VAL_DEL) { pinBufDelChar(); }
     else if (e.val==KEY_VAL_BACK) { currentMode=MODE_SYS_MENU; clearPinBuf(); break; }
     if (pinBufIdx==PIN_LEN) {
       strncpy(pinNewBuf,pinBuf,PIN_LEN); pinNewBuf[PIN_LEN]='\0';
@@ -1532,13 +2058,13 @@ void loop() {
     break;
 
   case MODE_PIN_CONFIRM:
-    if (isPinChar(e.val)) {
-      pinBufAddChar((char)e.val);
-    } else if (e.val==KEY_VAL_DEL) { pinBufDelChar(); }
+    if (isPinChar(e.val)) { pinBufAddChar((char)e.val); }
+    else if (e.val==KEY_VAL_DEL) { pinBufDelChar(); }
     else if (e.val==KEY_VAL_BACK) { currentMode=MODE_PIN_NEW; clearPinBuf(); break; }
     if (pinBufIdx==PIN_LEN) {
       if (strncmp(pinBuf,pinNewBuf,PIN_LEN)==0) {
-        strncpy(cfg.masterPin,pinNewBuf,PIN_LEN); cfg.masterPin[PIN_LEN]='\0';
+        setNewPin(pinBuf);              // S1: hash+salt
+        notePinSuccess();
         saveConfig(); feedback(300,0x00FF00); currentMode=MODE_BROWSE;
       } else { feedback(500,0xFF0000); currentMode=MODE_PIN_NEW; }
       clearPinBuf(); memset(pinNewBuf,0,sizeof(pinNewBuf));
@@ -1551,8 +2077,14 @@ void loop() {
     } else if (e.val==KEY_VAL_DEL) { pinBufDelChar(); }
     else if (e.val==KEY_VAL_BACK) { currentMode=MODE_SYS_MENU; clearPinBuf(); break; }
     if (pinBufIdx==PIN_LEN) {
-      if (verifyPin()) { LittleFS.format(); feedback(500,0xFF0000); ESP.restart(); }
-      else { feedback(500,0xFF0000); currentMode=MODE_SYS_MENU; }
+      if (verifyPin()) {
+        Preferences prefs; prefs.begin("skey", false); prefs.clear(); prefs.end();
+        LittleFS.format(); feedback(500,0xFF0000); ESP.restart();
+      } else {
+        notePinFailure();
+        if (pinLocked) currentMode=MODE_PIN_LOCKED;
+        else { feedback(500,0xFF0000); currentMode=MODE_SYS_MENU; }
+      }
       clearPinBuf();
     }
     break;
