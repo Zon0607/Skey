@@ -242,8 +242,8 @@ pio device monitor --baud 921600
 ### 版本更新紀錄
 
 #### v2.0.5（儲存格式修正與 TOTP 修復）
-- 新寫入的 vault 欄位採用帶 `0x03` 格式標記的 HKDF AES 子金鑰加密；舊 `0x02` 格式固定使用舊主金鑰，避免以 CBC padding 猜測 AES key。
-- 保留並遷移 v1 LittleFS 主金鑰，開機時會將 v1 CBC、舊主金鑰寫入的 v2，以及 alpha v0 ECB 資料重寫為 v3 格式。
+- 新寫入的 vault 欄位統一以 HKDF 衍生的 AES 子金鑰加密。
+- 保留並遷移 v1 LittleFS 主金鑰，開機時會將 v1 CBC、舊主金鑰寫入的 v2，以及 alpha v0 ECB 資料重寫為 v2 格式。
 - RTC 固定保存 UTC Unix 時間以計算 TOTP；Web 校時會額外保存瀏覽器時區，OLED 則以該當地時區顯示。
 
 #### v2.0.4（安全升級）
@@ -517,8 +517,8 @@ Enter Main UI
 ### Changelog
 
 #### v2.0.5 (Storage Format and TOTP Fixes)
-* New vault fields use a `0x03` format marker and the HKDF-derived AES subkey; legacy `0x02` data is always decrypted with the legacy master key, not selected by CBC padding.
-* The v1 LittleFS master key is preserved before migration; v1 CBC, legacy-master-key v2, and alpha v0 ECB fields are upgraded to v3 on boot.
+* New vault fields are encrypted with the HKDF-derived AES subkey.
+* The v1 LittleFS master key is preserved before migration; v1 CBC, legacy-master-key v2, and alpha v0 ECB fields are upgraded to v2 on boot.
 * The RTC stores a UTC Unix timestamp for TOTP, while the OLED renders the browser-provided local timezone.
 
 #### v2.0.4 (Security Hardening Upgrade)

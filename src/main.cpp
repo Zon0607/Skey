@@ -412,12 +412,11 @@ String decryptV3(const String& cb64, const uint8_t* key) {
   return decryptAuthenticated(cb64, key, 0x03);
 }
 
-
-// v3 binds the HKDF-derived AES key to a distinct authenticated format marker.
-String encrypt(const String& p) { return encryptCBC(p, aesKey, 0x03); }
+// v2.0.5 writes all non-empty vault fields with the HKDF-derived AES key.
+String encrypt(const String& p) { return encryptCBC(p, aesKey); }
 
 // v0 used AES-ECB with this fixed key. It is only retained to recover existing
-// alpha vaults; successful reads are immediately rewritten as v3 data.
+// alpha vaults; successful reads are immediately rewritten as v2 data.
 static const uint8_t LEGACY_V0_KEY[33] = "SKeyUltimateSecureKey256Bit_v107";
 
 String decryptV0(const String& cb64) {
@@ -440,40 +439,34 @@ String decryptV0(const String& cb64) {
   String result = String((char*)plain); free(plain); return result;
 }
 
-// v2 is always the old deviceMasterKey format. v3 is always aesKey.
-// The authenticated marker removes key selection based solely on CBC padding.
+// Read order is current v2/aesKey, old v2/v1 deviceMasterKey, then v0 ECB.
+// Empty fields are intentionally stored as empty strings and need no migration.
 bool decryptVaultField(const String& c, String& plain, bool* needsMigration = nullptr) {
   if (needsMigration) *needsMigration = false;
   if (c.isEmpty()) { plain = ""; return true; }
 
   uint8_t* raw = nullptr; size_t rawLen = 0;
-  uint8_t version = 0;
-  if (base64Decode(c, &raw, &rawLen) && rawLen > 0) version = raw[0];
+  bool isV2 = base64Decode(c, &raw, &rawLen) && rawLen > 0 && raw[0] == 0x02;
   if (raw) free(raw);
 
-  if (version == 0x03) {
-    plain = decryptV3(c, aesKey);
-    if (!plain.isEmpty()) return true;
-  } else if (version == 0x02) {
-    plain = decryptV2(c, deviceMasterKey);
+  plain = isV2 ? decryptV2(c, aesKey) : decryptV1(c, aesKey);
+  if (!plain.isEmpty()) {
+    if (needsMigration) *needsMigration = !isV2;
+    return true;
+  }
+
+  plain = isV2 ? decryptV2(c, deviceMasterKey) : decryptV1(c, deviceMasterKey);
+  if (!plain.isEmpty()) {
+    if (needsMigration) *needsMigration = true;
+    return true;
+  }
+
+  if (!isV2) {
+    plain = decryptV0(c);
     if (!plain.isEmpty()) {
       if (needsMigration) *needsMigration = true;
       return true;
     }
-  }
-
-  // An unauthenticated v0/v1 ciphertext can start with 0x02 or 0x03 by chance.
-  // Only a successful authenticated decrypt classifies the field as v2/v3.
-  plain = decryptV1(c, deviceMasterKey);
-  if (!plain.isEmpty()) {
-    if (needsMigration) *needsMigration = true;
-    return true;
-  }
-
-  plain = decryptV0(c);
-  if (!plain.isEmpty()) {
-    if (needsMigration) *needsMigration = true;
-    return true;
   }
   return false;
 }
@@ -803,7 +796,8 @@ void loadAccounts() {
   }
   f.close();
 
-  // Migrate v1 CBC, v2 deviceMasterKey data, and alpha v0 ECB into v3/aesKey.
+  // Migrate v1 CBC (deviceMasterKey), v2 data encrypted with deviceMasterKey,
+  // and alpha v0 ECB into v2 encrypted with aesKey.
   bool needUpgrade = false;
   auto tryUpgrade = [&](String& field) {
     if (field.isEmpty()) return;
