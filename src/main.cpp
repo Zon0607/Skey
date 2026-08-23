@@ -10,8 +10,9 @@
  *      millis()溢出安全寫法：(int32_t)(lockUntil - now) > 0
  *      NVS寫入節流：跨階時才寫（4→5/9→10/14→15/19→20/49→50）
  * S5.  HMAC-SHA256 完整性驗證，HKDF衍生獨立AES/HMAC子金鑰
- *      格式v2：0x02+IV+密文+HMAC，向下相容v1
- *      開機自動升級vault.json至v2格式
+ *      格式 v2：0x02+IV+密文+HMAC（舊 deviceMasterKey）
+ *      格式 v3：0x03+IV+密文+HMAC（HKDF aesKey）
+ *      開機自動升級 vault.json 至 v3 格式
  * S6.  Web改PIN需先驗證舊PIN，pinChangeSession獨立5分鐘過期
  * S7.  CSRF防護（session衍生token），/del改POST
  *      Cookie加SameSite=Strict
@@ -313,8 +314,9 @@ void computeHMAC(const uint8_t* data, size_t len, uint8_t* out) {
   mbedtls_md_free(&ctx);
 }
 
-// S5: v2 加密（0x02 + IV + 密文 + HMAC）
-String encryptCBC(const String& pt, const uint8_t* key) {
+// Authenticated encryption: version + IV(16) + ciphertext + HMAC(32).
+String encryptCBC(const String& pt, const uint8_t* key, uint8_t version = 0x02) {
+  if (version != 0x02 && version != 0x03) return "";
   if (pt.isEmpty()) return "";
   uint8_t iv[16]; esp_fill_random(iv, 16);
   int pLen = pt.length(), pad = 16 - (pLen % 16), cLen = pLen + pad;
@@ -327,11 +329,11 @@ String encryptCBC(const String& pt, const uint8_t* key) {
   mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, cLen, ivCopy, inB, cipherB);
   mbedtls_aes_free(&aes); free(inB);
 
-  // combined = 0x02 + IV(16) + ciphertext
+  // combined = version + IV(16) + ciphertext
   int preHmacLen = 1 + 16 + cLen;
   uint8_t* preHmac = (uint8_t*)malloc(preHmacLen);
   if (!preHmac) { free(cipherB); return ""; }
-  preHmac[0] = 0x02;
+  preHmac[0] = version;
   memcpy(preHmac + 1, iv, 16);
   memcpy(preHmac + 17, cipherB, cLen);
   free(cipherB);
@@ -372,22 +374,18 @@ String decryptV1(const String& cb64, const uint8_t* key) {
   String r = String((char*)plainB); free(plainB); return r;
 }
 
-// S5: v2 解密（驗 HMAC + 完整 PKCS#7 驗證）
-String decryptV2(const String& cb64, const uint8_t* key) {
+// Authenticated decryption for a specific storage version.
+String decryptAuthenticated(const String& cb64, const uint8_t* key, uint8_t expectedVersion) {
   uint8_t* buf = nullptr; size_t bufLen = 0;
   if (!base64Decode(cb64, &buf, &bufLen)) return "";
-  // 最小長度：0x02(1) + IV(16) + 1塊密文(16) + HMAC(32) = 65
-  if (bufLen < 65) { free(buf); return ""; }
+  // version(1) + IV(16) + one ciphertext block(16) + HMAC(32)
+  if (bufLen < 65 || buf[0] != expectedVersion) { free(buf); return ""; }
 
   int preHmacLen = bufLen - 32;
-  uint8_t* preHmac = buf;
   uint8_t* storedHmac = buf + preHmacLen;
-
-  // 驗證 HMAC
-  uint8_t calcHmac[32]; computeHMAC(preHmac, preHmacLen, calcHmac);
+  uint8_t calcHmac[32]; computeHMAC(buf, preHmacLen, calcHmac);
   if (memcmp(calcHmac, storedHmac, 32) != 0) { free(buf); return ""; }
 
-  // 解密
   uint8_t iv[16]; memcpy(iv, buf + 1, 16);
   int cLen = preHmacLen - 17;
   if (cLen % 16 != 0) { free(buf); return ""; }
@@ -397,25 +395,21 @@ String decryptV2(const String& cb64, const uint8_t* key) {
   mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, cLen, iv, buf + 17, plainB);
   mbedtls_aes_free(&aes); free(buf);
 
-  // 完整 PKCS#7 驗證
   int pad = plainB[cLen - 1];
   if (pad < 1 || pad > 16) { free(plainB); return ""; }
   for (int i = cLen - pad; i < cLen; i++) {
     if (plainB[i] != (uint8_t)pad) { free(plainB); return ""; }
   }
   plainB[cLen - pad] = '\0';
-  String r = String((char*)plainB); free(plainB); return r;
+  String result = String((char*)plainB); free(plainB); return result;
 }
 
-// S5: 自動判斷版本解密
-String decryptCBC(const String& cb64, const uint8_t* key) {
-  if (cb64.isEmpty()) return "";
-  uint8_t* buf = nullptr; size_t bufLen = 0;
-  if (!base64Decode(cb64, &buf, &bufLen)) return "";
-  bool isV2 = (bufLen > 0 && buf[0] == 0x02);
-  free(buf);
-  if (isV2) return decryptV2(cb64, key);
-  return decryptV1(cb64, key);
+String decryptV2(const String& cb64, const uint8_t* key) {
+  return decryptAuthenticated(cb64, key, 0x02);
+}
+
+String decryptV3(const String& cb64, const uint8_t* key) {
+  return decryptAuthenticated(cb64, key, 0x03);
 }
 
 // v2.0.5 writes all non-empty vault fields with the HKDF-derived AES key.
