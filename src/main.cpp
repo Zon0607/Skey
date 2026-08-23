@@ -1,5 +1,5 @@
 /*
- * SKey Pro v2.0.4
+ * SKey Pro v2.0.5
  * -------------------------------------------------------------------
  * [v2.0.4 安全升級]
  * S1.  PIN 改存 SHA-256(salt+PIN)，明文不落地
@@ -18,6 +18,7 @@
  * S8.  XSS Escape補完整（&優先處理）
  * S9.  TOTP Secret格式驗證（Base32字元集）
  * S10. Serial條件編譯（DEBUG_MODE）
+ * S11. 儲存格式相容遷移、UTC TOTP 與本地時區顯示分離
  * -------------------------------------------------------------------
  */
 
@@ -145,6 +146,7 @@ struct SystemConfig {
   char    recoveryHash[65];
   uint8_t brightness;
   uint8_t vibration;
+  int16_t timezoneOffsetMinutes; // UTC offset for display only; TOTP always uses UTC epoch
 };
 
 // ============================================================
@@ -264,7 +266,15 @@ bool isLockActive(unsigned long lockUntil, unsigned long now) {
 }
 
 uint32_t rtcEpochNow() {
+  // The RTC stores a UTC Unix timestamp. Do not apply the display timezone here:
+  // RFC 6238 TOTP is calculated from UTC Unix time.
   return rtc.now().unixtime();
+}
+
+DateTime localDisplayTime() {
+  int64_t localEpoch = (int64_t)rtcEpochNow() +
+                       (int64_t)cfg.timezoneOffsetMinutes * 60;
+  return DateTime((uint32_t)localEpoch);
 }
 
 // ============================================================
@@ -355,6 +365,9 @@ String decryptV1(const String& cb64, const uint8_t* key) {
   mbedtls_aes_free(&aes); free(combined);
   int pad = plainB[cLen - 1];
   if (pad < 1 || pad > 16) { free(plainB); return ""; }
+  for (int i = cLen - pad; i < cLen; i++) {
+    if (plainB[i] != (uint8_t)pad) { free(plainB); return ""; }
+  }
   plainB[cLen - pad] = '\0';
   String r = String((char*)plainB); free(plainB); return r;
 }
@@ -405,8 +418,69 @@ String decryptCBC(const String& cb64, const uint8_t* key) {
   return decryptV1(cb64, key);
 }
 
-String encrypt(const String& p) { return encryptCBC(p, deviceMasterKey); }
-String decrypt(const String& c) { return decryptCBC(c, deviceMasterKey); }
+// v2.0.5 writes all non-empty vault fields with the HKDF-derived AES key.
+String encrypt(const String& p) { return encryptCBC(p, aesKey); }
+
+// v0 used AES-ECB with this fixed key. It is only retained to recover existing
+// alpha vaults; successful reads are immediately rewritten as v2 data.
+static const uint8_t LEGACY_V0_KEY[33] = "SKeyUltimateSecureKey256Bit_v107";
+
+String decryptV0(const String& cb64) {
+  uint8_t* cipher = nullptr; size_t cipherLen = 0;
+  if (!base64Decode(cb64, &cipher, &cipherLen)) return "";
+  if (cipherLen < 16 || cipherLen % 16 != 0) { free(cipher); return ""; }
+  uint8_t* plain = (uint8_t*)malloc(cipherLen + 1);
+  if (!plain) { free(cipher); return ""; }
+  mbedtls_aes_context aes; mbedtls_aes_init(&aes);
+  mbedtls_aes_setkey_dec(&aes, LEGACY_V0_KEY, 256);
+  for (size_t offset = 0; offset < cipherLen; offset += 16)
+    mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_DECRYPT, cipher + offset, plain + offset);
+  mbedtls_aes_free(&aes); free(cipher);
+  int pad = plain[cipherLen - 1];
+  if (pad < 1 || pad > 16) { free(plain); return ""; }
+  for (int i = (int)cipherLen - pad; i < (int)cipherLen; i++) {
+    if (plain[i] != (uint8_t)pad) { free(plain); return ""; }
+  }
+  plain[cipherLen - pad] = '\0';
+  String result = String((char*)plain); free(plain); return result;
+}
+
+// Read order is current v2/aesKey, old v2/v1 deviceMasterKey, then v0 ECB.
+// Empty fields are intentionally stored as empty strings and need no migration.
+bool decryptVaultField(const String& c, String& plain, bool* needsMigration = nullptr) {
+  if (needsMigration) *needsMigration = false;
+  if (c.isEmpty()) { plain = ""; return true; }
+
+  uint8_t* raw = nullptr; size_t rawLen = 0;
+  bool isV2 = base64Decode(c, &raw, &rawLen) && rawLen > 0 && raw[0] == 0x02;
+  if (raw) free(raw);
+
+  plain = isV2 ? decryptV2(c, aesKey) : decryptV1(c, aesKey);
+  if (!plain.isEmpty()) {
+    if (needsMigration) *needsMigration = !isV2;
+    return true;
+  }
+
+  plain = isV2 ? decryptV2(c, deviceMasterKey) : decryptV1(c, deviceMasterKey);
+  if (!plain.isEmpty()) {
+    if (needsMigration) *needsMigration = true;
+    return true;
+  }
+
+  if (!isV2) {
+    plain = decryptV0(c);
+    if (!plain.isEmpty()) {
+      if (needsMigration) *needsMigration = true;
+      return true;
+    }
+  }
+  return false;
+}
+
+String decrypt(const String& c) {
+  String plain;
+  return decryptVaultField(c, plain) ? plain : "";
+}
 
 String sha256Hex(const String& s) {
   uint8_t hash[32];
@@ -423,15 +497,56 @@ String sha256Hex(const String& s) {
 // 2. Base32 (TOTP)
 // ============================================================
 int b32Decode(String s, uint8_t* out, int maxLen) {
-  const char* b = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-  uint32_t v = 0; int bits = 0, cnt = 0; s.toUpperCase();
-  for (int i = 0; i < (int)s.length() && cnt < maxLen; i++) {
-    char c = s[i]; if (c==' '||c=='-'||c=='=') continue;
-    const char* p = strchr(b, c);
-    if (p) { v=(v<<5)|(p-b); bits+=5;
-      if (bits>=8) { out[cnt++]=(v>>(bits-8))&0xFF; bits-=8; } }
+  const char* alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  uint32_t value = 0; int bits = 0, count = 0;
+  for (int i = 0; i < (int)s.length() && count < maxLen; i++) {
+    char c = s[i];
+    if (c == '=') break;
+    const char* found = strchr(alphabet, c);
+    if (!found) return 0;
+    value = (value << 5) | (found - alphabet); bits += 5;
+    if (bits >= 8) { out[count++] = (value >> (bits - 8)) & 0xFF; bits -= 8; }
   }
-  return cnt;
+  return count;
+}
+
+bool isValidTotpSecret(String s) {
+  s.trim();
+  if (s.isEmpty()) return true;
+  s.toUpperCase();
+  bool paddingStarted = false;
+  for (int i = 0; i < (int)s.length(); i++) {
+    char c = s[i];
+    if (c == ' ' || c == '-' || c == '\t' || c == '\r' || c == '\n') continue;
+    if (c == '=') { paddingStarted = true; continue; }
+    if (paddingStarted || !((c >= 'A' && c <= 'Z') || (c >= '2' && c <= '7'))) return false;
+  }
+  return true;
+}
+
+String normalizeTotpSecret(String s) {
+  s.trim(); s.toUpperCase();
+  String out;
+  for (int i = 0; i < (int)s.length(); i++) {
+    char c = s[i];
+    if (c != ' ' && c != '-' && c != '\t' && c != '\r' && c != '\n') out += c;
+  }
+  return out;
+}
+
+bool makeTotpCode(const String& secret, uint32_t utcEpoch, String& code) {
+  String normalized = normalizeTotpSecret(secret);
+  if (normalized.isEmpty() || !isValidTotpSecret(normalized)) return false;
+  uint8_t secretBytes[80];
+  int secretLen = b32Decode(normalized, secretBytes, sizeof(secretBytes));
+  if (secretLen <= 0) return false;
+  TOTP totp(secretBytes, secretLen);
+  char* rawCode = totp.getCode(utcEpoch);
+  if (!rawCode) return false;
+  code = String(rawCode);
+  if (code.length() != 6) return false;
+  for (int i = 0; i < 6; i++) if (code[i] < '0' || code[i] > '9') return false;
+  return true;
 }
 
 // ============================================================
@@ -474,12 +589,21 @@ void initDeviceKey() {
   Preferences prefs;
   prefs.begin("skey", false);
   size_t len = prefs.getBytes("devkey", deviceMasterKey, 32);
+  if (len != 32 && LittleFS.exists("/device.key")) {
+    // v1 stored its 32-byte master key in LittleFS. Preserve that key before
+    // removing the file, otherwise its vault becomes permanently unreadable.
+    File legacyKey = LittleFS.open("/device.key", "r");
+    if (legacyKey && legacyKey.size() == 32 && legacyKey.read(deviceMasterKey, 32) == 32) {
+      prefs.putBytes("devkey", deviceMasterKey, 32);
+      len = 32;
+    }
+    if (legacyKey) legacyKey.close();
+  }
   if (len != 32) {
     esp_fill_random(deviceMasterKey, 32);
     prefs.putBytes("devkey", deviceMasterKey, 32);
   }
   prefs.end();
-  // 移除舊的 LittleFS 密鑰檔（若存在）
   if (LittleFS.exists("/device.key")) LittleFS.remove("/device.key");
   deriveKeys();
 }
@@ -612,6 +736,7 @@ void saveConfig() {
   doc["rHash"]  = String(cfg.recoveryHash);
   doc["bright"] = cfg.brightness;
   doc["vib"]    = cfg.vibration;
+  doc["tzMin"]  = cfg.timezoneOffsetMinutes;
   serializeJson(doc, f); f.close();
 }
 
@@ -620,7 +745,7 @@ void loadConfig() {
   memset(cfg.masterPin,    0, sizeof(cfg.masterPin));
   memset(cfg.pinSalt,      0, sizeof(cfg.pinSalt));
   memset(cfg.recoveryHash, 0, sizeof(cfg.recoveryHash));
-  cfg.brightness = 2; cfg.vibration = 2;
+  cfg.brightness = 2; cfg.vibration = 2; cfg.timezoneOffsetMinutes = 0;
   if (!LittleFS.exists("/config.json")) return;
   File f = LittleFS.open("/config.json", "r"); if (!f) return;
   JsonDocument doc;
@@ -634,6 +759,9 @@ void loadConfig() {
   strncpy(cfg.recoveryHash, rh.c_str(),   64); cfg.recoveryHash[64] = '\0';
   cfg.brightness = doc["bright"] | 2;
   cfg.vibration  = doc["vib"]    | 2;
+  cfg.timezoneOffsetMinutes = doc["tzMin"] | 0;
+  if (cfg.timezoneOffsetMinutes < -720 || cfg.timezoneOffsetMinutes > 840)
+    cfg.timezoneOffsetMinutes = 0;
   f.close();
   if (cfg.isInitialized && pin.length() == PIN_LEN && salt.isEmpty()) {
     setNewPin(pin.c_str());
@@ -674,16 +802,17 @@ void loadAccounts() {
   }
   f.close();
 
-  // S5: 開機自動升級 v1 → v2
+  // Migrate v1 CBC (deviceMasterKey), v2 data encrypted with deviceMasterKey,
+  // and alpha v0 ECB into v2 encrypted with aesKey.
   bool needUpgrade = false;
   auto tryUpgrade = [&](String& field) {
     if (field.isEmpty()) return;
-    uint8_t* buf = nullptr; size_t len = 0;
-    if (base64Decode(field, &buf, &len) && len > 0 && buf[0] != 0x02) {
-      String plain = decryptV1(field, aesKey);
-      if (!plain.isEmpty()) { field = encryptCBC(plain, aesKey); needUpgrade = true; }
+    String plain;
+    bool fieldNeedsMigration = false;
+    if (decryptVaultField(field, plain, &fieldNeedsMigration) && fieldNeedsMigration) {
+      String upgraded = encrypt(plain);
+      if (!upgraded.isEmpty()) { field = upgraded; needUpgrade = true; }
     }
-    if (buf) free(buf);
   };
   for (auto& a : accounts) {
     tryUpgrade(a.lb); tryUpgrade(a.sc);
@@ -801,7 +930,7 @@ bool isPinChar(uint8_t v) {
 // 10. 繪圖工具
 // ============================================================
 void drawClockBar() {
-  DateTime now = rtc.now();
+  DateTime now = localDisplayTime();
   const char* days[] = {"SUN","MON","TUE","WED","THU","FRI","SAT"};
   char buf[32];
   sprintf(buf, "%04d.%02d.%02d %02d:%02d:%02d %s",
@@ -883,26 +1012,24 @@ void drawBrowse() {
   Account& a = accounts[currentAccIdx];
   String name   = decrypt(a.lb);
   String secret = decrypt(a.sc);
-  DateTime now  = rtc.now();
+  uint32_t totpEpoch = rtcEpochNow();
 
   u8g2.setFont(u8g2_font_helvB10_tr);
   int w = u8g2.getStrWidth(name.c_str());
   if (w > 108) { u8g2.setFont(u8g2_font_6x10_tf); w = u8g2.getStrWidth(name.c_str()); }
   u8g2.setCursor((118 - w) / 2, 26); u8g2.print(name);
 
-  uint8_t sb[64]; int sl = b32Decode(secret, sb, 64);
-  if (sl > 0) {
-    TOTP totp(sb, sl);
-    char* code = totp.getCode(now.unixtime());
+  String code;
+  if (makeTotpCode(secret, totpEpoch, code)) {
     u8g2.setFont(u8g2_font_logisoso20_tn);
-    int cw = u8g2.getStrWidth(code);
+    int cw = u8g2.getStrWidth(code.c_str());
     u8g2.setCursor((118 - cw) / 2, 50); u8g2.print(code);
     u8g2.drawFrame(6, 54, 108, 5);
-    int fill = map(now.unixtime() % 30, 0, 30, 0, 106);
+    int fill = map(totpEpoch % 30, 0, 30, 0, 106);
     if (fill > 0) u8g2.drawBox(7, 55, fill, 3);
   } else {
     u8g2.setFont(u8g2_font_6x10_tf);
-    u8g2.drawStr(30, 46, "No TOTP Key");
+    u8g2.drawStr(21, 46, secret.isEmpty() ? "No TOTP Key" : "Invalid TOTP Key");
   }
 
   // 右側指示器
@@ -1152,32 +1279,6 @@ String escHtml(String s) {
   return s;
 }
 
-bool isValidTotpSecret(String s) {
-  s.trim();
-  if (s.isEmpty()) return true;
-  s.toUpperCase();
-  for (int i = 0; i < (int)s.length(); i++) {
-    char c = s[i];
-    if (c == ' ' || c == '-' || c == '\t' || c == '\r' || c == '\n') continue;
-    if (!((c >= 'A' && c <= 'Z') || (c >= '2' && c <= '7') || c == '=')) {
-      return false;
-    }
-  }
-  return true;
-}
-
-String normalizeTotpSecret(String s) {
-  s.trim();
-  s.toUpperCase();
-  String out = "";
-  for (int i = 0; i < (int)s.length(); i++) {
-    char c = s[i];
-    if (c == ' ' || c == '-' || c == '\t' || c == '\r' || c == '\n') continue;
-    out += c;
-  }
-  return out;
-}
-
 String htmlHead(const char* title) {
   return String("<!DOCTYPE html><html><head>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -1317,13 +1418,13 @@ void handleWebManage() {
   // F1: 自動校時加入 timezone offset
   h += "<script>"
        "var CSRF='" + csrf + "';"
-       "if(!sessionStorage.getItem('tsynced')){"
+       "if(!sessionStorage.getItem('tsynced_v2')){"
        "  var now=new Date();"
-       // getTimezoneOffset() 回傳分鐘，負號因為它是UTC-local
-       "  var localTs=Math.floor(now.getTime()/1000)-now.getTimezoneOffset()*60;"
+       "  var utcTs=Math.floor(now.getTime()/1000);"
+       "  var tzMin=-now.getTimezoneOffset();" // minutes east of UTC, display only
        "  fetch('/set_time',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},"
-       "    body:'t='+localTs+'&_csrf='+CSRF})"
-       "  .then(()=>sessionStorage.setItem('tsynced','1'));}"
+       "    body:'t='+utcTs+'&tz='+tzMin+'&_csrf='+CSRF})"
+       "  .then(()=>sessionStorage.setItem('tsynced_v2','1'));}"
        "</script>";
 
   // F4: 帳號列表，改回上下按鈕
@@ -1388,11 +1489,16 @@ void handleWebLogout() {
 
 void handleWebSetTime() {
   if (!checkCsrf()) { server.send(403, "", ""); return; }
-  if (server.hasArg("t")) {
-    unsigned long ts = strtoul(server.arg("t").c_str(), nullptr, 10);
-    if (ts > 1600000000UL && ts < 4102444800UL)
-      rtc.adjust(DateTime((uint32_t)ts));
+  if (!server.hasArg("t") || !server.hasArg("tz")) { server.send(400, "", ""); return; }
+  unsigned long utcTs = strtoul(server.arg("t").c_str(), nullptr, 10);
+  long timezoneOffset = strtol(server.arg("tz").c_str(), nullptr, 10);
+  if (utcTs <= 1600000000UL || utcTs >= 4102444800UL ||
+      timezoneOffset < -720 || timezoneOffset > 840) {
+    server.send(400, "", ""); return;
   }
+  rtc.adjust(DateTime((uint32_t)utcTs));
+  cfg.timezoneOffsetMinutes = (int16_t)timezoneOffset;
+  saveConfig();
   server.send(200, "text/plain", "OK");
 }
 
@@ -1974,12 +2080,12 @@ void loop() {
               sendStringReliable(decrypt(acc.pw));
               Keyboard.write(KEY_RETURN); break;
             case FILL_TOTP: {
-              String sec=decrypt(acc.sc);
-              uint8_t sb[64]; int sl=b32Decode(sec,sb,64);
-              if (sl>0) {
-                TOTP totp(sb,sl);
-                sendStringReliable(String(totp.getCode(rtc.now().unixtime())), 25);
+              String code;
+              if (makeTotpCode(decrypt(acc.sc), rtcEpochNow(), code)) {
+                sendStringReliable(code, 25);
                 Keyboard.write(KEY_RETURN);
+              } else {
+                feedback(200, 0xFF0000);
               }
               break;
             }
