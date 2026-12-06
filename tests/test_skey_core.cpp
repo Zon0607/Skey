@@ -276,6 +276,15 @@ void testLockoutParsingCookieEscape() {
   assert(skey::clampRemainingLockSec(1767225600U, 0U, 5) == 60U);
   assert(skey::clampRemainingLockSec(1767225600U, 0U, 10) == 600U);
   assert(skey::clampRemainingLockSec(0U, 0U, 5) == 0U);
+  // Sentinel when RTC was unavailable at lock time or clock wrapped
+  assert(skey::computeLockEndEpoch(0U, 60U) == skey::LOCK_EPOCH_UNAVAILABLE);
+  assert(skey::computeLockEndEpoch(1767225600U, 60U) == 1767225660U);
+  assert(skey::computeLockEndEpoch(1767225600U, 0U) == 0U);
+  assert(skey::computeLockEndEpoch(0xFFFFFFF0U, 60U) == skey::LOCK_EPOCH_UNAVAILABLE);
+  assert(skey::clampRemainingLockSec(skey::LOCK_EPOCH_UNAVAILABLE, 0U, 5) == 60U);
+  assert(skey::clampRemainingLockSec(skey::LOCK_EPOCH_UNAVAILABLE, 1767225600U, 10) == 600U);
+  assert(skey::clampRemainingLockSec(skey::LOCK_EPOCH_UNAVAILABLE, 0xFFFFFFFFU, 15) == 3600U);
+  assert(skey::clampRemainingLockSec(skey::LOCK_EPOCH_UNAVAILABLE, 1767225600U, 20) == 86400U);
 
   // Printable ASCII validation (HID safety)
   assert(skey::isPrintableAscii(""));

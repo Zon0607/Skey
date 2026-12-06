@@ -471,20 +471,27 @@ void deriveKeys() {
 
 void initDeviceKey() {
   Preferences prefs;
-  prefs.begin("skey", false);
+  if (!prefs.begin("skey", false)) showFatalError("NVS init failed");
   size_t len = prefs.getBytes("devkey", deviceMasterKey, 32);
   if (len != 32 && LittleFS.exists("/device.key")) {
     // v1 主密鑰遷移至 NVS 前先保留，避免既有 vault 無法讀取
     File legacyKey = LittleFS.open("/device.key", "r");
     if (legacyKey && legacyKey.size() == 32 && legacyKey.read(deviceMasterKey, 32) == 32) {
-      prefs.putBytes("devkey", deviceMasterKey, 32);
+      if (prefs.putBytes("devkey", deviceMasterKey, 32) != 32) {
+        legacyKey.close();
+        prefs.end();
+        showFatalError("NVS key save fail");
+      }
       len = 32;
     }
     if (legacyKey) legacyKey.close();
   }
   if (len != 32) {
     esp_fill_random(deviceMasterKey, 32);
-    prefs.putBytes("devkey", deviceMasterKey, 32);
+    if (prefs.putBytes("devkey", deviceMasterKey, 32) != 32) {
+      prefs.end();
+      showFatalError("NVS key save fail");
+    }
   }
   vaultV3Only = (prefs.getUChar("vaultVer", 0) >= 3);
   prefs.end();
@@ -637,65 +644,96 @@ bool verifyRecoveryString(const String& rc) {
   return ok;
 }
 
-void saveFailCounts() {
+bool saveFailCounts() {
   Preferences prefs;
-  prefs.begin("skey", false);
-  prefs.putInt("pinFail",     pinFailCount);
-  prefs.putBool("pinLocked",  pinLocked);
-  prefs.putUInt("pinLockEnd", pinLockEndEpoch);
-  prefs.putInt("rcFail",      rcFailCount);
-  prefs.putUInt("rcLockEnd",  rcLockEndEpoch);
-  prefs.putBool("rcWipe",     rcWipePending);
+  if (!prefs.begin("skey", false)) return false;
+  bool ok = (prefs.putInt("pinFail",     pinFailCount)    == sizeof(int32_t)) &&
+            (prefs.putBool("pinLocked",  pinLocked)       == 1U) &&
+            (prefs.putUInt("pinLockEnd", pinLockEndEpoch) == sizeof(uint32_t)) &&
+            (prefs.putInt("rcFail",      rcFailCount)     == sizeof(int32_t)) &&
+            (prefs.putUInt("rcLockEnd",  rcLockEndEpoch)  == sizeof(uint32_t)) &&
+            (prefs.putBool("rcWipe",     rcWipePending)   == 1U);
   prefs.end();
+  return ok;
 }
 
-void loadFailCounts() {
+void loadFailCounts(bool rtcPowerLost = false) {
   Preferences prefs;
-  prefs.begin("skey", true);
-  pinFailCount    = prefs.getInt("pinFail",    0);
-  pinLocked       = prefs.getBool("pinLocked", false);
-  pinLockEndEpoch = prefs.getUInt("pinLockEnd", 0);
-  rcFailCount     = prefs.getInt("rcFail",     0);
-  rcLockEndEpoch  = prefs.getUInt("rcLockEnd", 0);
-  rcWipePending   = prefs.getBool("rcWipe",    false);
-  prefs.end();
+  if (prefs.begin("skey", true)) {
+    pinFailCount    = prefs.getInt("pinFail",    0);
+    pinLocked       = prefs.getBool("pinLocked", false);
+    pinLockEndEpoch = prefs.getUInt("pinLockEnd", 0);
+    rcFailCount     = prefs.getInt("rcFail",     0);
+    rcLockEndEpoch  = prefs.getUInt("rcLockEnd", 0);
+    rcWipePending   = prefs.getBool("rcWipe",    false);
+    prefs.end();
+  }
 
   if (rcWipePending) rcWipeWaitRelease = true;
 
   uint32_t now = rtcEpochNow(true);
-  uint32_t pinRemSec = skey::clampRemainingLockSec(pinLockEndEpoch, now, pinFailCount);
+  uint32_t effectiveNow = rtcPowerLost ? 0U : now;
+  bool dirty = false;
+
+  uint32_t pinRemSec = skey::clampRemainingLockSec(pinLockEndEpoch, effectiveNow, pinFailCount);
   if (pinRemSec > 0) {
-    pinLockUntil = millis() + (unsigned long)pinRemSec * 1000UL;
-    if (now > 0 && pinLockEndEpoch > now + pinRemSec) pinLockEndEpoch = now + pinRemSec;
+    unsigned long until = millis() + (unsigned long)pinRemSec * 1000UL;
+    pinLockUntil = (until == 0) ? 1UL : until;
+    if (now > 0) {
+      uint32_t anchored = skey::computeLockEndEpoch(now, pinRemSec);
+      if (pinLockEndEpoch != anchored &&
+          (rtcPowerLost || pinLockEndEpoch == skey::LOCK_EPOCH_UNAVAILABLE || pinLockEndEpoch > anchored)) {
+        pinLockEndEpoch = anchored;
+        dirty = true;
+      }
+    }
   } else {
-    pinLockEndEpoch = 0;
+    if (pinLockEndEpoch != 0) {
+      pinLockEndEpoch = 0;
+      dirty = true;
+    }
     pinLockUntil = 0;
   }
 
-  uint32_t rcRemSec = skey::clampRemainingLockSec(rcLockEndEpoch, now, rcFailCount);
+  uint32_t rcRemSec = skey::clampRemainingLockSec(rcLockEndEpoch, effectiveNow, rcFailCount);
   if (rcRemSec > 0) {
-    rcLockUntil = millis() + (unsigned long)rcRemSec * 1000UL;
-    if (now > 0 && rcLockEndEpoch > now + rcRemSec) rcLockEndEpoch = now + rcRemSec;
+    unsigned long until = millis() + (unsigned long)rcRemSec * 1000UL;
+    rcLockUntil = (until == 0) ? 1UL : until;
+    if (now > 0) {
+      uint32_t anchored = skey::computeLockEndEpoch(now, rcRemSec);
+      if (rcLockEndEpoch != anchored &&
+          (rtcPowerLost || rcLockEndEpoch == skey::LOCK_EPOCH_UNAVAILABLE || rcLockEndEpoch > anchored)) {
+        rcLockEndEpoch = anchored;
+        dirty = true;
+      }
+    }
   } else {
-    rcLockEndEpoch = 0;
+    if (rcLockEndEpoch != 0) {
+      rcLockEndEpoch = 0;
+      dirty = true;
+    }
     rcLockUntil = 0;
   }
+
+  if (dirty) saveFailCounts();
 }
 
 void setPinLock(unsigned long lockMs) {
   if (lockMs == 0) return;
-  pinLockUntil = millis() + lockMs;
+  unsigned long until = millis() + lockMs;
+  pinLockUntil = (until == 0) ? 1UL : until;
   uint32_t nowEp = rtcEpochNow(true);
   uint32_t sec = (uint32_t)((lockMs + 999UL) / 1000UL);
-  pinLockEndEpoch = (nowEp > 0) ? (nowEp + sec) : 0;
+  pinLockEndEpoch = skey::computeLockEndEpoch(nowEp, sec);
 }
 
 void setRcLock(unsigned long lockMs) {
   if (lockMs == 0) return;
-  rcLockUntil = millis() + lockMs;
+  unsigned long until = millis() + lockMs;
+  rcLockUntil = (until == 0) ? 1UL : until;
   uint32_t nowEp = rtcEpochNow(true);
   uint32_t sec = (uint32_t)((lockMs + 999UL) / 1000UL);
-  rcLockEndEpoch = (nowEp > 0) ? (nowEp + sec) : 0;
+  rcLockEndEpoch = skey::computeLockEndEpoch(nowEp, sec);
 }
 
 void notePinSuccess() {
@@ -835,12 +873,13 @@ String generateRecoveryCode() {
 // ============================================================
 // 6. 帳號讀寫（一次性遷移至 v3 後鎖定）
 // ============================================================
-void markVaultV3Only() {
-  vaultV3Only = true;
+bool markVaultV3Only() {
   Preferences prefs;
-  prefs.begin("skey", false);
-  prefs.putUChar("vaultVer", 3);
+  if (!prefs.begin("skey", false)) return false;
+  bool ok = (prefs.putUChar("vaultVer", 3) == 1U) && (prefs.getUChar("vaultVer", 0) >= 3);
   prefs.end();
+  if (ok) vaultV3Only = true;
+  return ok;
 }
 
 uint32_t allocateAccountId() {
@@ -860,7 +899,9 @@ void loadAccounts() {
   accounts.clear();
   nextAccountId = 1;
   if (!LittleFS.exists("/vault.json")) {
-    markVaultV3Only();
+    if (!vaultV3Only && !markVaultV3Only()) {
+      showFatalError("NVS vaultVer fail");
+    }
     return;
   }
   File f = LittleFS.open("/vault.json", "r");
@@ -928,7 +969,9 @@ void loadAccounts() {
       savedOk = saveAccounts();
     }
     if (allDecodedOk && savedOk) {
-      markVaultV3Only();
+      if (!markVaultV3Only()) {
+        showFatalError("NVS vaultVer fail");
+      }
     }
   }
 }
@@ -2398,7 +2441,7 @@ void setup() {
     cfg.timeSyncedUtc = false;
     saveConfig();
   }
-  loadFailCounts();
+  loadFailCounts(rtcPowerLost);
   applyBrightness();
   loadAccounts();
   initWebServerRoutes();

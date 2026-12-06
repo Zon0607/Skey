@@ -818,6 +818,8 @@ inline bool decryptVaultFieldCore(const std::string& cb64,
 // ============================================================
 // 6. Lockout, Strict Parsing, Cookie & HTML Escape Helpers
 // ============================================================
+static constexpr uint32_t LOCK_EPOCH_UNAVAILABLE = 0xFFFFFFFFU;
+
 inline uint32_t getLockMs(int failCount) {
   if (failCount < 5)  return 0UL;
   if (failCount < 10) return 1UL  * 60UL * 1000UL;
@@ -830,12 +832,21 @@ inline bool isTimeActive(uint32_t untilMs, uint32_t nowMs) {
   return untilMs != 0U && static_cast<int32_t>(untilMs - nowMs) > 0;
 }
 
+inline uint32_t computeLockEndEpoch(uint32_t nowEpoch, uint32_t lockSec) {
+  if (lockSec == 0U) return 0U;
+  if (nowEpoch == 0U) return LOCK_EPOCH_UNAVAILABLE;
+  if (nowEpoch >= LOCK_EPOCH_UNAVAILABLE - lockSec) return LOCK_EPOCH_UNAVAILABLE;
+  return nowEpoch + lockSec;
+}
+
 inline uint32_t clampRemainingLockSec(uint32_t endEpoch, uint32_t nowEpoch, int failCount) {
-  if (endEpoch <= nowEpoch) return 0U;
-  uint32_t diff = endEpoch - nowEpoch;
+  if (endEpoch == 0U) return 0U;
   uint32_t maxSec = getLockMs(failCount) / 1000UL;
   if (maxSec == 0U) maxSec = 86400UL;
   if (maxSec > 86400UL) maxSec = 86400UL;
+  if (endEpoch == LOCK_EPOCH_UNAVAILABLE) return maxSec;
+  if (endEpoch <= nowEpoch) return 0U;
+  uint32_t diff = endEpoch - nowEpoch;
   return (diff > maxSec) ? maxSec : diff;
 }
 
