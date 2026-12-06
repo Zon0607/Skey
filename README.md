@@ -4,7 +4,7 @@
 
 **離線硬體密碼管理器 ・ Offline Hardware Password Manager**
 
-[![Version](https://img.shields.io/badge/version-2.0.5-blue.svg)](https://github.com/Zon0607/Skey)
+[![Version](https://img.shields.io/badge/version-2.0.6--Secure-blue.svg)](https://github.com/Zon0607/Skey)
 [![Platform](https://img.shields.io/badge/platform-ESP32--S3-green.svg)](https://www.espressif.com/)
 [![License](https://img.shields.io/badge/license-MIT-orange.svg)](LICENSE)
 [![PlatformIO](https://img.shields.io/badge/built%20with-PlatformIO-purple.svg)](https://platformio.org/)
@@ -32,9 +32,9 @@ SKey 是一款完全離線的硬體密碼管理裝置，以 ESP32-S3 為核心�
 | 📱 WiFi 管理介面 | 連上裝置 AP 後透過手機瀏覽器新增、編輯、排序帳號 |
 | 🔒 AES-256-CBC 加密 | 搭配 HMAC-SHA256 完整性驗證，HKDF 衍生獨立子金鑰 |
 | 🛡️ PIN 保護 | 6種字元組合（1/2/3/A/B/C），加鹽雜湊儲存，遞增式錯誤鎖定 |
-| 🆘 Recovery Code | 12碼緊急恢復碼，SHA-256 雜湊落地，明文不儲存 |
+| 🆘 Recovery Code | 12碼緊急恢復碼，加鹽 PBKDF2-HMAC-SHA256 雜湊落地，明文不儲存 |
 | 💾 NVS 密鑰儲存 | 主密鑰存於 ESP32 NVS 安全區域，比 LittleFS 更難提取 |
-| 🌙 亮度/震動調整 | 5階可調，即時生效 |
+| 🌙 亮度/震動與休眠 | 5階可調（即時生效），閒置 60 秒自動關閉 OLED 防烙印（任意鍵喚醒） |
 
 ---
 
@@ -76,7 +76,7 @@ GPIO 17 ───────── K3
 GPIO 18 ───────── K4
 
 ESP32-S3          震動馬達電路
-GPIO 4  ──[10kΩ]── NPN Base
+GPIO 13 ──[10kΩ]── NPN Base  （早期 v1.0 接線為 GPIO 4，可於 include/pin_config.h 調整）
                    NPN Collector ── 馬達(+) ── 3.3V
                    NPN Emitter   ── GND
                    二極體並聯於馬達兩端（陰極接+）
@@ -95,46 +95,59 @@ GPIO 4  ──[10kΩ]── NPN Base
 #### platformio.ini 參考設定
 
 ```ini
-[env:esp32s3-n16r8]
-platform = espressif32
+[platformio]
+default_envs = esp32s3-n16r8
+
+[env]
+platform = espressif32 @ ^6.13.0
 board = esp32-s3-devkitc-1
 framework = arduino
 
+monitor_speed = 921600
+build_unflags = -DARDUINO_USB_MODE=1
+
+build_flags = 
+    -DBOARD_HAS_PSRAM
+    -DARDUINO_USB_MODE=0
+    -DARDUINO_USB_CDC_ON_BOOT=0
+
+extra_scripts = pre:scripts/qrcode_c17.py
+
+lib_deps =
+    olikraus/U8g2 @ ^2.36.17
+    adafruit/RTClib @ ^2.1.4
+    ricmoo/QRCode @ ^0.0.1
+    bblanchon/ArduinoJson @ ^7.4.2
+    adafruit/Adafruit NeoPixel @ ^1.15.2
+
+[env:esp32s3-n16r8]
 board_upload.flash_size = 16MB
 board_build.partitions = default_16MB.csv
 board_build.arduino.memory_type = qio_opi
 board_build.f_flash = 80000000L
 board_build.flash_mode = qio
 
-monitor_speed = 921600
-
-build_flags = 
-    -DBOARD_HAS_PSRAM
-    -mfix-esp32-psram-cache-issue
-    -DARDUINO_USB_MODE=0      
-    -DARDUINO_USB_CDC_ON_BOOT=0 
-
-lib_deps =
-    olikraus/U8g2 @ ^2.36.17
-    adafruit/RTClib @ ^2.1.4
-    lucadentella/TOTP library @ ^1.1.0
-    ricmoo/QRCode @ ^0.0.1
-    bblanchon/ArduinoJson @ ^7.4.2
-    adafruit/Adafruit NeoPixel @ ^1.15.2
+[env:esp32s3-n8r2]
+board_upload.flash_size = 8MB
+board_build.partitions = default_8MB.csv
+board_build.arduino.memory_type = qio_qspi
+board_build.f_flash = 80000000L
+board_build.flash_mode = qio
 ```
 
 #### 燒錄步驟
 
 ```bash
 # 1. Clone 專案
-git clone [https://github.com/Zon0607/Skey.git](https://github.com/Zon0607/Skey.git)
+git clone https://github.com/Zon0607/Skey.git
 cd Skey
 
 # 2. 完整格式化裝置
 pio run --target erase 
 
-# 3. 編譯並燒錄韌體
+# 3. 編譯並燒錄韌體（預設 N16R8；若使用 N8R2 開發板請加 -e esp32s3-n8r2）
 pio run --target upload
+# N8R2: pio run -e esp32s3-n8r2 --target upload
 
 # 4. 開啟 Serial Monitor（選用）
 pio device monitor --baud 921600
@@ -185,6 +198,7 @@ pio device monitor --baud 921600
 | K3 任意 | 進入填入模式選單 |
 | K4 長按 | 進入 Wi-Fi 管理模式（顯示 QR Code）|
 | K1+K2 | 進入設定選單 |
+| 任意鍵（休眠時） | 僅喚醒 OLED 螢幕，不觸發按鍵操作 |
 
 #### 填入模式選單（K3進入）
 
@@ -210,14 +224,14 @@ pio device monitor --baud 921600
 ### Wi-Fi 管理介面
 
 1. 在主介面長按 K4 進入管理模式
-2. OLED 顯示 QR Code 與 Wi-Fi 密碼（每次開機隨機產生）
+2. OLED 顯示 QR Code 與 Wi-Fi 密碼（每次進入皆隨機產生）
 3. 手機掃描 QR Code 或手動連接 `SKey-Admin`
 4. 開啟瀏覽器，輸入裝置 PIN 登入
 5. 可進行以下操作：
-   - 新增 / 編輯 / 刪除帳號
+   - 新增 / 編輯 / 刪除帳號（支援 UTF-8 標籤；帳號與密碼限制為可列印 ASCII 以確保 USB HID 填入正確；編輯頁預設不回填舊密碼與 TOTP 密鑰，點擊 `Show` 才透過 `POST /reveal` 動態載入並於 15 秒後自動隱藏）
    - 上下排序帳號
    - 修改 PIN（需先驗證舊 PIN）
-6. 按 K4 短按或長按退出管理模式
+6. 按 K4 短按或長按退出管理模式（閒置超過 10 分鐘亦會自動關閉 AP 與工作階段）
 
 > 管理介面採用 CSRF 防護、Session Cookie（SameSite=Strict），所有帳號資料傳輸後立即加密儲存。
 
@@ -230,29 +244,48 @@ pio device monitor --baud 921600
 | AES-256-CBC | 所有帳號資料加密，每筆使用獨立隨機 IV |
 | HMAC-SHA256 | 解密前驗證資料完整性，防止篡改 |
 | HKDF 子金鑰 | AES 與 HMAC 使用獨立衍生子金鑰 |
-| PIN 加鹽雜湊 | SHA-256(salt + PIN)，salt 隨機產生，明文不儲存 |
+| PIN 加鹽雜湊 | PBKDF2-HMAC-SHA256（10,000 次迭代 + 隨機 salt），明文不儲存 |
 | NVS 主密鑰 | 儲存於 ESP32 NVS 區域，比 LittleFS 更難提取 |
-| 遞增式鎖定 | 失敗 5/10/15 次分別鎖定 1/10/60 分鐘，20 次永久鎖定 |
-| Recovery Code | 12 碼（1/2/3/A/B/C 字元集），SHA-256 雜湊儲存 |
-| CSRF 防護 | 所有 POST 路由驗證 session 衍生 token |
+| 遞增式鎖定 | 失敗 5/10/15 次分別鎖定 1/10/60 分鐘，20 次永久鎖定（本機與 Web 共用 NVS 持久化計數） |
+| Recovery Code | 12 碼（1/2/3/A/B/C 字元集），加鹽 PBKDF2-HMAC-SHA256 儲存 |
+| CSRF 防護 | 所有 POST 路由驗證 session 衍生 token（含登出） |
 | XSS 防護 | 所有 HTML 輸出進行完整 Escape |
 
 ---
 
 ### 版本更新紀錄
 
+#### v2.0.6-Secure（安全硬化、狀態機與 TOTP 穩定性全面修復）
+- **加密與驗證強化**：PIN 與 Recovery Code 改採加鹽 PBKDF2-HMAC-SHA256 (10,000 次迭代)；恢復 Vault v3 (`0x03`) 格式，完成舊版遷移後即永久關閉 v0/v1/v2 降級路徑；改採 `volatile` 記憶體清除與存檔失敗回滾。
+- **防暴力破解補齊**：每次 PIN / Recovery 失敗即時持久化至 NVS；Web `/auth` 與 `/verifyoldpin` 共用同一套持久化鎖定與永久鎖定機制；修改 PIN 後立即輪換 Session Cookie。
+- **Web 編輯頁按需解密**：`/edit` 頁面預設不於 HTML 回傳密碼與 TOTP 密鑰明文，點擊 `Show` 才經由 CSRF 保護的 `POST /reveal` 動態載入，並於 15 秒後或離開頁面時自動清空隱藏。
+- **TOTP 與 RTC 穩定性修正**：TOTP 改以 mbedTLS HMAC-SHA1 計算（支援至 128 bytes 密鑰、強化 Base32 驗證），I2C 匯流排鎖定為 100kHz，DS3231 直接讀取並檢查 I2C 回傳、寫入回讀驗證、BCD、12/24 小時制與異常跳變濾波，根除驗證碼偶發錯誤。
+- **USB HID 與帳號穩定性**：限制帳號/密碼為可列印 ASCII（排除控制字元與非 ASCII HID 鍵碼誤觸），填入結束呼叫 `Keyboard.releaseAll()`；Web 帳號操作改採穩定 ID 防競態誤刪。
+- **狀態機與省電防烙印修正**：修復 `MODE_PIN_LOCKED` 無法進入 Recovery（並於新 PIN 確認後才解鎖）、修復 `MODE_RC_WIPE` 長按/取消死碼、OLED 改採 Dirty-Flag 節流 + 60 秒自動休眠、Web AP 10 分鐘閒置自動關閉、Vault/Config 原子寫檔、並於 [platformio.ini](platformio.ini) 新增 `esp32s3-n8r2` 與 `esp32s3-n16r8` 環境設定。
+
 #### v2.0.5（儲存格式修正與 TOTP 修復）
 - 新寫入的 vault 欄位統一以 HKDF 衍生的 AES 子金鑰加密。
 - 保留並遷移 v1 LittleFS 主金鑰，開機時會將 v1 CBC、舊主金鑰寫入的 v2，以及 alpha v0 ECB 資料重寫為 v2 格式。
 - RTC 固定保存 UTC Unix 時間以計算 TOTP；Web 校時會額外保存瀏覽器時區，OLED 則以該當地時區顯示。
 
-#### v2.0.4（安全升級）
-- PIN 改存 SHA-256(salt+PIN)，明文不落地
+> ⚠️ **已知安全與穩定性問題（已於 `v2.0.6-Secure` 修復，不建議留存使用）**
+> - **Vault 版本與降級風險**：合併衝突使 Vault 版本識別退回 `0x02`（未能隔離 `0x03`），且遷移完成後未永久關閉 v0/v1/v2 降級路徑（仍可能退回硬編碼 v0 金鑰與未認證 CBC）。
+> - **承襲 `v2.0.4` 之缺陷**：單輪 SHA-256 PIN／未加鹽 Recovery 雜湊、重開機洗掉前 4 次 PIN 失敗、Web 與本機鎖定未持久同步、`MODE_PIN_LOCKED` / `MODE_RC_WIPE` 狀態機死碼，以及 `TOTP-Arduino` 有號位移 UB 與未檢查 DS3231 I2C 回傳造成的間歇性 TOTP 錯碼。
+
+#### v2.0.4（原標記 `v2.0.4-Secure`，已移除 Secure 標記）
+- PIN 改存 `SHA-256(salt+PIN)`，明文不落地
 - AES 主密鑰移至 NVS
 - HMAC-SHA256 完整性驗證，HKDF 衍生獨立子金鑰
 - 遞增式鎖定，失敗計數跨重開機持久化
 - CSRF 防護、XSS Escape 補完整
 - Web 改 PIN 需先驗證舊 PIN
+
+> ⚠️ **已知安全漏洞與嚴重問題（因此移除 `Secure` 標記，請升級至 `v2.0.6-Secure`）**
+> - **雜湊強度不足**：PIN 僅採單輪 `SHA-256(salt+PIN)`、Recovery Code 採未加鹽單輪 `SHA-256`（皆於 `v2.0.6-Secure` 升級為 10,000 次加鹽 PBKDF2-HMAC-SHA256）。
+> - **暴力破解與鎖定繞過**：NVS 僅在跨階（第 5/10/15/20 次）寫入，重開機即可洗掉前 4 次嘗試；Web `/auth` 與 `/verifyoldpin` 失敗計數未寫入 NVS、不共用永久鎖定且跨重開機歸零。
+> - **加密認證與寫檔缺陷**：`decrypt()` 永久保留未認證 v1 CBC 與硬編碼金鑰 v0 ECB 降級路徑，v2 欄位實以原始 `deviceMasterKey` 而非 HKDF `aesKey` 加密；設定與 Vault 非原子寫檔（斷電可能損毀）。
+> - **Web Session 與輸出暴露**：Session Token 僅 16 字元且採非常數時間比對、`Cookie` 以 `indexOf()` 寬鬆比對、`/logout` 缺少 CSRF 驗證、`/edit` 直接把密碼與 TOTP 明文嵌入 HTML。
+> - **狀態機死碼與 HID／TOTP 錯誤**：`MODE_PIN_LOCKED` 無法進入 Recovery、Recovery 50 次失敗長按／取消處於死碼路徑、HID 未過濾非 ASCII／控制字元、DS3231 混存當地時間且未檢查 I2C／TOTP 位移溢位導致驗證碼偶發錯誤。
 
 #### v2.0.0 – v2.0.3（功能完善）
 - 按鍵重構：1/2/3/A/B/C 六種輸入
@@ -298,9 +331,9 @@ SKey is a fully offline hardware password manager powered by the ESP32-S3 microc
 | 📱 WiFi Management Portal | Add, edit, delete, and reorder credentials via a mobile browser by connecting to the device's local Access Point (AP). |
 | 🔒 AES-256-CBC Encryption | Combined with HMAC-SHA256 integrity verification, using HKDF to derive independent subkeys. |
 | 🛡️ PIN Protection | Utilizes 6 distinct character combinations (1/2/3/A/B/C) stored as salted hashes, featuring an incremental rate-limiting lockout mechanism. |
-| 🆘 Recovery Code | A 12-character emergency recovery code saved via SHA-256 hashing; the raw plain text is never stored. |
+| 🆘 Recovery Code | A 12-character emergency recovery code saved via salted PBKDF2-HMAC-SHA256 hashing; the raw plain text is never stored. |
 | 💾 NVS Key Storage | The master encryption key is securely stored within the ESP32 Non-Volatile Storage (NVS) area, making it significantly harder to extract than files in LittleFS. |
-| 🌙 Display & Haptics Adjustment | 5 levels of adjustable screen brightness and vibration intensity with instant feedback. |
+| 🌙 Display, Haptics & Sleep | 5 levels of adjustable screen brightness and vibration intensity with instant feedback; OLED auto-sleeps after 60s of inactivity (any key wakes). |
 
 ---
 
@@ -310,7 +343,7 @@ SKey is a fully offline hardware password manager powered by the ESP32-S3 microc
 |------|------|------|------|------| 
 | ESP32-S3 Dev Board | Supports USB OTG | 1 | Main Controller | 161$NTD [shopee](https://shopee.tw/ESP32-S3%E6%A0%B8%E5%BF%83%E6%9D%BFN8R2%E5%85%BC%E5%AE%B9DevKitC-1-WROOM-1-ESP32S3-i.405745673.24795173794) |
 | OLED Display | SSD1306, 128×64, I2C | 1 | Display Interface | 63$NTD [shopee](https://shopee.tw/0.96%E5%AF%B8OLED%E9%A1%AF%E7%A4%BA%E5%B1%8F12864%E5%B1%8F%E6%A8%A1%E5%A1%8A%E5%B8%B6%E7%9F%A9%E9%99%A34%E5%80%8B%E6%8C%89%E9%8D%B5%E6%8E%A5%E5%8F%A3-%E9%8D%B5%E7%9B%A4IIC-SSD1306-i.405745673.28580133513) |
-| RTC Module | DS3231 | 1 | Real-Time Clock (Time source for TOTP) | 63$NTD [shopee](https://shopee.tw/DS3231-AT24C32-%E9%AB%9高%E7%B2%BE%E5%BA%A6%E6%99%82%E9%90%98%E6%A8%A1%E5%A1%8A-IIC%E6%A8%A1%E5%A1%8A-%E5%AD%98%E5%84%B2%E6%A8%A1%E5%A1%8A-i.405745673.56801274577) |
+| RTC Module | DS3231 | 1 | Real-Time Clock (Time source for TOTP) | 63$NTD [shopee](https://shopee.tw/DS3231-AT24C32-%E9%AB%98%E7%B2%BE%E5%BA%A6%E6%99%82%E9%90%98%E6%A8%A1%E5%A1%8A-IIC%E6%A8%A1%E5%A1%8A-%E5%AD%98%E5%84%B2%E6%A8%A1%E5%A1%8A-i.405745673.56801274577) |
 | Flat Vibration Motor | 3V | 1 | Haptic Feedback | 8$NTD [shopee](https://shopee.tw/1030%E6%89%81%E5%B9%B3%E6%89%8B%E6%A9%9F%E9%A6%AC%E9%81%94-%E9%9C%87%E5%8B%95%E5%99%A8%E9%A6%AC%E9%81%94%E5%B0%8F%E5%9E%8B%E9%9C%87%E5%8B%95%E6%8C%AF%E5%AD%90%E9%A6%AC%E9%81%94%E5%BE%AE%E5%9E%8B%E9%9B%BB%E6%A9%9F-i.405745673.17469624966) |
 | NPN Transistor | S8050 or 2N2222 | 1 | Motor Driver | N/A |
 | Diode | 1N4148 or 1N4007 | 1 | Flyback Protection (Motor Back-EMF) | N/A |
@@ -344,7 +377,7 @@ GPIO 17 ───────── K3
 GPIO 18 ───────── K4
 
 ESP32-S3          Vibration Motor Circuit
-GPIO 4  ──[10kΩ]── NPN Base
+GPIO 13 ──[10kΩ]── NPN Base  (Early v1.0 used GPIO 4; configurable in include/pin_config.h)
 NPN Collector ── Motor(-)
 3.3V          ── Motor(+)
 NPN Emitter   ── GND
@@ -365,47 +398,59 @@ NPN Emitter   ── GND
 #### platformio.ini Configuration Reference
 
 ```ini
-[env:esp32s3-n16r8]
-platform = espressif32
+[platformio]
+default_envs = esp32s3-n16r8
+
+[env]
+platform = espressif32 @ ^6.13.0
 board = esp32-s3-devkitc-1
 framework = arduino
 
+monitor_speed = 921600
+build_unflags = -DARDUINO_USB_MODE=1
+
+build_flags = 
+    -DBOARD_HAS_PSRAM
+    -DARDUINO_USB_MODE=0
+    -DARDUINO_USB_CDC_ON_BOOT=0
+
+extra_scripts = pre:scripts/qrcode_c17.py
+
+lib_deps =
+    olikraus/U8g2 @ ^2.36.17
+    adafruit/RTClib @ ^2.1.4
+    ricmoo/QRCode @ ^0.0.1
+    bblanchon/ArduinoJson @ ^7.4.2
+    adafruit/Adafruit NeoPixel @ ^1.15.2
+
+[env:esp32s3-n16r8]
 board_upload.flash_size = 16MB
 board_build.partitions = default_16MB.csv
 board_build.arduino.memory_type = qio_opi
 board_build.f_flash = 80000000L
 board_build.flash_mode = qio
 
-monitor_speed = 921600
-
-build_flags = 
-    -DBOARD_HAS_PSRAM
-    -mfix-esp32-psram-cache-issue
-    -DARDUINO_USB_MODE=0      
-    -DARDUINO_USB_CDC_ON_BOOT=0 
-
-lib_deps =
-    olikraus/U8g2 @ ^2.36.17
-    adafruit/RTClib @ ^2.1.4
-    lucadentella/TOTP library @ ^1.1.0
-    ricmoo/QRCode @ ^0.0.1
-    bblanchon/ArduinoJson @ ^7.4.2
-    adafruit/Adafruit NeoPixel @ ^1.15.2
-
+[env:esp32s3-n8r2]
+board_upload.flash_size = 8MB
+board_build.partitions = default_8MB.csv
+board_build.arduino.memory_type = qio_qspi
+board_build.f_flash = 80000000L
+board_build.flash_mode = qio
 ```
 
 #### Flashing Steps
 
 ```bash
 # 1. Clone the project repository
-git clone [https://github.com/Zon0607/Skey.git](https://github.com/Zon0607/Skey.git)
+git clone https://github.com/Zon0607/Skey.git
 cd Skey
 
 # 2. Fully erase the device flash
 pio run --target erase 
 
-# 3. Compile and upload the firmware
+# 3. Compile and upload the firmware (default: N16R8; pass -e esp32s3-n8r2 for N8R2 boards)
 pio run --target upload
+# N8R2: pio run -e esp32s3-n8r2 --target upload
 
 # 4. Open Serial Monitor (Optional)
 pio device monitor --baud 921600
@@ -458,6 +503,7 @@ Enter Main UI
 | K3 Any Press | Enter the Auto-Fill Mode Selection Menu. |
 | K4 Long Press | Activate Wi-Fi Admin Mode (Displays portal QR Code). |
 | K1+K2 Simultaneously | Enter the Device Settings Menu. |
+| Any Key (when OLED asleep) | Wakes OLED display only without triggering unintended actions. |
 
 #### Auto-Fill Selection Menu (Triggered by K3)
 
@@ -483,16 +529,16 @@ Enter Main UI
 ### Wi-Fi Management Portal
 
 1. Long press **K4** on the main screen to enter Web Admin Mode.
-2. The OLED screen will display a QR Code and a Wi-Fi password (randomly generated on each boot).
+2. The OLED screen will display a QR Code and a Wi-Fi password (randomly generated each time Web Admin Mode starts).
 3. Scan the QR Code with your smartphone or connect manually to the SSID: `SKey-Admin`.
 4. Open a browser on your phone and type in the device PIN to authenticate and log in.
 5. Supported operations on the dashboard:
-* Add, Edit, or Delete account items.
+* Add, Edit, or Delete account items (UTF-8 labels supported; usernames/passwords restricted to printable ASCII for reliable USB HID injection; `/edit` leaves passwords and TOTP secrets blank by default and loads them on demand via `Show` -> `POST /reveal` with 15s auto-hide).
 * Reorder and sort accounts (Move Up / Move Down).
 * Change device PIN (Requires current PIN validation).
 
 
-6. Short or long press **K4** to exit Web Admin Mode and shut down the AP.
+6. Short or long press **K4** to exit Web Admin Mode and shut down the AP (also auto-closes after 10 minutes of inactivity).
 
 > The web portal implements comprehensive CSRF protection, Session Cookies (`SameSite=Strict`), and encrypts all account payload inputs immediately upon receipt.
 
@@ -505,23 +551,35 @@ Enter Main UI
 | AES-256-CBC | All credential data is encrypted at rest; every entry utilizes an independent, pseudo-random IV. |
 | HMAC-SHA256 | Validates data integrity prior to decryption to prevent ciphertext tampering or padding oracle attacks. |
 | HKDF Derivation | Employs HMAC-based Extract-and-Expand Key Derivation to split distinct subkeys for AES and HMAC operations. |
-| Salted PIN Hashing | Evaluates `SHA-256(salt + PIN)`. The salt is randomly generated at setup; raw PIN plain text is discarded. |
+| Salted PIN Hashing | Evaluates PBKDF2-HMAC-SHA256 (10,000 iterations) with a random salt; raw PIN plain text is discarded. |
 | NVS Master Key | The master cryptographic key is locked within the ESP32 NVS security compartment, preventing conventional file-system extractions. |
-| Incremental Lockout | Authentication failures at 5/10/15 attempts enforce a cooldown of 1/10/60 minutes respectively. Permanent lockout executes at 20 consecutive failures. |
-| Recovery Hashing | The 12-digit recovery string (drawn from the 1/2/3/A/B/C character set) is saved exclusively as a SHA-256 cryptographic hash. |
-| CSRF Protection | Enforces anti-CSRF challenge token validation across all state-changing POST endpoints on the local webserver. |
+| Incremental Lockout | Authentication failures at 5/10/15 attempts enforce a cooldown of 1/10/60 minutes respectively. Permanent lockout executes at 20 consecutive failures, shared and persisted across physical and web interfaces. |
+| Recovery Hashing | The 12-digit recovery string (drawn from the 1/2/3/A/B/C character set) is saved exclusively as a salted PBKDF2-HMAC-SHA256 hash. |
+| CSRF Protection | Enforces anti-CSRF challenge token validation across all state-changing POST endpoints (including logout) on the local webserver. |
 | XSS Mitigation | Sanitizes and applies contextual escaping to all dynamic HTML outputs rendered by the web application. |
 
 ---
 
 ### Changelog
 
+#### v2.0.6-Secure (Security Hardening, State-Machine & TOTP Reliability Fixes)
+* **Cryptographic & Auth Hardening**: Upgraded PIN and Recovery Code hashing to salted PBKDF2-HMAC-SHA256 (10,000 iterations). Restored authenticated vault format `v3` (`0x03`) and permanently disabled legacy v0/v1/v2 fallback paths once vault migration completes. Added volatile memory wiping and rollback on config save failures.
+* **Complete Brute-Force Protection**: Persisted every PIN/Recovery failure immediately to NVS, and unified Web `/auth` and `/verifyoldpin` endpoints with the same persistent lockout and permanent lockout policy; rotated session cookies after PIN changes.
+* **On-Demand Secret Reveal on `/edit`**: Left passwords and TOTP secrets blank in `/edit` HTML by default, adding `Show` buttons that dynamically fetch values via CSRF-protected `POST /reveal` and auto-clear after 15 seconds or on `pagehide`.
+* **TOTP & DS3231 Reliability Fixes**: Replaced `TOTP-Arduino` with direct mbedTLS HMAC-SHA1 (RFC 6238/4226, up to 128-byte secrets, strict Base32 validation), locked shared I2C to 100kHz, and added direct DS3231 register reads with I2C/BCD/12-24h/calendar checks, write readback verification, and glitch filtering to eliminate intermittent wrong OTP codes.
+* **USB HID & Account Reliability**: Restricted usernames/passwords to printable ASCII to prevent non-ASCII/control-char HID key misinterpretation, added `Keyboard.releaseAll()`, and switched Web portal account actions to stable account IDs.
+* **State-Machine & Power-Saving Fixes**: Fixed `MODE_PIN_LOCKED` blocking entry to Recovery Code (unlocking only after confirming the new PIN), fixed non-blocking `MODE_RC_WIPE` hold/cancel handling, added OLED dirty-flag throttling + 60s auto-sleep, added 10m Web AP idle auto-off, atomic file writes (`.tmp` + `rename`), and `esp32s3-n8r2` / `esp32s3-n16r8` environments in [platformio.ini](platformio.ini).
+
 #### v2.0.5 (Storage Format and TOTP Fixes)
 * New vault fields are encrypted with the HKDF-derived AES subkey.
 * The v1 LittleFS master key is preserved before migration; v1 CBC, legacy-master-key v2, and alpha v0 ECB fields are upgraded to v2 on boot.
 * The RTC stores a UTC Unix timestamp for TOTP, while the OLED renders the browser-provided local timezone.
 
-#### v2.0.4 (Security Hardening Upgrade)
+> ⚠️ **Known Security & Reliability Issues (Fixed in `v2.0.6-Secure`)**
+> * **Vault Version & Legacy Downgrade**: A merge conflict reverted vault version detection to `0x02` (failing to isolate `0x03`), and legacy v0/v1/v2 fallback paths remained permanently enabled after migration.
+> * **Inherited `v2.0.4` Issues**: Single-round SHA-256 PIN and unsalted Recovery hashes, NVS fail-count reset via reboot before 5 attempts, unpersisted/unshared Web lockout, `MODE_PIN_LOCKED` / `MODE_RC_WIPE` state-machine deadlocks, and intermittent wrong TOTP codes from signed-shift UB in `TOTP-Arduino` and unchecked DS3231 I2C reads.
+
+#### v2.0.4 (Formerly `v2.0.4-Secure`; `Secure` Label Removed)
 
 * Refactored PIN validation to use `SHA-256(salt + PIN)`; eliminated plain-text exposure in storage.
 * Relocated the master AES key to the hardware-isolated NVS partition.
@@ -529,6 +587,13 @@ Enter Main UI
 * Implemented persistent, cross-reboot failure counters for the incremental lockout system.
 * Incorporated anti-CSRF mechanism and comprehensive contextual HTML escaping for XSS protection.
 * Required current PIN verification before processing PIN modifications via the web interface.
+
+> ⚠️ **Known Security Vulnerabilities & Critical Issues (`Secure` Label Removed — Please Upgrade to `v2.0.6-Secure`)**
+> * **Weak Hashing**: Used single-round `SHA-256(salt + PIN)` and unsalted single-round `SHA-256` for Recovery Codes (upgraded to 10,000-iteration salted PBKDF2-HMAC-SHA256 in `v2.0.6-Secure`).
+> * **Brute-Force & Lockout Bypasses**: Failure counts were only persisted to NVS on tier thresholds (5/10/15/20), allowing attackers to reset the first 4 attempts by rebooting; Web `/auth` and `/verifyoldpin` used separate unpersisted RAM counters and ignored permanent lockout.
+> * **Crypto Downgrade & Non-Atomic Storage**: `decrypt()` kept permanent unauthenticated v1 CBC and hardcoded-key v0 ECB fallback paths, while v2 fields were encrypted with `deviceMasterKey` instead of the HKDF `aesKey`; config and vault writes were non-atomic.
+> * **Web Session & Secret Exposure**: Short 16-char session tokens with non-constant-time comparison, loose `Cookie.indexOf()` matching, missing CSRF on `/logout`, and plaintext passwords/TOTP secrets embedded directly in `/edit` HTML.
+> * **State-Machine Deadlocks & HID/TOTP Bugs**: `MODE_PIN_LOCKED` blocked entry to Recovery Code, `MODE_RC_WIPE` hold/cancel was unreachable dead code, HID did not filter non-ASCII/control characters, and DS3231 local-time storage + unchecked I2C/`TOTP-Arduino` shifts caused intermittent OTP failures.
 
 #### v2.0.0 – v2.0.3 (Feature Polish & UI Refinement)
 
