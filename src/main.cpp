@@ -66,6 +66,7 @@
 #define FILL_DONE_MS            1500
 #define WEB_CONNECTED_MS        2000
 #define OLED_SLEEP_MS           (60UL * 1000UL)
+#define OLED_FIRST_BOOT_SLEEP_MS (3UL * 60UL * 1000UL)
 #define WEB_IDLE_TIMEOUT_MS     (10UL * 60UL * 1000UL)
 #define SCREEN_PIN_TIME_LOCKED  (-2)
 #define SCREEN_RC_TIME_LOCKED   (-3)
@@ -309,13 +310,16 @@ uint32_t remainingLockSeconds(unsigned long lockUntil, unsigned long now) {
 }
 
 bool writeJsonAtomic(const char* finalPath, const char* tmpPath, JsonDocument& doc) {
+  size_t expected = measureJson(doc);
+  if (expected == 0) return false;
   if (LittleFS.exists(tmpPath)) LittleFS.remove(tmpPath);
   File f = LittleFS.open(tmpPath, "w");
   if (!f) return false;
   size_t written = serializeJson(doc, f);
   f.flush();
+  size_t fileSize = f.size();
   f.close();
-  if (written == 0) {
+  if (written != expected || fileSize != expected) {
     LittleFS.remove(tmpPath);
     return false;
   }
@@ -2433,7 +2437,6 @@ void loop() {
   // ── RC 50 次失敗待確認清除（必須在阻塞式 getButton() 之前處理）────
   if (rcWipePending || currentMode == MODE_RC_WIPE) {
     if (webServerRunning) { delay(150); stopWebServer(); }
-    wakeOled();
     currentMode = MODE_RC_WIPE;
 
     static unsigned long wipeHoldStart = 0;
@@ -2441,7 +2444,16 @@ void loop() {
     bool k2 = (digitalRead(PIN_K2) == LOW);
     bool k3 = (digitalRead(PIN_K3) == LOW);
     bool k4 = (digitalRead(PIN_K4) == LOW);
-    if (k1 || k2 || k3 || k4) recordActivity();
+    if (k1 || k2 || k3 || k4) {
+      recordActivity();
+      if (oledAsleep) {
+        wakeOled();
+        rcWipeWaitRelease = true;
+        wipeHoldStart = 0;
+        delay(50);
+        return;
+      }
+    }
 
     if (rcWipeWaitRelease) {
       wipeHoldStart = 0;
@@ -2470,12 +2482,16 @@ void loop() {
       }
     }
 
+    if (!oledAsleep && (millis() - lastActivityMs) >= OLED_SLEEP_MS) {
+      sleepOled();
+    }
     int curWipeRem = -1;
     if (wipeHoldStart > 0) {
       unsigned long elapsed = millis() - wipeHoldStart;
       curWipeRem = (elapsed < 5000UL) ? (int)((5000UL - elapsed + 999UL) / 1000UL) : 0;
     }
-    if (oledDirty || lastDrawnMode != (int)MODE_RC_WIPE || curWipeRem != lastDrawnWipeRem) {
+    if (!oledAsleep &&
+        (oledDirty || lastDrawnMode != (int)MODE_RC_WIPE || curWipeRem != lastDrawnWipeRem)) {
       lastDrawnMode = (int)MODE_RC_WIPE;
       lastDrawnWipeRem = curWipeRem;
       u8g2.clearBuffer();
@@ -2573,8 +2589,12 @@ void loop() {
       markOledDirty();
       return;
     }
+    if (!oledAsleep && (millis() - lastActivityMs) >= OLED_SLEEP_MS) {
+      sleepOled();
+    }
     uint32_t rem = remainingLockSeconds(pinLockUntil, now_ms);
-    if (oledDirty || lastDrawnMode != SCREEN_PIN_TIME_LOCKED || rem != lastDrawnLockRem) {
+    if (!oledAsleep &&
+        (oledDirty || lastDrawnMode != SCREEN_PIN_TIME_LOCKED || rem != lastDrawnLockRem)) {
       lastDrawnMode = SCREEN_PIN_TIME_LOCKED;
       lastDrawnLockRem = rem;
       u8g2.clearBuffer();
@@ -2601,8 +2621,12 @@ void loop() {
       markOledDirty();
       return;
     }
+    if (!oledAsleep && (millis() - lastActivityMs) >= OLED_SLEEP_MS) {
+      sleepOled();
+    }
     uint32_t rem = remainingLockSeconds(rcLockUntil, now_ms);
-    if (oledDirty || lastDrawnMode != SCREEN_RC_TIME_LOCKED || rem != lastDrawnLockRem) {
+    if (!oledAsleep &&
+        (oledDirty || lastDrawnMode != SCREEN_RC_TIME_LOCKED || rem != lastDrawnLockRem)) {
       lastDrawnMode = SCREEN_RC_TIME_LOCKED;
       lastDrawnLockRem = rem;
       u8g2.clearBuffer();
@@ -3026,14 +3050,18 @@ void loop() {
   }
 
   // ── 繪製 ──────────────────────────────────────────────────────
+  unsigned long sleepLimit = (currentMode == MODE_FIRST_BOOT)
+      ? OLED_FIRST_BOOT_SLEEP_MS
+      : OLED_SLEEP_MS;
+  if (!oledAsleep && (millis() - lastActivityMs) >= sleepLimit) {
+    sleepOled();
+  }
+  if (oledAsleep) {
+    delay((currentMode == MODE_CONFIG || currentMode == MODE_WEB_CONNECTED) ? 2 : 20);
+    return;
+  }
+
   if (currentMode == MODE_BROWSE) {
-    if (!oledAsleep && (millis() - lastActivityMs) >= OLED_SLEEP_MS) {
-      sleepOled();
-    }
-    if (oledAsleep) {
-      delay(20);
-      return;
-    }
     uint32_t nowUtc = rtcEpochNow();
     bool retryRtcZero = (nowUtc == 0) && ((millis() - lastBrowseRtcRetryMs) >= 1000UL);
     bool needRedraw = oledDirty ||
