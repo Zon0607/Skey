@@ -288,8 +288,11 @@ inline void sleepOled() {
     oledAsleep = true;
   }
 }
+inline unsigned long nonZeroMs(unsigned long t) { return (t == 0UL) ? 1UL : t; }
 
 void showFatalError(const char* msg) {
+  if (webServerRunning) stopWebServer();
+  if (oledAsleep) wakeOled();
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x10_tf);
   u8g2.drawStr(2, 16, "!! FATAL ERROR !!");
@@ -418,9 +421,11 @@ DateTime localDisplayTime(uint32_t utcEpoch) {
 // ============================================================
 String encrypt(const String& p) {
   if (p.isEmpty()) return "";
+  std::string pt(p.c_str());
+  skey::ScopedStdStringWipe wipePt{pt};
   std::string outB64;
   if (!skey::encryptAuthenticated(
-          std::string(p.c_str()), aesKey, hmacKey, 0x03, fillEspRandom, outB64)) {
+          pt, aesKey, hmacKey, 0x03, fillEspRandom, outB64)) {
     return "";
   }
   return String(outB64.c_str());
@@ -450,7 +455,9 @@ String normalizeTotpSecret(const String& s) {
 
 bool makeTotpCode(const String& secret, uint32_t utcEpoch, String& code) {
   char out[7] = {0};
-  if (!skey::generateTotpCode(std::string(secret.c_str()), utcEpoch, out)) {
+  std::string secStr(secret.c_str());
+  skey::ScopedStdStringWipe wipeSec{secStr};
+  if (!skey::generateTotpCode(secStr, utcEpoch, out)) {
     code = "";
     return false;
   }
@@ -476,15 +483,17 @@ void initDeviceKey() {
   if (len != 32 && LittleFS.exists("/device.key")) {
     // v1 主密鑰遷移至 NVS 前先保留，避免既有 vault 無法讀取
     File legacyKey = LittleFS.open("/device.key", "r");
-    if (legacyKey && legacyKey.size() == 32 && legacyKey.read(deviceMasterKey, 32) == 32) {
-      if (prefs.putBytes("devkey", deviceMasterKey, 32) != 32) {
-        legacyKey.close();
-        prefs.end();
-        showFatalError("NVS key save fail");
-      }
-      len = 32;
-    }
+    bool readOk = legacyKey && legacyKey.size() == 32 && legacyKey.read(deviceMasterKey, 32) == 32;
     if (legacyKey) legacyKey.close();
+    if (!readOk) {
+      prefs.end();
+      showFatalError("Legacy key err");
+    }
+    if (prefs.putBytes("devkey", deviceMasterKey, 32) != 32) {
+      prefs.end();
+      showFatalError("NVS key save fail");
+    }
+    len = 32;
   }
   if (len != 32) {
     esp_fill_random(deviceMasterKey, 32);
@@ -638,8 +647,19 @@ bool verifyRecoveryString(const String& rc) {
   bool ok = skey::ctEqualBytes(hex.c_str(), hex.size(), cfg.recoveryHash, storedLen);
   if (!hex.empty()) skey::secureZero(&hex[0], hex.size());
   if (ok) {
+    char prevHash[65];
+    char prevSalt[17];
+    uint8_t prevVer = cfg.rcVer;
+    memcpy(prevHash, cfg.recoveryHash, sizeof(prevHash));
+    memcpy(prevSalt, cfg.rcSalt, sizeof(prevSalt));
     setNewRecoveryHash(rc);
-    saveConfig();
+    if (!saveConfig()) {
+      memcpy(cfg.recoveryHash, prevHash, sizeof(prevHash));
+      memcpy(cfg.rcSalt, prevSalt, sizeof(prevSalt));
+      cfg.rcVer = prevVer;
+    }
+    skey::secureZero(prevHash, sizeof(prevHash));
+    skey::secureZero(prevSalt, sizeof(prevSalt));
   }
   return ok;
 }
@@ -659,15 +679,14 @@ bool saveFailCounts() {
 
 void loadFailCounts(bool rtcPowerLost = false) {
   Preferences prefs;
-  if (prefs.begin("skey", true)) {
-    pinFailCount    = prefs.getInt("pinFail",    0);
-    pinLocked       = prefs.getBool("pinLocked", false);
-    pinLockEndEpoch = prefs.getUInt("pinLockEnd", 0);
-    rcFailCount     = prefs.getInt("rcFail",     0);
-    rcLockEndEpoch  = prefs.getUInt("rcLockEnd", 0);
-    rcWipePending   = prefs.getBool("rcWipe",    false);
-    prefs.end();
-  }
+  if (!prefs.begin("skey", true)) showFatalError("NVS lock read err");
+  pinFailCount    = prefs.getInt("pinFail",    0);
+  pinLocked       = prefs.getBool("pinLocked", false);
+  pinLockEndEpoch = prefs.getUInt("pinLockEnd", 0);
+  rcFailCount     = prefs.getInt("rcFail",     0);
+  rcLockEndEpoch  = prefs.getUInt("rcLockEnd", 0);
+  rcWipePending   = prefs.getBool("rcWipe",    false);
+  prefs.end();
 
   if (rcWipePending) rcWipeWaitRelease = true;
 
@@ -677,8 +696,7 @@ void loadFailCounts(bool rtcPowerLost = false) {
 
   uint32_t pinRemSec = skey::clampRemainingLockSec(pinLockEndEpoch, effectiveNow, pinFailCount);
   if (pinRemSec > 0) {
-    unsigned long until = millis() + (unsigned long)pinRemSec * 1000UL;
-    pinLockUntil = (until == 0) ? 1UL : until;
+    pinLockUntil = nonZeroMs(millis() + (unsigned long)pinRemSec * 1000UL);
     if (now > 0) {
       uint32_t anchored = skey::computeLockEndEpoch(now, pinRemSec);
       if (pinLockEndEpoch != anchored &&
@@ -697,8 +715,7 @@ void loadFailCounts(bool rtcPowerLost = false) {
 
   uint32_t rcRemSec = skey::clampRemainingLockSec(rcLockEndEpoch, effectiveNow, rcFailCount);
   if (rcRemSec > 0) {
-    unsigned long until = millis() + (unsigned long)rcRemSec * 1000UL;
-    rcLockUntil = (until == 0) ? 1UL : until;
+    rcLockUntil = nonZeroMs(millis() + (unsigned long)rcRemSec * 1000UL);
     if (now > 0) {
       uint32_t anchored = skey::computeLockEndEpoch(now, rcRemSec);
       if (rcLockEndEpoch != anchored &&
@@ -715,13 +732,16 @@ void loadFailCounts(bool rtcPowerLost = false) {
     rcLockUntil = 0;
   }
 
-  if (dirty) saveFailCounts();
+  if (dirty && !saveFailCounts()) {
+    if (pinLockEndEpoch != 0 || rcLockEndEpoch != 0) {
+      showFatalError("NVS lock save err");
+    }
+  }
 }
 
 void setPinLock(unsigned long lockMs) {
   if (lockMs == 0) return;
-  unsigned long until = millis() + lockMs;
-  pinLockUntil = (until == 0) ? 1UL : until;
+  pinLockUntil = nonZeroMs(millis() + lockMs);
   uint32_t nowEp = rtcEpochNow(true);
   uint32_t sec = (uint32_t)((lockMs + 999UL) / 1000UL);
   pinLockEndEpoch = skey::computeLockEndEpoch(nowEp, sec);
@@ -729,8 +749,7 @@ void setPinLock(unsigned long lockMs) {
 
 void setRcLock(unsigned long lockMs) {
   if (lockMs == 0) return;
-  unsigned long until = millis() + lockMs;
-  rcLockUntil = (until == 0) ? 1UL : until;
+  rcLockUntil = nonZeroMs(millis() + lockMs);
   uint32_t nowEp = rtcEpochNow(true);
   uint32_t sec = (uint32_t)((lockMs + 999UL) / 1000UL);
   rcLockEndEpoch = skey::computeLockEndEpoch(nowEp, sec);
@@ -750,7 +769,7 @@ void notePinFailure() {
   uint32_t lockMs = skey::getLockMs(pinFailCount);
   if (lockMs > 0) setPinLock(lockMs);
   if (pinFailCount >= MAX_PIN_FAIL_PERM) pinLocked = true;
-  saveFailCounts();
+  if (!saveFailCounts()) showFatalError("NVS lock save err");
 }
 
 void clearRcFailCounts() {
@@ -771,7 +790,7 @@ void noteRcFailure() {
     rcWipePending = true;
     rcWipeWaitRelease = true;
   }
-  saveFailCounts();
+  if (!saveFailCounts()) showFatalError("NVS lock save err");
 }
 
 // ============================================================
@@ -808,16 +827,17 @@ void loadConfig() {
 
   if (!LittleFS.exists("/config.json")) return;
   File f = LittleFS.open("/config.json", "r");
-  if (!f) return;
+  if (!f) showFatalError("Config open fail");
   JsonDocument doc;
-  if (deserializeJson(doc, f) != DeserializationError::Ok) {
+  if (deserializeJson(doc, f) != DeserializationError::Ok || !doc.is<JsonObject>()) {
     f.close();
-    return;
+    showFatalError("Config corrupt");
   }
   f.close();
 
   cfg.isInitialized = doc["init"] | false;
   String pin   = doc["pin"]    | "";
+  ScopedStringWipe wipePin{pin};
   String salt  = doc["salt"]   | "";
   String rh    = doc["rHash"]  | "";
   String rSalt = doc["rcSalt"] | "";
@@ -845,8 +865,10 @@ void loadConfig() {
   cfg.timeSyncedUtc = doc["tSync"] | false;
 
   if (cfg.isInitialized && pin.length() == PIN_LEN && salt.isEmpty()) {
-    setNewPin(pin.c_str());
-    saveConfig();
+    if (!commitNewPin(pin.c_str(), false)) showFatalError("PIN upgrade fail");
+  }
+  if (cfg.isInitialized && (strlen(cfg.masterPin) != 64 || strlen(cfg.pinSalt) == 0)) {
+    showFatalError("Config invalid");
   }
 }
 
@@ -905,11 +927,11 @@ void loadAccounts() {
     return;
   }
   File f = LittleFS.open("/vault.json", "r");
-  if (!f) return;
+  if (!f) showFatalError("Vault open fail");
   JsonDocument doc;
-  if (deserializeJson(doc, f) != DeserializationError::Ok) {
+  if (deserializeJson(doc, f) != DeserializationError::Ok || !doc.is<JsonArray>()) {
     f.close();
-    return;
+    showFatalError("Vault corrupt");
   }
   f.close();
 
@@ -1070,7 +1092,7 @@ inline void pinBufAddChar(char c) {
   if (pinBufIdx < PIN_LEN) {
     pinBuf[pinBufIdx++] = c;
     pinBuf[pinBufIdx]   = '\0';
-    pinLastCharTime     = millis();
+    pinLastCharTime     = nonZeroMs(millis());
     pinInputStart       = pinLastCharTime;
   }
 }
@@ -1405,7 +1427,7 @@ void generateSessionToken() {
   }
   webSessionToken[32] = '\0';
   webSessionValid  = true;
-  webSessionExpiry = millis() + WEB_SESSION_MS;
+  webSessionExpiry = nonZeroMs(millis() + WEB_SESSION_MS);
   skey::secureZero(pinChangeSession, sizeof(pinChangeSession));
   pinChangeSessExpiry = 0;
 }
@@ -1425,8 +1447,10 @@ bool checkSession() {
 
 String getCsrfToken() {
   std::string src = std::string(webSessionToken) + ":csrf";
+  skey::ScopedStdStringWipe wipeSrc{src};
   std::string hex = skey::sha256HexBytes(
       reinterpret_cast<const uint8_t*>(src.data()), src.size());
+  skey::ScopedStdStringWipe wipeHex{hex};
   return String(hex.substr(0, 32).c_str());
 }
 
@@ -1628,7 +1652,7 @@ void handleWebAuth() {
     uint32_t retryAfter = remainingLockSeconds(pinLockUntil, millis());
     bool lockedNow = pinLocked || (retryAfter > 0);
     int remain = max(0, MAX_PIN_FAIL_PERM - pinFailCount);
-    if (pinLocked) invalidateWebSession();
+    if (lockedNow) invalidateWebSession();
     char buf[112];
     snprintf(buf, sizeof(buf),
              "{\"ok\":false,\"locked\":%s,\"perm\":%s,\"retryAfter\":%lu,\"remain\":%d}",
@@ -1802,6 +1826,22 @@ void handleWebSetTime() {
   }
   if (!setRtcUtcEpoch(utcTs)) {
     server.send(500, "text/plain", "RTC Write Failed");
+    return;
+  }
+  unsigned long nowMs = millis();
+  bool lockDirty = false;
+  uint32_t pinRem = remainingLockSeconds(pinLockUntil, nowMs);
+  if (pinRem > 0) {
+    pinLockEndEpoch = skey::computeLockEndEpoch(utcTs, pinRem);
+    lockDirty = true;
+  }
+  uint32_t rcRem = remainingLockSeconds(rcLockUntil, nowMs);
+  if (rcRem > 0) {
+    rcLockEndEpoch = skey::computeLockEndEpoch(utcTs, rcRem);
+    lockDirty = true;
+  }
+  if (lockDirty && !saveFailCounts()) {
+    server.send(500, "text/plain", "Lock Save Failed");
     return;
   }
   bool cfgChanged = (!cfg.timeSyncedUtc || cfg.timezoneOffsetMinutes != (int16_t)timezoneOffset);
@@ -2260,7 +2300,7 @@ void handleWebVerifyOldPin() {
     notePinSuccess();
     strncpy(pinChangeSession, webSessionToken, 32);
     pinChangeSession[32] = '\0';
-    pinChangeSessExpiry = millis() + PIN_CHANGE_SESS_MS;
+    pinChangeSessExpiry = nonZeroMs(millis() + PIN_CHANGE_SESS_MS);
     server.send(200, "application/json", "{\"ok\":true}");
   } else {
     notePinFailure();
@@ -2412,6 +2452,21 @@ void stopWebServer() {
   skey::secureZero(wifiPassword, sizeof(wifiPassword));
 }
 
+void performFactoryWipe() {
+  if (webServerRunning) stopWebServer();
+  if (!LittleFS.format()) showFatalError("FS wipe failed");
+  Preferences prefs;
+  if (!prefs.begin("skey", false)) showFatalError("NVS wipe failed");
+  bool cleared = prefs.clear();
+  prefs.end();
+  if (!cleared) showFatalError("NVS clear failed");
+  skey::secureZero(deviceMasterKey, sizeof(deviceMasterKey));
+  skey::secureZero(aesKey, sizeof(aesKey));
+  skey::secureZero(hmacKey, sizeof(hmacKey));
+  feedback(500, 0xFF0000);
+  ESP.restart();
+}
+
 // ============================================================
 // 13. Setup
 // ============================================================
@@ -2452,7 +2507,13 @@ void setup() {
   feedback(300, 0x00FF00);
   lastActivityMs = millis();
   markOledDirty();
-  if (!cfg.isInitialized) currentMode = MODE_FIRST_BOOT;
+  if (!cfg.isInitialized) {
+    if (LittleFS.exists("/vault.json") || pinLocked || pinFailCount > 0 ||
+        rcFailCount > 0 || rcWipePending || pinLockEndEpoch != 0 || rcLockEndEpoch != 0) {
+      showFatalError("Config missing");
+    }
+    currentMode = MODE_FIRST_BOOT;
+  }
 }
 
 // ============================================================
@@ -2504,10 +2565,7 @@ void loop() {
     } else if (k1 && k3 && !k2 && !k4) {
       if (wipeHoldStart == 0) wipeHoldStart = millis();
       if ((millis() - wipeHoldStart) >= 5000UL) {
-        Preferences prefs; prefs.begin("skey", false); prefs.clear(); prefs.end();
-        LittleFS.format();
-        feedback(500, 0xFF0000);
-        ESP.restart();
+        performFactoryWipe();
       }
     } else {
       wipeHoldStart = 0;
@@ -2697,6 +2755,7 @@ void loop() {
     feedback(200, 0xFF6600);
     currentMode = pinLocked ? MODE_PIN_LOCKED : MODE_BROWSE;
     clearPinBuf();
+    skey::secureZero(pinNewBuf, sizeof(pinNewBuf));
     skey::secureZero(rcBuf, sizeof(rcBuf)); rcBufIdx = 0;
     lastDrawnMode = -1;
     markOledDirty();
@@ -2759,6 +2818,7 @@ void loop() {
     } else if (e.val == KEY_VAL_BACK) {
       currentMode = MODE_SET_PIN;
       clearPinBuf();
+      skey::secureZero(pinNewBuf, sizeof(pinNewBuf));
     }
     if (pinBufIdx == PIN_LEN) {
       if (strncmp(pinBuf, pinNewBuf, PIN_LEN) == 0) {
@@ -2786,7 +2846,7 @@ void loop() {
       if (rcBufIdx < RECOVERY_LEN) {
         rcBuf[rcBufIdx++] = (char)e.val;
         rcBuf[rcBufIdx] = '\0';
-        pinLastCharTime = millis();
+        pinLastCharTime = nonZeroMs(millis());
         pinInputStart = pinLastCharTime;
         feedback(20, 0);
       }
@@ -3039,7 +3099,7 @@ void loop() {
   case MODE_PIN_CONFIRM:
     if (isPinChar(e.val)) { pinBufAddChar((char)e.val); }
     else if (e.val == KEY_VAL_DEL) { pinBufDelChar(); }
-    else if (e.val == KEY_VAL_BACK) { currentMode = MODE_PIN_NEW; clearPinBuf(); break; }
+    else if (e.val == KEY_VAL_BACK) { currentMode = MODE_PIN_NEW; clearPinBuf(); skey::secureZero(pinNewBuf, sizeof(pinNewBuf)); break; }
     if (pinBufIdx == PIN_LEN) {
       if (strncmp(pinBuf, pinNewBuf, PIN_LEN) == 0) {
         if (commitNewPin(pinBuf, false)) {
@@ -3067,8 +3127,8 @@ void loop() {
     else if (e.val == KEY_VAL_BACK) { currentMode = MODE_SYS_MENU; clearPinBuf(); break; }
     if (pinBufIdx == PIN_LEN) {
       if (verifyPin()) {
-        Preferences prefs; prefs.begin("skey", false); prefs.clear(); prefs.end();
-        LittleFS.format(); feedback(500, 0xFF0000); ESP.restart();
+        clearPinBuf();
+        performFactoryWipe();
       } else {
         notePinFailure();
         if (pinLocked) currentMode = MODE_PIN_LOCKED;

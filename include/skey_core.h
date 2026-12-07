@@ -48,6 +48,13 @@ inline void secureZero(void* ptr, size_t len) {
   }
 }
 
+struct ScopedStdStringWipe {
+  std::string& s;
+  ~ScopedStdStringWipe() {
+    if (!s.empty()) secureZero(&s[0], s.size());
+  }
+};
+
 inline bool ctEqual(const uint8_t* a, const uint8_t* b, size_t len) {
   if (len == 0) return true;
   if (!a || !b) return false;
@@ -382,9 +389,11 @@ inline bool generateTotpCode(const std::string& secret, uint64_t utcEpoch, char 
   if (!outCode) return false;
   outCode[0] = '\0';
   std::string trimmed = trimAscii(secret);
+  ScopedStdStringWipe wipeTrimmed{trimmed};
   if (trimmed.empty() || !isValidTotpSecretStr(trimmed)) return false;
 
   std::string norm = normalizeTotpSecretStr(trimmed);
+  ScopedStdStringWipe wipeNorm{norm};
   uint8_t secretBytes[MAX_TOTP_SECRET_BYTES] = {0};
   int secretLen = base32Decode(norm, secretBytes, sizeof(secretBytes));
   if (secretLen <= 0) {
@@ -778,12 +787,13 @@ inline bool decryptVaultFieldCore(const std::string& cb64,
   }
 
   std::string cand;
+  ScopedStdStringWipe wipeCand{cand};
   // v2.0.5 (commit b843e16) encrypted v2 fields with aesKey. Require valid UTF-8
   // plaintext so a v2.0.4 deviceMasterKey ciphertext cannot accidentally pass via
   // 1/256 random padding collision.
   if (decryptAuthenticated(cb64, aesKey, hmacKey, 0x02, cand)) {
     if (isValidUtf8Plaintext(reinterpret_cast<const uint8_t*>(cand.data()), cand.size())) {
-      outPlain = cand;
+      outPlain.swap(cand);
       if (needsMigration) *needsMigration = true;
       return true;
     }
@@ -793,21 +803,21 @@ inline bool decryptVaultFieldCore(const std::string& cb64,
 
   // v2.0.4 encrypted v2 fields with deviceMasterKey.
   if (decryptAuthenticated(cb64, deviceMasterKey, hmacKey, 0x02, cand)) {
-    outPlain = cand;
+    outPlain.swap(cand);
     if (needsMigration) *needsMigration = true;
     return true;
   }
 
   // Legacy v1 CBC (deviceMasterKey only; never aesKey).
   if (decryptLegacyV1(cb64, deviceMasterKey, cand)) {
-    outPlain = cand;
+    outPlain.swap(cand);
     if (needsMigration) *needsMigration = true;
     return true;
   }
 
   // Alpha v0 ECB (hardcoded LEGACY_V0_KEY).
   if (decryptLegacyV0(cb64, cand)) {
-    outPlain = cand;
+    outPlain.swap(cand);
     if (needsMigration) *needsMigration = true;
     return true;
   }

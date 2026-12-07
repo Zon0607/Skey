@@ -354,6 +354,14 @@ void testLockoutParsingCookieEscape() {
     }
   }
 
+  {
+    std::string secretBuf = "SensitivePlaintext1234567890!";
+    {
+      skey::ScopedStdStringWipe wipe{secretBuf};
+    }
+    for (char c : secretBuf) assert(c == '\0');
+  }
+
   printf("[PASS] Lockout, wraparound, cookies, strict parsing, HTML escape & RNG\n");
 }
 
