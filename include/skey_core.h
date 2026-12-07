@@ -32,7 +32,7 @@
 namespace skey {
 
 static constexpr size_t   MAX_TOTP_SECRET_BYTES     = 128;
-static constexpr size_t   MAX_TOTP_SECRET_INPUT_LEN = 160;
+static constexpr size_t   MAX_TOTP_SECRET_INPUT_LEN = 208;
 static constexpr uint32_t PBKDF2_ITERS              = 10000;
 
 static const uint8_t LEGACY_V0_KEY[33] = "SKeyUltimateSecureKey256Bit_v107";

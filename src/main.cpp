@@ -1783,7 +1783,7 @@ void handleWebManage() {
          "<form action='/add' method='POST'>"
          "<input type='hidden' name='_csrf' value='" + csrf + "'>"
          "Label: <input name='l' required maxlength='32'>"
-         "TOTP: <input name='s' maxlength='160' placeholder='Base32 secret (optional)'>"
+         "TOTP: <input name='s' maxlength='208' placeholder='Base32 secret (optional)'>"
          "Username: <input name='u' maxlength='64'>"
          "Password: <input name='p' type='password' maxlength='64'>"
          "<button type='submit' class='btn-ok btn-full'>&#10003; Save</button>"
@@ -1932,7 +1932,7 @@ void handleWebEdit() {
          "border:1px solid var(--border);border-radius:6px;font-family:monospace;"
          "word-break:break-all;font-size:13px;'></div>";
   }
-  h += "<input name='s' value='' maxlength='160' placeholder='Leave blank to keep current'>"
+  h += "<input name='s' value='' maxlength='208' placeholder='Leave blank to keep current'>"
        "<label class='chk-row'><input type='checkbox' name='clear_s' value='1'> Clear TOTP secret</label>"
        "Username: <input name='u' value='" + escUn + "' maxlength='64'>"
        "<div style='display:flex;justify-content:space-between;align-items:center;'>"

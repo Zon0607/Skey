@@ -109,7 +109,7 @@ void testBase32ValidationAndDecoding() {
   assert(skey::isValidTotpSecretStr("jbsw-y3dp ehpk 3pxp"));
   assert(skey::isValidTotpSecretStr("MZXW6==="));     // "foo"
 
-  // 160-char Base32 = 100 decoded bytes -> valid (<= 128 bytes & <= 160 chars)
+  // 160-char Base32 = 100 decoded bytes -> valid (<= 128 bytes & <= 208 chars)
   std::string sec160(160, 'A');
   assert(skey::isValidTotpSecretStr(sec160));
   uint8_t dec[skey::MAX_TOTP_SECRET_BYTES];
@@ -117,9 +117,20 @@ void testBase32ValidationAndDecoding() {
   // Reject truncation when maxLen is smaller than decoded output
   assert(skey::base32Decode(sec160, dec, 64) == -1);
 
-  // > 160 input chars rejected
-  std::string sec168(168, 'A');
-  assert(!skey::isValidTotpSecretStr(sec168));
+  // Full 128 decoded bytes: 205 data chars (unpadded) and 208 chars with "===" padding -> valid
+  std::string sec205(205, 'A');
+  std::string sec208Padded = sec205 + "===";
+  assert(skey::isValidTotpSecretStr(sec205));
+  assert(skey::base32Decode(sec205, dec, sizeof(dec)) == 128);
+  assert(skey::isValidTotpSecretStr(sec208Padded));
+  assert(skey::base32Decode(sec208Padded, dec, sizeof(dec)) == 128);
+
+  // 207 / 208 data chars decode to 129 / 130 bytes -> rejected by 128-byte cap
+  assert(!skey::isValidTotpSecretStr(std::string(207, 'A')));
+  assert(!skey::isValidTotpSecretStr(std::string(208, 'A')));
+
+  // > 208 input chars -> rejected
+  assert(!skey::isValidTotpSecretStr(std::string(216, 'A')));
   printf("[PASS] Base32 validation & strict decode\n");
 }
 
