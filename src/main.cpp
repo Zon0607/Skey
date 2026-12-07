@@ -2071,8 +2071,6 @@ void handleWebUpdate() {
     if (!normSec.isEmpty()) {
       newSc = encrypt(normSec);
       scShouldBeNonEmpty = true;
-    } else {
-      newSc = "";
     }
   }
   String newPw = accounts[idx].pw;
