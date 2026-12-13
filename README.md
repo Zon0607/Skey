@@ -251,17 +251,19 @@ pio device monitor --baud 921600
 | CSRF 防護 | 所有 POST 路由驗證 session 衍生 token（含登出） |
 | XSS 防護 | 所有 HTML 輸出進行完整 Escape |
 
+> 💡 **威脅模型與實體防 Flash Dump 說明**：為保留 DIY 重複燒錄與教學彈性，預設韌體**不燒錄** ESP32-S3 硬體 eFuse。這代表本機與 Web 介面可完整抵禦線上／實體按鍵暴力破解與檔案竄改；但若裝置遺失且遭拆機透過 `esptool` 直接傾印完整 Flash/NVS，未啟用硬體加密時仍可能同時讀出 NVS 主金鑰與 `/vault.json`。若作為高機密資安載具使用，請於正式部署時啟用 ESP32-S3 **Flash Encryption** 與 **Secure Boot v2**（並視需求關閉 UART Download Mode；⚠️ eFuse 燒錄不可逆）。
+
 ---
 
 ### 版本更新紀錄
 
 #### v2.0.6-Secure（安全硬化、狀態機與 TOTP 穩定性全面修復）
-- **加密與驗證強化**：PIN 與 Recovery Code 改採加鹽 PBKDF2-HMAC-SHA256 (10,000 次迭代)；恢復 Vault v3 (`0x03`) 格式，完成舊版遷移後即永久關閉 v0/v1/v2 降級路徑；改採 `volatile` 記憶體清除與存檔失敗回滾。
-- **防暴力破解補齊**：每次 PIN / Recovery 失敗即時持久化至 NVS；Web `/auth` 與 `/verifyoldpin` 共用同一套持久化鎖定與永久鎖定機制；修改 PIN 後立即輪換 Session Cookie。
-- **Web 編輯頁按需解密**：`/edit` 頁面預設不於 HTML 回傳密碼與 TOTP 密鑰明文，點擊 `Show` 才經由 CSRF 保護的 `POST /reveal` 動態載入，並於 15 秒後或離開頁面時自動清空隱藏。
+- **加密與 Fail-Closed 驗證強化**：PIN 與 Recovery Code 改採加鹽 PBKDF2-HMAC-SHA256 (10,000 次迭代)；恢復 Vault v3 (`0x03`) 格式，驗證 NVS `vaultVer` 寫入後即永久關閉 v0/v1/v2 降級路徑；改採 `volatile` 記憶體清除與存檔失敗回滾；`/config.json`、`/vault.json`、v1 `/device.key` 遷移或 NVS 異常時強制 Fail-Closed 停機保護。
+- **防暴力破解與跨重啟冷卻**：每次 PIN / Recovery 失敗即時持久化至 NVS；Web `/auth` 與 `/verifyoldpin` 共用同一套持久化鎖定與永久鎖定機制（觸發鎖定即作廢既有 Session）；修改 PIN 後輪換 Session Cookie；無 RTC 或 RTC 掉電時以 `LOCK_EPOCH_UNAVAILABLE` 哨兵跨重開機保留冷卻秒數，並於 `/set_time` 校時後重錨定進行中的冷卻時間。
+- **Web 編輯頁按需解密與表單完整性**：`/edit` 頁面預設不於 HTML 回傳密碼與 TOTP 密鑰明文，點擊 `Show` 才經由 CSRF 保護的 `POST /reveal` 動態載入，並於 15 秒後或離開頁面時自動清空隱藏；未勾選 `clear_s` 時提交僅含空白字元的 TOTP 輸入會保留既有密鑰，輸入上限與表單 `maxlength` 同步提升至 208 字元（完整支援 128-byte Base32 + `=` 補齊）。
 - **TOTP 與 RTC 穩定性修正**：TOTP 改以 mbedTLS HMAC-SHA1 計算（支援至 128 bytes 密鑰、強化 Base32 驗證），I2C 匯流排鎖定為 100kHz，DS3231 直接讀取並檢查 I2C 回傳、寫入回讀驗證、BCD、12/24 小時制與異常跳變濾波，根除驗證碼偶發錯誤。
 - **USB HID 與帳號穩定性**：限制帳號/密碼為可列印 ASCII（排除控制字元與非 ASCII HID 鍵碼誤觸），填入結束呼叫 `Keyboard.releaseAll()`；Web 帳號操作改採穩定 ID 防競態誤刪。
-- **狀態機與省電防烙印修正**：修復 `MODE_PIN_LOCKED` 無法進入 Recovery（並於新 PIN 確認後才解鎖）、修復 `MODE_RC_WIPE` 長按/取消死碼、OLED 改採 Dirty-Flag 節流 + 60 秒自動休眠、Web AP 10 分鐘閒置自動關閉、Vault/Config 原子寫檔、並於 [platformio.ini](platformio.ini) 新增 `esp32s3-n8r2` 與 `esp32s3-n16r8` 環境設定。
+- **狀態機、原子寫檔與省電防烙印**：修復 `MODE_PIN_LOCKED` 無法進入 Recovery（並於新 PIN 確認後才解鎖）、修復 `MODE_RC_WIPE` 長按/取消死碼；恢復原廠前驗證 `LittleFS.format()` 與 NVS `prefs.clear()` 成功；OLED 改採 Dirty-Flag 節流並將閒置自動休眠涵蓋全畫面（初次開機 3 分鐘、其餘畫面 60 秒）；Web AP 10 分鐘閒置自動關閉；Vault/Config 寫檔以 `measureJson`＋`flush()`＋`f.size()` 驗證完整長度後才原子 `rename`；於 [platformio.ini](platformio.ini) 提供 `esp32s3-n8r2` 與 `esp32s3-n16r8` 雙環境設定。
 
 #### v2.0.5（儲存格式修正與 TOTP 修復）
 - 新寫入的 vault 欄位統一以 HKDF 衍生的 AES 子金鑰加密。
@@ -558,17 +560,19 @@ Enter Main UI
 | CSRF Protection | Enforces anti-CSRF challenge token validation across all state-changing POST endpoints (including logout) on the local webserver. |
 | XSS Mitigation | Sanitizes and applies contextual escaping to all dynamic HTML outputs rendered by the web application. |
 
+> 💡 **Threat Model & Physical Flash-Dump Protection**: To preserve DIY reflashing flexibility, default builds do **not** burn ESP32-S3 hardware eFuses. While physical keypad and Web interfaces enforce strict authenticated encryption and persistent brute-force lockouts, an attacker with physical PCB/USB access who dumps raw Flash + NVS via `esptool` on an unencrypted chip can extract both the NVS master key and `/vault.json`. For high-assurance production deployments, enable ESP32-S3 **Flash Encryption** and **Secure Boot v2** eFuses (⚠️ irreversible once burned).
+
 ---
 
 ### Changelog
 
 #### v2.0.6-Secure (Security Hardening, State-Machine & TOTP Reliability Fixes)
-* **Cryptographic & Auth Hardening**: Upgraded PIN and Recovery Code hashing to salted PBKDF2-HMAC-SHA256 (10,000 iterations). Restored authenticated vault format `v3` (`0x03`) and permanently disabled legacy v0/v1/v2 fallback paths once vault migration completes. Added volatile memory wiping and rollback on config save failures.
-* **Complete Brute-Force Protection**: Persisted every PIN/Recovery failure immediately to NVS, and unified Web `/auth` and `/verifyoldpin` endpoints with the same persistent lockout and permanent lockout policy; rotated session cookies after PIN changes.
-* **On-Demand Secret Reveal on `/edit`**: Left passwords and TOTP secrets blank in `/edit` HTML by default, adding `Show` buttons that dynamically fetch values via CSRF-protected `POST /reveal` and auto-clear after 15 seconds or on `pagehide`.
+* **Cryptographic & Fail-Closed Hardening**: Upgraded PIN and Recovery Code hashing to salted PBKDF2-HMAC-SHA256 (10,000 iterations). Restored authenticated vault format `v3` (`0x03`), verified NVS `vaultVer` persistence before permanently disabling legacy v0/v1/v2 downgrade paths, added volatile memory wiping and rollback on config save failures, and enforced fail-closed halts on corrupt/missing `/config.json`, `/vault.json`, v1 `/device.key` migration, or NVS errors.
+* **Complete Brute-Force Protection & RTC-Loss Cooldowns**: Persisted every PIN/Recovery failure immediately to NVS, unified Web `/auth` and `/verifyoldpin` with the same persistent lockout and permanent lockout policy (invalidating active sessions on lockout), rotated session cookies after PIN changes, preserved cooldowns across reboots when the RTC is unreadable or lost power (`LOCK_EPOCH_UNAVAILABLE`), and re-anchored active cooldowns when `/set_time` updates the clock.
+* **On-Demand Secret Reveal & Form Integrity**: Left passwords and TOTP secrets blank in `/edit` HTML by default, adding `Show` buttons that dynamically fetch values via CSRF-protected `POST /reveal` and auto-clear after 15 seconds or on `pagehide`; preserved existing TOTP secrets on whitespace-only `/edit` submissions unless `clear_s` is checked, and raised the Base32 input/form limit to 208 chars (full 128-byte secrets + `=` padding).
 * **TOTP & DS3231 Reliability Fixes**: Replaced `TOTP-Arduino` with direct mbedTLS HMAC-SHA1 (RFC 6238/4226, up to 128-byte secrets, strict Base32 validation), locked shared I2C to 100kHz, and added direct DS3231 register reads with I2C/BCD/12-24h/calendar checks, write readback verification, and glitch filtering to eliminate intermittent wrong OTP codes.
 * **USB HID & Account Reliability**: Restricted usernames/passwords to printable ASCII to prevent non-ASCII/control-char HID key misinterpretation, added `Keyboard.releaseAll()`, and switched Web portal account actions to stable account IDs.
-* **State-Machine & Power-Saving Fixes**: Fixed `MODE_PIN_LOCKED` blocking entry to Recovery Code (unlocking only after confirming the new PIN), fixed non-blocking `MODE_RC_WIPE` hold/cancel handling, added OLED dirty-flag throttling + 60s auto-sleep, added 10m Web AP idle auto-off, atomic file writes (`.tmp` + `rename`), and `esp32s3-n8r2` / `esp32s3-n16r8` environments in [platformio.ini](platformio.ini).
+* **State-Machine, Atomic Storage & OLED Burn-In Fixes**: Fixed `MODE_PIN_LOCKED` blocking entry to Recovery Code (unlocking only after confirming the new PIN), fixed non-blocking `MODE_RC_WIPE` hold/cancel handling, verified `LittleFS.format()` + NVS clear on factory wipe, added OLED dirty-flag throttling and idle sleep across all modes (3m on `MODE_FIRST_BOOT`, 60s elsewhere), added 10m Web AP idle auto-off, verified `measureJson` + `flush()` + `f.size()` before atomic `.tmp` -> `rename`, and configured `esp32s3-n8r2` / `esp32s3-n16r8` environments in [platformio.ini](platformio.ini).
 
 #### v2.0.5 (Storage Format and TOTP Fixes)
 * New vault fields are encrypted with the HKDF-derived AES subkey.
@@ -616,7 +620,3 @@ Enter Main UI
 ### License
 
 MIT License © 2026 Zon0607
-
-```
-
-```
