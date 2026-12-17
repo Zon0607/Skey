@@ -131,6 +131,30 @@ void testBase32ValidationAndDecoding() {
 
   // > 208 input chars -> rejected
   assert(!skey::isValidTotpSecretStr(std::string(216, 'A')));
+
+  // Invisible UTF-8 whitespace (NBSP, fullwidth space, ZWSP/ZWNJ/ZWJ, Word Joiner, BOM)
+  const std::string utf8SpacedSecret =
+      "\xEF\xBB\xBF\xC2\xA0JBSW\xE2\x80\x8BY3DP\xE2\x80\x8C"
+      "EHPK\xE2\x80\x8D\xE2\x81\xA0\xE3\x80\x80" "3PXP\xC2\xA0";
+  assert(skey::isValidTotpSecretStr(utf8SpacedSecret));
+  assert(skey::normalizeTotpSecretStr(utf8SpacedSecret) == "JBSWY3DPEHPK3PXP");
+  char cleanCode[7] = {0};
+  char spacedCode[7] = {0};
+  assert(skey::generateTotpCode("JBSWY3DPEHPK3PXP", 1234567890ULL, cleanCode));
+  assert(skey::generateTotpCode(utf8SpacedSecret, 1234567890ULL, spacedCode));
+  assert(strcmp(cleanCode, spacedCode) == 0);
+
+  // Unicode-whitespace-only input behaves like blank input for /edit preservation,
+  // but fails generateTotpCode; hyphen-only and non-whitespace/truncated UTF-8 are rejected.
+  const std::string unicodeSpaceOnly = "\xC2\xA0\xE2\x80\x8B\xE3\x80\x80\xEF\xBB\xBF";
+  assert(skey::isValidTotpSecretStr(unicodeSpaceOnly));
+  assert(skey::normalizeTotpSecretStr(unicodeSpaceOnly).empty());
+  char emptyOut[7] = {0};
+  assert(!skey::generateTotpCode(unicodeSpaceOnly, 1234567890ULL, emptyOut));
+  assert(!skey::isValidTotpSecretStr("\xC2\xA0---\xE3\x80\x80"));
+  assert(!skey::isValidTotpSecretStr("\xC2\xA1JBSWY3DPEHPK3PXP"));
+  assert(!skey::isValidTotpSecretStr("\xC2"));
+  assert(!skey::isValidTotpSecretStr("\xE2\x80"));
   printf("[PASS] Base32 validation & strict decode\n");
 }
 

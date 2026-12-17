@@ -271,12 +271,55 @@ inline std::string trimAscii(const std::string& s) {
   return s.substr(start, end - start);
 }
 
+inline size_t matchIgnorableTotpSpace(const std::string& s, size_t pos) {
+  if (pos >= s.size()) return 0;
+  uint8_t b0 = static_cast<uint8_t>(s[pos]);
+  if (b0 == ' ' || b0 == '\t' || b0 == '\r' || b0 == '\n') {
+    return 1;
+  }
+  if (b0 == 0xC2U && pos + 1 < s.size()) {
+    uint8_t b1 = static_cast<uint8_t>(s[pos + 1]);
+    if (b1 == 0xA0U) return 2; // U+00A0 NBSP
+  } else if (pos + 2 < s.size()) {
+    uint8_t b1 = static_cast<uint8_t>(s[pos + 1]);
+    uint8_t b2 = static_cast<uint8_t>(s[pos + 2]);
+    if (b0 == 0xE2U && b1 == 0x80U && b2 >= 0x8BU && b2 <= 0x8DU) {
+      return 3; // U+200B..U+200D ZWSP / ZWNJ / ZWJ
+    }
+    if (b0 == 0xE2U && b1 == 0x81U && b2 == 0xA0U) {
+      return 3; // U+2060 Word Joiner
+    }
+    if (b0 == 0xE3U && b1 == 0x80U && b2 == 0x80U) {
+      return 3; // U+3000 Ideographic / fullwidth space
+    }
+    if (b0 == 0xEFU && b1 == 0xBBU && b2 == 0xBFU) {
+      return 3; // U+FEFF BOM / ZWNBSP
+    }
+  }
+  return 0;
+}
+
+inline bool isOnlyIgnorableTotpSpace(const std::string& s) {
+  size_t i = 0;
+  while (i < s.size()) {
+    size_t spLen = matchIgnorableTotpSpace(s, i);
+    if (spLen == 0) return false;
+    i += spLen;
+  }
+  return true;
+}
+
 inline std::string normalizeTotpSecretStr(const std::string& raw) {
   std::string out;
   out.reserve(raw.size());
-  for (size_t i = 0; i < raw.size(); ++i) {
-    char c = raw[i];
-    if (c == ' ' || c == '-' || c == '\t' || c == '\r' || c == '\n') continue;
+  for (size_t i = 0; i < raw.size();) {
+    size_t spLen = matchIgnorableTotpSpace(raw, i);
+    if (spLen > 0) {
+      i += spLen;
+      continue;
+    }
+    char c = raw[i++];
+    if (c == '-') continue;
     if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
     out.push_back(c);
   }
@@ -284,10 +327,10 @@ inline std::string normalizeTotpSecretStr(const std::string& raw) {
 }
 
 inline bool isValidTotpSecretStr(const std::string& raw) {
-  std::string trimmed = trimAscii(raw);
-  if (trimmed.empty()) return true;
+  if (isOnlyIgnorableTotpSpace(raw)) return true;
 
-  std::string norm = normalizeTotpSecretStr(trimmed);
+  std::string norm = normalizeTotpSecretStr(raw);
+  ScopedStdStringWipe wipeNorm{norm};
   if (norm.empty() || norm.size() > MAX_TOTP_SECRET_INPUT_LEN) return false;
 
   size_t dataChars = 0;
@@ -388,11 +431,9 @@ inline bool computeTotpSha1(const uint8_t* secret, size_t secretLen,
 inline bool generateTotpCode(const std::string& secret, uint64_t utcEpoch, char outCode[7]) {
   if (!outCode) return false;
   outCode[0] = '\0';
-  std::string trimmed = trimAscii(secret);
-  ScopedStdStringWipe wipeTrimmed{trimmed};
-  if (trimmed.empty() || !isValidTotpSecretStr(trimmed)) return false;
+  if (isOnlyIgnorableTotpSpace(secret) || !isValidTotpSecretStr(secret)) return false;
 
-  std::string norm = normalizeTotpSecretStr(trimmed);
+  std::string norm = normalizeTotpSecretStr(secret);
   ScopedStdStringWipe wipeNorm{norm};
   uint8_t secretBytes[MAX_TOTP_SECRET_BYTES] = {0};
   int secretLen = base32Decode(norm, secretBytes, sizeof(secretBytes));
