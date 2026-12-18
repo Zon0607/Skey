@@ -50,9 +50,16 @@
 #define LONG_PRESS_MS           600
 #define COMBO_DETECT_MS         50
 #define PIN_TIMEOUT_MS          30000
-#define KBD_CHAR_DELAY_MS       10
-#define KBD_TAB_DELAY_MS        1000
-#define KBD_ENTER_DELAY_MS      4000
+#define KBD_SETTLE_MS            50     // 開始輸入前穩定等待（避開馬達/USB 喚醒抖動）
+#define KBD_SHIFT_PRE_MS         6      // Shift 先按下再按主鍵
+#define KBD_KEY_HOLD_MS          15     // 單鍵按住時間（避免 1ms 脈衝被 OS/瀏覽器漏鍵）
+#define KBD_SHIFT_POST_MS        4      // 主鍵放開後再放開 Shift
+#define KBD_CHAR_DELAY_MS        20     // 放開後至下一鍵間隔
+#define KBD_REPEAT_EXTRA_MS      15     // 連續相同字元（如 11/00）額外間隔
+#define KBD_TOTP_CHAR_DELAY_MS   30     // TOTP 6 碼間隔（相容多格自動跳格驗證框）
+#define KBD_HID_READY_TIMEOUT_MS 150    // 等待 USB HID endpoint 就緒上限
+#define KBD_TAB_DELAY_MS         1000
+#define KBD_ENTER_DELAY_MS       4000
 #define MAX_PIN_FAIL_PERM       20      // PIN 20 次永久鎖定
 #define MAX_RC_FAIL_WIPE        50      // RC 50 次待確認清除
 #define MAX_ACCOUNTS            50
@@ -145,6 +152,7 @@ struct SystemConfig {
 // ============================================================
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
 RTC_DS3231        rtc;
+USBHID            HID;
 USBHIDKeyboard    Keyboard;
 Adafruit_NeoPixel pixel(1, PIN_RGB_LED, NEO_GRB + NEO_KHZ800);
 WebServer         server(80);
@@ -1025,14 +1033,79 @@ void feedback(int ms, uint32_t color) {
   pixel.setPixelColor(0, 0); pixel.show();
 }
 
-bool sendStringReliable(const String& s, uint8_t charDelay = KBD_CHAR_DELAY_MS) {
-  if (!skey::isPrintableAscii(std::string(s.c_str()))) return false;
-  delay(20);
-  for (unsigned int i = 0; i < (unsigned int)s.length(); i++) {
-    Keyboard.write((uint8_t)s[i]);
-    delay(charDelay);
+bool waitHidReady(uint32_t timeoutMs = KBD_HID_READY_TIMEOUT_MS) {
+  unsigned long start = millis();
+  while (!HID.ready()) {
+    if ((unsigned long)(millis() - start) >= timeoutMs) return false;
+    delay(1);
   }
-  Keyboard.releaseAll();
+  return true;
+}
+
+bool sendHidKeyboardReport(uint8_t modifiers, uint8_t keycode) {
+  hid_keyboard_report_t report = {};
+  report.modifier = modifiers;
+  report.keycode[0] = keycode;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    if (!waitHidReady()) return false;
+    if (HID.SendReport(HID_REPORT_ID_KEYBOARD, &report, sizeof(report), 100)) {
+      return true;
+    }
+    delay(5);
+  }
+  return false;
+}
+
+bool sendHidReleaseAll() {
+  return sendHidKeyboardReport(0, 0);
+}
+
+bool sendHidKeyTap(uint8_t modifiers, uint8_t keycode, uint8_t postDelayMs) {
+  if (modifiers != 0) {
+    if (!sendHidKeyboardReport(modifiers, 0)) {
+      sendHidReleaseAll();
+      return false;
+    }
+    delay(KBD_SHIFT_PRE_MS);
+  }
+  if (!sendHidKeyboardReport(modifiers, keycode)) {
+    sendHidReleaseAll();
+    return false;
+  }
+  delay(KBD_KEY_HOLD_MS);
+  if (modifiers != 0) {
+    if (!sendHidKeyboardReport(modifiers, 0)) {
+      sendHidReleaseAll();
+      return false;
+    }
+    delay(KBD_SHIFT_POST_MS);
+  }
+  if (!sendHidReleaseAll()) return false;
+  if (postDelayMs > 0) delay(postDelayMs);
+  return true;
+}
+
+bool sendStringReliable(const String& s, uint8_t charDelay = KBD_CHAR_DELAY_MS) {
+  if (s.isEmpty() || !skey::isPrintableAscii(std::string(s.c_str()))) return false;
+  delay(KBD_SETTLE_MS);
+  if (!sendHidReleaseAll()) return false;
+  delay(15);
+  unsigned int n = (unsigned int)s.length();
+  for (unsigned int i = 0; i < n; ++i) {
+    skey::HidKeyStroke stroke;
+    if (!skey::asciiToHidKey(s[i], stroke)) {
+      sendHidReleaseAll();
+      return false;
+    }
+    int gapInt = (int)charDelay;
+    if (i + 1U < n && s[i + 1U] == s[i]) {
+      gapInt = min(255, gapInt + KBD_REPEAT_EXTRA_MS);
+    }
+    if (!sendHidKeyTap(stroke.modifiers, stroke.keycode, (uint8_t)gapInt)) {
+      sendHidReleaseAll();
+      return false;
+    }
+  }
   return true;
 }
 
@@ -2500,7 +2573,8 @@ void setup() {
   initWebServerRoutes();
 
   USB.productName("SKey Pro"); USB.manufacturerName("SKey");
-  USB.begin(); Keyboard.begin();
+  Keyboard.begin();
+  USB.begin();
   pixel.begin();
   feedback(300, 0x00FF00);
   lastActivityMs = millis();
@@ -2941,9 +3015,9 @@ void loop() {
             case FILL_PW_ONLY: {
               String pw = decrypt(acc.pw);
               ScopedStringWipe wipePw{pw};
-              if (!pw.isEmpty() && sendStringReliable(pw)) {
-                Keyboard.write(KEY_RETURN);
-                Keyboard.releaseAll();
+              if (!pw.isEmpty() &&
+                  sendStringReliable(pw) &&
+                  sendHidKeyTap(0, HID_KEY_ENTER, KBD_CHAR_DELAY_MS)) {
                 fillOk = true;
               } else {
                 feedback(200, 0xFF0000);
@@ -2958,12 +3032,15 @@ void loop() {
               if (!un.isEmpty() && !pw.isEmpty() &&
                   skey::isPrintableAscii(std::string(un.c_str())) &&
                   skey::isPrintableAscii(std::string(pw.c_str())) &&
-                  sendStringReliable(un)) {
-                Keyboard.write(KEY_RETURN); delay(KBD_ENTER_DELAY_MS);
-                sendStringReliable(pw);
-                Keyboard.write(KEY_RETURN);
-                Keyboard.releaseAll();
-                fillOk = true;
+                  sendStringReliable(un) &&
+                  sendHidKeyTap(0, HID_KEY_ENTER, 0)) {
+                delay(KBD_ENTER_DELAY_MS);
+                if (sendStringReliable(pw) &&
+                    sendHidKeyTap(0, HID_KEY_ENTER, KBD_CHAR_DELAY_MS)) {
+                  fillOk = true;
+                } else {
+                  feedback(200, 0xFF0000);
+                }
               } else {
                 feedback(200, 0xFF0000);
               }
@@ -2977,12 +3054,15 @@ void loop() {
               if (!un.isEmpty() && !pw.isEmpty() &&
                   skey::isPrintableAscii(std::string(un.c_str())) &&
                   skey::isPrintableAscii(std::string(pw.c_str())) &&
-                  sendStringReliable(un)) {
-                Keyboard.write(KEY_TAB); delay(KBD_TAB_DELAY_MS);
-                sendStringReliable(pw);
-                Keyboard.write(KEY_RETURN);
-                Keyboard.releaseAll();
-                fillOk = true;
+                  sendStringReliable(un) &&
+                  sendHidKeyTap(0, HID_KEY_TAB, 0)) {
+                delay(KBD_TAB_DELAY_MS);
+                if (sendStringReliable(pw) &&
+                    sendHidKeyTap(0, HID_KEY_ENTER, KBD_CHAR_DELAY_MS)) {
+                  fillOk = true;
+                } else {
+                  feedback(200, 0xFF0000);
+                }
               } else {
                 feedback(200, 0xFF0000);
               }
@@ -2995,9 +3075,9 @@ void loop() {
               ScopedStringWipe wipeCode{code};
               uint32_t ep = rtcEpochNow(true);
               bool ok = (ep > 0) && makeTotpCode(sc, ep, code);
-              if (ok && sendStringReliable(code, 25)) {
-                Keyboard.write(KEY_RETURN);
-                Keyboard.releaseAll();
+              if (ok &&
+                  sendStringReliable(code, KBD_TOTP_CHAR_DELAY_MS) &&
+                  sendHidKeyTap(0, HID_KEY_ENTER, KBD_CHAR_DELAY_MS)) {
                 fillOk = true;
               } else {
                 feedback(200, 0xFF0000);

@@ -982,6 +982,84 @@ inline bool isPrintableAscii(const std::string& s) {
   return true;
 }
 
+struct HidKeyStroke {
+  uint8_t modifiers; // 0x02 = Left Shift, 0x00 = none
+  uint8_t keycode;   // USB HID Usage Page 0x07 keycode
+};
+
+inline bool asciiToHidKey(char c, HidKeyStroke& out) {
+  static constexpr uint8_t kShift = 0x80U;
+  static constexpr uint8_t kAsciiToHid[95] = {
+    0x2CU,                  // 0x20 ' '
+    0x1EU | kShift,         // 0x21 '!'
+    0x34U | kShift,         // 0x22 '"'
+    0x20U | kShift,         // 0x23 '#'
+    0x21U | kShift,         // 0x24 '$'
+    0x22U | kShift,         // 0x25 '%'
+    0x24U | kShift,         // 0x26 '&'
+    0x34U,                  // 0x27 '\''
+    0x26U | kShift,         // 0x28 '('
+    0x27U | kShift,         // 0x29 ')'
+    0x25U | kShift,         // 0x2A '*'
+    0x2EU | kShift,         // 0x2B '+'
+    0x36U,                  // 0x2C ','
+    0x2DU,                  // 0x2D '-'
+    0x37U,                  // 0x2E '.'
+    0x38U,                  // 0x2F '/'
+    0x27U,                  // 0x30 '0'
+    0x1EU,                  // 0x31 '1'
+    0x1FU,                  // 0x32 '2'
+    0x20U,                  // 0x33 '3'
+    0x21U,                  // 0x34 '4'
+    0x22U,                  // 0x35 '5'
+    0x23U,                  // 0x36 '6'
+    0x24U,                  // 0x37 '7'
+    0x25U,                  // 0x38 '8'
+    0x26U,                  // 0x39 '9'
+    0x33U | kShift,         // 0x3A ':'
+    0x33U,                  // 0x3B ';'
+    0x36U | kShift,         // 0x3C '<'
+    0x2EU,                  // 0x3D '='
+    0x37U | kShift,         // 0x3E '>'
+    0x38U | kShift,         // 0x3F '?'
+    0x1FU | kShift,         // 0x40 '@'
+    0x04U | kShift, 0x05U | kShift, 0x06U | kShift, 0x07U | kShift, // A-D
+    0x08U | kShift, 0x09U | kShift, 0x0AU | kShift, 0x0BU | kShift, // E-H
+    0x0CU | kShift, 0x0DU | kShift, 0x0EU | kShift, 0x0FU | kShift, // I-L
+    0x10U | kShift, 0x11U | kShift, 0x12U | kShift, 0x13U | kShift, // M-P
+    0x14U | kShift, 0x15U | kShift, 0x16U | kShift, 0x17U | kShift, // Q-T
+    0x18U | kShift, 0x19U | kShift, 0x1AU | kShift, 0x1BU | kShift, // U-X
+    0x1CU | kShift, 0x1DU | kShift,                                 // Y-Z
+    0x2FU,                  // 0x5B '['
+    0x31U,                  // 0x5C '\\'
+    0x30U,                  // 0x5D ']'
+    0x23U | kShift,         // 0x5E '^'
+    0x2DU | kShift,         // 0x5F '_'
+    0x35U,                  // 0x60 '`'
+    0x04U, 0x05U, 0x06U, 0x07U, // a-d
+    0x08U, 0x09U, 0x0AU, 0x0BU, // e-h
+    0x0CU, 0x0DU, 0x0EU, 0x0FU, // i-l
+    0x10U, 0x11U, 0x12U, 0x13U, // m-p
+    0x14U, 0x15U, 0x16U, 0x17U, // q-t
+    0x18U, 0x19U, 0x1AU, 0x1BU, // u-x
+    0x1CU, 0x1DU,               // y-z
+    0x2FU | kShift,         // 0x7B '{'
+    0x31U | kShift,         // 0x7C '|'
+    0x30U | kShift,         // 0x7D '}'
+    0x35U | kShift          // 0x7E '~'
+  };
+  uint8_t uc = static_cast<uint8_t>(c);
+  if (uc < 0x20U || uc > 0x7EU) {
+    out.modifiers = 0;
+    out.keycode = 0;
+    return false;
+  }
+  uint8_t entry = kAsciiToHid[uc - 0x20U];
+  out.modifiers = (entry & kShift) ? 0x02U : 0x00U;
+  out.keycode = static_cast<uint8_t>(entry & 0x7FU);
+  return true;
+}
+
 inline bool validateLabelUtf8(const std::string& s, size_t maxCodepoints, size_t maxBytes) {
   if (s.empty() || s.size() > maxBytes) return false;
   size_t i = 0;

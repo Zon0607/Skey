@@ -397,6 +397,47 @@ void testLockoutParsingCookieEscape() {
     for (char c : secretBuf) assert(c == '\0');
   }
 
+  // Verified US-QWERTY ASCII-to-HID mapping
+  for (uint16_t b = 0x20U; b <= 0x7EU; ++b) {
+    skey::HidKeyStroke st = {0xFFU, 0xFFU};
+    assert(skey::asciiToHidKey(static_cast<char>(b), st));
+    assert(st.keycode != 0U);
+    assert(st.modifiers == 0x00U || st.modifiers == 0x02U);
+  }
+  for (uint16_t b = 0x00U; b <= 0xFFU; ++b) {
+    if (b >= 0x20U && b <= 0x7EU) continue;
+    skey::HidKeyStroke st = {0xAAU, 0x55U};
+    assert(!skey::asciiToHidKey(static_cast<char>(b), st));
+    assert(st.modifiers == 0U && st.keycode == 0U);
+  }
+  auto checkHid = [](char ch, uint8_t expMod, uint8_t expKey) {
+    skey::HidKeyStroke st = {0, 0};
+    assert(skey::asciiToHidKey(ch, st));
+    assert(st.modifiers == expMod && st.keycode == expKey);
+  };
+  checkHid(' ',  0x00U, 0x2CU);
+  checkHid('0',  0x00U, 0x27U);
+  for (char d = '1'; d <= '9'; ++d) {
+    checkHid(d, 0x00U, static_cast<uint8_t>(0x1EU + (d - '1')));
+  }
+  for (char ch = 'a'; ch <= 'z'; ++ch) {
+    checkHid(ch, 0x00U, static_cast<uint8_t>(0x04U + (ch - 'a')));
+  }
+  for (char ch = 'A'; ch <= 'Z'; ++ch) {
+    checkHid(ch, 0x02U, static_cast<uint8_t>(0x04U + (ch - 'A')));
+  }
+  const struct { char ch; uint8_t mod; uint8_t key; } punct[] = {
+    {'!', 0x02U, 0x1EU}, {'"', 0x02U, 0x34U}, {'#', 0x02U, 0x20U}, {'$', 0x02U, 0x21U},
+    {'%', 0x02U, 0x22U}, {'&', 0x02U, 0x24U}, {'\'', 0x00U, 0x34U}, {'(', 0x02U, 0x26U},
+    {')', 0x02U, 0x27U}, {'*', 0x02U, 0x25U}, {'+', 0x02U, 0x2EU}, {',', 0x00U, 0x36U},
+    {'-', 0x00U, 0x2DU}, {'.', 0x00U, 0x37U}, {'/', 0x00U, 0x38U}, {':', 0x02U, 0x33U},
+    {';', 0x00U, 0x33U}, {'<', 0x02U, 0x36U}, {'=', 0x00U, 0x2EU}, {'>', 0x02U, 0x37U},
+    {'?', 0x02U, 0x38U}, {'@', 0x02U, 0x1FU}, {'[', 0x00U, 0x2FU}, {'\\', 0x00U, 0x31U},
+    {']', 0x00U, 0x30U}, {'^', 0x02U, 0x23U}, {'_', 0x02U, 0x2DU}, {'`', 0x00U, 0x35U},
+    {'{', 0x02U, 0x2FU}, {'|', 0x02U, 0x31U}, {'}', 0x02U, 0x30U}, {'~', 0x02U, 0x35U},
+  };
+  for (const auto& p : punct) checkHid(p.ch, p.mod, p.key);
+
   printf("[PASS] Lockout, wraparound, cookies, strict parsing, HTML escape & RNG\n");
 }
 
