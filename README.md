@@ -42,7 +42,7 @@ SKey 是一款完全離線的硬體密碼管理裝置，以 ESP32-S3 為核心�
 
 | 零件 | 規格 | 數量 | 用途 | 參考購買連結 |
 |------|------|------|------|------| 
-| ESP32-S3 開發板 | 含 USB OTG | 1 | 主控制器 | 161$NTD [shopee](https://shopee.tw/ESP32-S3%E6%A0%B8%E5%BF%83%E6%9D%BFN8R2%E5%85%BC%E5%AE%B9DevKitC-1-WROOM-1-ESP32S3-i.405745673.24795173794) |
+| ESP32-S3 開發板 | N16R8，含 USB OTG | 1 | 主控制器 | 161$NTD [shopee](https://shopee.tw/ESP32-S3%E6%A0%B8%E5%BF%83%E6%9D%BFN8R2%E5%85%BC%E5%AE%B9DevKitC-1-WROOM-1-ESP32S3-i.405745673.24795173794) |
 | OLED 螢幕 | SSD1306，128×64，I2C | 1 | 顯示介面 | 63$NTD [shopee](https://shopee.tw/0.96%E5%AF%B8OLED%E9%A1%AF%E7%A4%BA%E5%B1%8F12864%E5%B1%8F%E6%A8%A1%E5%A1%8A%E5%B8%B6%E7%9F%A9%E9%99%A34%E5%80%8B%E6%8C%89%E9%8D%B5%E6%8E%A5%E5%8F%A3-%E9%8D%B5%E7%9B%A4IIC-SSD1306-i.405745673.28580133513) |
 | RTC 模組 | DS3231 | 1 | 即時時鐘（TOTP 時間源）| 63$NTD [shopee](https://shopee.tw/DS3231-AT24C32-%E9%AB%98%E7%B2%BE%E5%BA%A6%E6%99%82%E9%90%98%E6%A8%A1%E5%A1%8A-IIC%E6%A8%A1%E5%A1%8A-%E5%AD%98%E5%84%B2%E6%A8%A1%E5%A1%8A-i.405745673.56801274577) |
 | 扁平震動馬達 | 3V | 1 | 操作回饋 | 8$NTD [shopee](https://shopee.tw/1030%E6%89%81%E5%B9%B3%E6%89%8B%E6%A9%9F%E9%A6%AC%E9%81%94-%E9%9C%87%E5%8B%95%E5%99%A8%E9%A6%AC%E9%81%94%E5%B0%8F%E5%9E%8B%E9%9C%87%E5%8B%95%E6%8C%AF%E5%AD%90%E9%A6%AC%E9%81%94%E5%BE%AE%E5%9E%8B%E9%9B%BB%E6%A9%9F-i.405745673.17469624966) |
@@ -126,13 +126,6 @@ board_build.partitions = default_16MB.csv
 board_build.arduino.memory_type = qio_opi
 board_build.f_flash = 80000000L
 board_build.flash_mode = qio
-
-[env:esp32s3-n8r2]
-board_upload.flash_size = 8MB
-board_build.partitions = default_8MB.csv
-board_build.arduino.memory_type = qio_qspi
-board_build.f_flash = 80000000L
-board_build.flash_mode = qio
 ```
 
 #### 燒錄步驟
@@ -145,9 +138,8 @@ cd Skey
 # 2. 完整格式化裝置
 pio run --target erase 
 
-# 3. 編譯並燒錄韌體（預設 N16R8；若使用 N8R2 開發板請加 -e esp32s3-n8r2）
+# 3. 編譯並燒錄韌體（ESP32-S3 N16R8）
 pio run --target upload
-# N8R2: pio run -e esp32s3-n8r2 --target upload
 
 # 4. 開啟 Serial Monitor（選用）
 pio device monitor --baud 921600
@@ -261,9 +253,9 @@ pio device monitor --baud 921600
 - **加密與 Fail-Closed 驗證強化**：PIN 與 Recovery Code 改採加鹽 PBKDF2-HMAC-SHA256 (10,000 次迭代)；恢復 Vault v3 (`0x03`) 格式，驗證 NVS `vaultVer` 寫入後即永久關閉 v0/v1/v2 降級路徑；改採 `volatile` 記憶體清除與存檔失敗回滾；`/config.json`、`/vault.json`、v1 `/device.key` 遷移或 NVS 異常時強制 Fail-Closed 停機保護。
 - **防暴力破解與跨重啟冷卻**：每次 PIN / Recovery 失敗即時持久化至 NVS；Web `/auth` 與 `/verifyoldpin` 共用同一套持久化鎖定與永久鎖定機制（觸發鎖定即作廢既有 Session）；修改 PIN 後輪換 Session Cookie；無 RTC 或 RTC 掉電時以 `LOCK_EPOCH_UNAVAILABLE` 哨兵跨重開機保留冷卻秒數，並於 `/set_time` 校時後重錨定進行中的冷卻時間。
 - **Web 編輯頁按需解密與表單完整性**：`/edit` 頁面預設不於 HTML 回傳密碼與 TOTP 密鑰明文，點擊 `Show` 才經由 CSRF 保護的 `POST /reveal` 動態載入，並於 15 秒後或離開頁面時自動清空隱藏；未勾選 `clear_s` 時提交僅含空白字元的 TOTP 輸入會保留既有密鑰，輸入上限與表單 `maxlength` 同步提升至 208 字元（完整支援 128-byte Base32 + `=` 補齊）。
-- **TOTP 與 RTC 穩定性修正**：TOTP 改以 mbedTLS HMAC-SHA1 計算（支援至 128 bytes 密鑰、強化 Base32 驗證），I2C 匯流排鎖定為 100kHz，DS3231 直接讀取並檢查 I2C 回傳、寫入回讀驗證、BCD、12/24 小時制與異常跳變濾波，根除驗證碼偶發錯誤。
-- **USB HID 與帳號穩定性**：限制帳號/密碼為可列印 ASCII（排除控制字元與非 ASCII HID 鍵碼誤觸），填入結束呼叫 `Keyboard.releaseAll()`；Web 帳號操作改採穩定 ID 防競態誤刪。
-- **狀態機、原子寫檔與省電防烙印**：修復 `MODE_PIN_LOCKED` 無法進入 Recovery（並於新 PIN 確認後才解鎖）、修復 `MODE_RC_WIPE` 長按/取消死碼；恢復原廠前驗證 `LittleFS.format()` 與 NVS `prefs.clear()` 成功；OLED 改採 Dirty-Flag 節流並將閒置自動休眠涵蓋全畫面（初次開機 3 分鐘、其餘畫面 60 秒）；Web AP 10 分鐘閒置自動關閉；Vault/Config 寫檔以 `measureJson`＋`flush()`＋`f.size()` 驗證完整長度後才原子 `rename`；於 [platformio.ini](platformio.ini) 提供 `esp32s3-n8r2` 與 `esp32s3-n16r8` 雙環境設定。
+- **TOTP 與 RTC 穩定性修正**：TOTP 改以 mbedTLS HMAC-SHA1 計算（支援至 128 bytes 密鑰、強化 Base32 驗證並自動過濾複製夾帶的不可見 UTF-8 空白），I2C 匯流排鎖定為 100kHz，DS3231 直接讀取並檢查 I2C 回傳、寫入回讀驗證、BCD、12/24 小時制與異常跳變濾波，根除驗證碼偶發錯誤。
+- **USB HID 與帳號穩定性**：限制帳號/密碼為可列印 ASCII（排除控制字元與非 ASCII HID 鍵碼誤觸），改以就緒等待與重試發送 HID Report、校正鍵壓／Shift／重複字元間隔防漏鍵、監聽 `CapsLock` LED 自動補償英文字母大小寫，並在 TOTP 輸出時自動偵測／暫開並復原 `NumLock` 改採小鍵盤數字以繞過中文輸入法；Web 帳號操作改採穩定 ID 防競態誤刪。
+- **狀態機、原子寫檔與省電防烙印**：修復 `MODE_PIN_LOCKED` 無法進入 Recovery（並於新 PIN 確認後才解鎖）、修復 `MODE_RC_WIPE` 長按/取消死碼；恢復原廠前驗證 `LittleFS.format()` 與 NVS `prefs.clear()` 成功；OLED 改採 Dirty-Flag 節流並將閒置自動休眠涵蓋全畫面（初次開機 3 分鐘、其餘畫面 60 秒）；Web AP 10 分鐘閒置自動關閉；Vault/Config 寫檔以 `measureJson`＋`flush()`＋`f.size()` 驗證完整長度後才原子 `rename`；於 [platformio.ini](platformio.ini) 提供 `esp32s3-n16r8` 環境設定。
 
 #### v2.0.5（儲存格式修正與 TOTP 修復）
 - 新寫入的 vault 欄位統一以 HKDF 衍生的 AES 子金鑰加密。
@@ -343,7 +335,7 @@ SKey is a fully offline hardware password manager powered by the ESP32-S3 microc
 
 | Component | Specifications | Qty | Purpose | Reference Purchase Link |
 |------|------|------|------|------| 
-| ESP32-S3 Dev Board | Supports USB OTG | 1 | Main Controller | 161$NTD [shopee](https://shopee.tw/ESP32-S3%E6%A0%B8%E5%BF%83%E6%9D%BFN8R2%E5%85%BC%E5%AE%B9DevKitC-1-WROOM-1-ESP32S3-i.405745673.24795173794) |
+| ESP32-S3 Dev Board | N16R8, Supports USB OTG | 1 | Main Controller | 161$NTD [shopee](https://shopee.tw/ESP32-S3%E6%A0%B8%E5%BF%83%E6%9D%BFN8R2%E5%85%BC%E5%AE%B9DevKitC-1-WROOM-1-ESP32S3-i.405745673.24795173794) |
 | OLED Display | SSD1306, 128×64, I2C | 1 | Display Interface | 63$NTD [shopee](https://shopee.tw/0.96%E5%AF%B8OLED%E9%A1%AF%E7%A4%BA%E5%B1%8F12864%E5%B1%8F%E6%A8%A1%E5%A1%8A%E5%B8%B6%E7%9F%A9%E9%99%A34%E5%80%8B%E6%8C%89%E9%8D%B5%E6%8E%A5%E5%8F%A3-%E9%8D%B5%E7%9B%A4IIC-SSD1306-i.405745673.28580133513) |
 | RTC Module | DS3231 | 1 | Real-Time Clock (Time source for TOTP) | 63$NTD [shopee](https://shopee.tw/DS3231-AT24C32-%E9%AB%98%E7%B2%BE%E5%BA%A6%E6%99%82%E9%90%98%E6%A8%A1%E5%A1%8A-IIC%E6%A8%A1%E5%A1%8A-%E5%AD%98%E5%84%B2%E6%A8%A1%E5%A1%8A-i.405745673.56801274577) |
 | Flat Vibration Motor | 3V | 1 | Haptic Feedback | 8$NTD [shopee](https://shopee.tw/1030%E6%89%81%E5%B9%B3%E6%89%8B%E6%A9%9F%E9%A6%AC%E9%81%94-%E9%9C%87%E5%8B%95%E5%99%A8%E9%A6%AC%E9%81%94%E5%B0%8F%E5%9E%8B%E9%9C%87%E5%8B%95%E6%8C%AF%E5%AD%90%E9%A6%AC%E9%81%94%E5%BE%AE%E5%9E%8B%E9%9B%BB%E6%A9%9F-i.405745673.17469624966) |
@@ -431,13 +423,6 @@ board_build.partitions = default_16MB.csv
 board_build.arduino.memory_type = qio_opi
 board_build.f_flash = 80000000L
 board_build.flash_mode = qio
-
-[env:esp32s3-n8r2]
-board_upload.flash_size = 8MB
-board_build.partitions = default_8MB.csv
-board_build.arduino.memory_type = qio_qspi
-board_build.f_flash = 80000000L
-board_build.flash_mode = qio
 ```
 
 #### Flashing Steps
@@ -450,9 +435,8 @@ cd Skey
 # 2. Fully erase the device flash
 pio run --target erase 
 
-# 3. Compile and upload the firmware (default: N16R8; pass -e esp32s3-n8r2 for N8R2 boards)
+# 3. Compile and upload the firmware (ESP32-S3 N16R8)
 pio run --target upload
-# N8R2: pio run -e esp32s3-n8r2 --target upload
 
 # 4. Open Serial Monitor (Optional)
 pio device monitor --baud 921600
@@ -570,9 +554,9 @@ Enter Main UI
 * **Cryptographic & Fail-Closed Hardening**: Upgraded PIN and Recovery Code hashing to salted PBKDF2-HMAC-SHA256 (10,000 iterations). Restored authenticated vault format `v3` (`0x03`), verified NVS `vaultVer` persistence before permanently disabling legacy v0/v1/v2 downgrade paths, added volatile memory wiping and rollback on config save failures, and enforced fail-closed halts on corrupt/missing `/config.json`, `/vault.json`, v1 `/device.key` migration, or NVS errors.
 * **Complete Brute-Force Protection & RTC-Loss Cooldowns**: Persisted every PIN/Recovery failure immediately to NVS, unified Web `/auth` and `/verifyoldpin` with the same persistent lockout and permanent lockout policy (invalidating active sessions on lockout), rotated session cookies after PIN changes, preserved cooldowns across reboots when the RTC is unreadable or lost power (`LOCK_EPOCH_UNAVAILABLE`), and re-anchored active cooldowns when `/set_time` updates the clock.
 * **On-Demand Secret Reveal & Form Integrity**: Left passwords and TOTP secrets blank in `/edit` HTML by default, adding `Show` buttons that dynamically fetch values via CSRF-protected `POST /reveal` and auto-clear after 15 seconds or on `pagehide`; preserved existing TOTP secrets on whitespace-only `/edit` submissions unless `clear_s` is checked, and raised the Base32 input/form limit to 208 chars (full 128-byte secrets + `=` padding).
-* **TOTP & DS3231 Reliability Fixes**: Replaced `TOTP-Arduino` with direct mbedTLS HMAC-SHA1 (RFC 6238/4226, up to 128-byte secrets, strict Base32 validation), locked shared I2C to 100kHz, and added direct DS3231 register reads with I2C/BCD/12-24h/calendar checks, write readback verification, and glitch filtering to eliminate intermittent wrong OTP codes.
-* **USB HID & Account Reliability**: Restricted usernames/passwords to printable ASCII to prevent non-ASCII/control-char HID key misinterpretation, added `Keyboard.releaseAll()`, and switched Web portal account actions to stable account IDs.
-* **State-Machine, Atomic Storage & OLED Burn-In Fixes**: Fixed `MODE_PIN_LOCKED` blocking entry to Recovery Code (unlocking only after confirming the new PIN), fixed non-blocking `MODE_RC_WIPE` hold/cancel handling, verified `LittleFS.format()` + NVS clear on factory wipe, added OLED dirty-flag throttling and idle sleep across all modes (3m on `MODE_FIRST_BOOT`, 60s elsewhere), added 10m Web AP idle auto-off, verified `measureJson` + `flush()` + `f.size()` before atomic `.tmp` -> `rename`, and configured `esp32s3-n8r2` / `esp32s3-n16r8` environments in [platformio.ini](platformio.ini).
+* **TOTP & DS3231 Reliability Fixes**: Replaced `TOTP-Arduino` with direct mbedTLS HMAC-SHA1 (RFC 6238/4226, up to 128-byte secrets, strict Base32 validation with invisible UTF-8 whitespace filtering), locked shared I2C to 100kHz, and added direct DS3231 register reads with I2C/BCD/12-24h/calendar checks, write readback verification, and glitch filtering to eliminate intermittent wrong OTP codes.
+* **USB HID & Account Reliability**: Restricted usernames/passwords to printable ASCII to prevent non-ASCII/control-char HID key misinterpretation, switched to readiness-gated retried HID reports with calibrated key hold/Shift/repeat-char timing to prevent dropped keys, added CapsLock LED compensation and TOTP smart Keypad/NumLock auto-toggle & restore to bypass Chinese IMEs, and switched Web portal account actions to stable account IDs.
+* **State-Machine, Atomic Storage & OLED Burn-In Fixes**: Fixed `MODE_PIN_LOCKED` blocking entry to Recovery Code (unlocking only after confirming the new PIN), fixed non-blocking `MODE_RC_WIPE` hold/cancel handling, verified `LittleFS.format()` + NVS clear on factory wipe, added OLED dirty-flag throttling and idle sleep across all modes (3m on `MODE_FIRST_BOOT`, 60s elsewhere), added 10m Web AP idle auto-off, verified `measureJson` + `flush()` + `f.size()` before atomic `.tmp` -> `rename`, and configured `esp32s3-n16r8` in [platformio.ini](platformio.ini).
 
 #### v2.0.5 (Storage Format and TOTP Fixes)
 * New vault fields are encrypted with the HKDF-derived AES subkey.

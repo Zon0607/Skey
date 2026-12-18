@@ -438,6 +438,34 @@ void testLockoutParsingCookieEscape() {
   };
   for (const auto& p : punct) checkHid(p.ch, p.mod, p.key);
 
+  // CapsLock LED compensation: flip Shift only for ASCII letters, keep digits & symbols unchanged
+  for (uint16_t b = 0x20U; b <= 0x7EU; ++b) {
+    char ch = static_cast<char>(b);
+    skey::HidKeyStroke normal = {0, 0};
+    skey::HidKeyStroke caps = {0, 0};
+    assert(skey::asciiToHidKey(ch, normal, false));
+    assert(skey::asciiToHidKey(ch, caps, true));
+    assert(caps.keycode == normal.keycode);
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+      assert(caps.modifiers == (normal.modifiers ^ 0x02U));
+    } else {
+      assert(caps.modifiers == normal.modifiers);
+    }
+  }
+
+  // HID Keypad 0-9 mapping (used to bypass IME for TOTP when NumLock is active)
+  skey::HidKeyStroke kp = {0xFFU, 0xFFU};
+  assert(skey::digitToHidKeypadKey('0', kp) && kp.modifiers == 0x00U && kp.keycode == 0x62U);
+  for (char d = '1'; d <= '9'; ++d) {
+    assert(skey::digitToHidKeypadKey(d, kp));
+    assert(kp.modifiers == 0x00U && kp.keycode == static_cast<uint8_t>(0x59U + (d - '1')));
+  }
+  for (char bad : {'a', '/', ':', '-', ' ', '\0'}) {
+    kp = {0xAAU, 0x55U};
+    assert(!skey::digitToHidKeypadKey(bad, kp));
+    assert(kp.modifiers == 0x00U && kp.keycode == 0x00U);
+  }
+
   printf("[PASS] Lockout, wraparound, cookies, strict parsing, HTML escape & RNG\n");
 }
 

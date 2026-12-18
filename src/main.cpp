@@ -58,6 +58,7 @@
 #define KBD_REPEAT_EXTRA_MS      15     // 連續相同字元（如 11/00）額外間隔
 #define KBD_TOTP_CHAR_DELAY_MS   30     // TOTP 6 碼間隔（相容多格自動跳格驗證框）
 #define KBD_HID_READY_TIMEOUT_MS 150    // 等待 USB HID endpoint 就緒上限
+#define KBD_NUMLOCK_WAIT_MS      100    // 等待主機回報 NumLock LED 切換上限
 #define KBD_TAB_DELAY_MS         1000
 #define KBD_ENTER_DELAY_MS       4000
 #define MAX_PIN_FAIL_PERM       20      // PIN 20 次永久鎖定
@@ -1033,6 +1034,29 @@ void feedback(int ms, uint32_t color) {
   pixel.setPixelColor(0, 0); pixel.show();
 }
 
+static volatile uint8_t hostHidLeds = 0;
+static volatile bool numLockProbeFailed = false;
+
+static void usbHidEventCallback(void* arg, esp_event_base_t event_base,
+                                int32_t event_id, void* event_data) {
+  (void)arg;
+  if (event_base == ARDUINO_USB_EVENTS) {
+    if (event_id == ARDUINO_USB_STARTED_EVENT ||
+        event_id == ARDUINO_USB_STOPPED_EVENT) {
+      hostHidLeds = 0;
+      numLockProbeFailed = false;
+    }
+  } else if (event_base == ARDUINO_USB_HID_KEYBOARD_EVENTS) {
+    if (event_id == ARDUINO_USB_HID_KEYBOARD_LED_EVENT && event_data) {
+      const auto* data = static_cast<const arduino_usb_hid_keyboard_event_data_t*>(event_data);
+      hostHidLeds = data->leds;
+      if ((data->leds & LED_NUMLOCK) != 0) {
+        numLockProbeFailed = false;
+      }
+    }
+  }
+}
+
 bool waitHidReady(uint32_t timeoutMs = KBD_HID_READY_TIMEOUT_MS) {
   unsigned long start = millis();
   while (!HID.ready()) {
@@ -1090,10 +1114,11 @@ bool sendStringReliable(const String& s, uint8_t charDelay = KBD_CHAR_DELAY_MS) 
   delay(KBD_SETTLE_MS);
   if (!sendHidReleaseAll()) return false;
   delay(15);
+  bool capsOn = ((hostHidLeds & LED_CAPSLOCK) != 0);
   unsigned int n = (unsigned int)s.length();
   for (unsigned int i = 0; i < n; ++i) {
     skey::HidKeyStroke stroke;
-    if (!skey::asciiToHidKey(s[i], stroke)) {
+    if (!skey::asciiToHidKey(s[i], stroke, capsOn)) {
       sendHidReleaseAll();
       return false;
     }
@@ -1107,6 +1132,66 @@ bool sendStringReliable(const String& s, uint8_t charDelay = KBD_CHAR_DELAY_MS) 
     }
   }
   return true;
+}
+
+bool sendTotpReliable(const String& code, uint8_t charDelay = KBD_TOTP_CHAR_DELAY_MS) {
+  if (code.isEmpty()) return false;
+  unsigned int n = (unsigned int)code.length();
+  for (unsigned int i = 0; i < n; ++i) {
+    if (code[i] < '0' || code[i] > '9') return false;
+  }
+
+  delay(KBD_SETTLE_MS);
+  if (!sendHidReleaseAll()) return false;
+  delay(15);
+
+  bool useKeypad = ((hostHidLeds & LED_NUMLOCK) != 0);
+  bool toggledNumLock = false;
+  if (!useKeypad && !numLockProbeFailed) {
+    if (!sendHidKeyTap(0, HID_KEY_NUM_LOCK, 0)) {
+      sendHidReleaseAll();
+      return false;
+    }
+    unsigned long waitStart = millis();
+    while ((hostHidLeds & LED_NUMLOCK) == 0 &&
+           (unsigned long)(millis() - waitStart) < KBD_NUMLOCK_WAIT_MS) {
+      delay(2);
+    }
+    if ((hostHidLeds & LED_NUMLOCK) != 0) {
+      useKeypad = true;
+      toggledNumLock = true;
+      delay(20);
+    } else {
+      numLockProbeFailed = true;
+      delay(15);
+    }
+  }
+
+  bool allOk = true;
+  for (unsigned int i = 0; i < n; ++i) {
+    skey::HidKeyStroke stroke;
+    bool mapped = useKeypad ? skey::digitToHidKeypadKey(code[i], stroke)
+                            : skey::asciiToHidKey(code[i], stroke, false);
+    if (!mapped) {
+      sendHidReleaseAll();
+      allOk = false;
+      break;
+    }
+    int gapInt = (int)charDelay;
+    if (i + 1U < n && code[i + 1U] == code[i]) {
+      gapInt = min(255, gapInt + KBD_REPEAT_EXTRA_MS);
+    }
+    if (!sendHidKeyTap(stroke.modifiers, stroke.keycode, (uint8_t)gapInt)) {
+      sendHidReleaseAll();
+      allOk = false;
+      break;
+    }
+  }
+
+  if (toggledNumLock) {
+    sendHidKeyTap(0, HID_KEY_NUM_LOCK, 15);
+  }
+  return allOk;
 }
 
 // ============================================================
@@ -2573,6 +2658,8 @@ void setup() {
   initWebServerRoutes();
 
   USB.productName("SKey Pro"); USB.manufacturerName("SKey");
+  USB.onEvent(usbHidEventCallback);
+  Keyboard.onEvent(usbHidEventCallback);
   Keyboard.begin();
   USB.begin();
   pixel.begin();
@@ -3076,7 +3163,7 @@ void loop() {
               uint32_t ep = rtcEpochNow(true);
               bool ok = (ep > 0) && makeTotpCode(sc, ep, code);
               if (ok &&
-                  sendStringReliable(code, KBD_TOTP_CHAR_DELAY_MS) &&
+                  sendTotpReliable(code, KBD_TOTP_CHAR_DELAY_MS) &&
                   sendHidKeyTap(0, HID_KEY_ENTER, KBD_CHAR_DELAY_MS)) {
                 fillOk = true;
               } else {

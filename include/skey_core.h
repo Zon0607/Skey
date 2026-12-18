@@ -987,7 +987,7 @@ struct HidKeyStroke {
   uint8_t keycode;   // USB HID Usage Page 0x07 keycode
 };
 
-inline bool asciiToHidKey(char c, HidKeyStroke& out) {
+inline bool asciiToHidKey(char c, HidKeyStroke& out, bool capsLockOn = false) {
   static constexpr uint8_t kShift = 0x80U;
   static constexpr uint8_t kAsciiToHid[95] = {
     0x2CU,                  // 0x20 ' '
@@ -1056,8 +1056,27 @@ inline bool asciiToHidKey(char c, HidKeyStroke& out) {
   }
   uint8_t entry = kAsciiToHid[uc - 0x20U];
   out.modifiers = (entry & kShift) ? 0x02U : 0x00U;
+  if (capsLockOn && ((uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z'))) {
+    out.modifiers ^= 0x02U;
+  }
   out.keycode = static_cast<uint8_t>(entry & 0x7FU);
   return true;
+}
+
+inline bool digitToHidKeypadKey(char c, HidKeyStroke& out) {
+  if (c >= '1' && c <= '9') {
+    out.modifiers = 0x00U;
+    out.keycode = static_cast<uint8_t>(0x59U + (c - '1'));
+    return true;
+  }
+  if (c == '0') {
+    out.modifiers = 0x00U;
+    out.keycode = 0x62U;
+    return true;
+  }
+  out.modifiers = 0x00U;
+  out.keycode = 0x00U;
+  return false;
 }
 
 inline bool validateLabelUtf8(const std::string& s, size_t maxCodepoints, size_t maxBytes) {
