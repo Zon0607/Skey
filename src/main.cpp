@@ -42,6 +42,8 @@
 
 #include "pin_config.h"
 #include "skey_core.h"
+#include "fido/ctaphid.h"
+#include "fido/fido_usb.h"
 
 // ============================================================
 // 系統常數
@@ -132,6 +134,11 @@ enum FillMode {
   FILL_TOTP,
 };
 
+enum UsbMode : uint8_t {
+  USB_MODE_HYBRID    = 0,
+  USB_MODE_FIDO_ONLY = 1,
+};
+
 struct Account { uint32_t id; String lb, sc, un, pw; };
 
 struct SystemConfig {
@@ -146,6 +153,7 @@ struct SystemConfig {
   uint8_t vibration;
   int16_t timezoneOffsetMinutes; // 僅供 OLED 顯示；TOTP 固定使用 UTC epoch
   bool    timeSyncedUtc;         // 校時旗標；RTC 掉電時重置為 false
+  uint8_t usbMode;               // 0 = Hybrid (KBD+FIDO), 1 = FIDO-Only
 };
 
 // ============================================================
@@ -153,8 +161,8 @@ struct SystemConfig {
 // ============================================================
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
 RTC_DS3231        rtc;
-USBHID            HID;
-USBHIDKeyboard    Keyboard;
+static USBHID*         pHid      = nullptr;
+static USBHIDKeyboard* pKeyboard = nullptr;
 Adafruit_NeoPixel pixel(1, PIN_RGB_LED, NEO_GRB + NEO_KHZ800);
 WebServer         server(80);
 DNSServer         dnsServer;
@@ -200,7 +208,10 @@ static bool          webSessionValid      = false;
 static unsigned long webSessionExpiry     = 0;
 static char          pinChangeSession[33] = {0};
 static unsigned long pinChangeSessExpiry  = 0;
-static bool          webServerRunning     = false;
+static volatile bool webServerRunning     = false;
+
+// FIDO2 CTAPHID M0 狀態
+static volatile bool g_fidoWinkPending    = false;
 
 // 填入選單
 int fillMenuSel = 0;
@@ -210,7 +221,7 @@ const int FILL_MENU_COUNT = 4;
 int     sysMenuSel       = 0;
 bool    sysMenuEditing   = false;
 uint8_t sysEditBackupVal = 0;
-const int SYS_MENU_COUNT = 5;
+const int SYS_MENU_COUNT = 6;
 
 // 填入完成提示
 unsigned long fillDoneTime  = 0;
@@ -816,8 +827,9 @@ bool saveConfig() {
   doc["rcVer"]  = cfg.rcVer;
   doc["bright"] = cfg.brightness;
   doc["vib"]    = cfg.vibration;
-  doc["tzMin"]  = cfg.timezoneOffsetMinutes;
-  doc["tSync"]  = cfg.timeSyncedUtc;
+  doc["tzMin"]   = cfg.timezoneOffsetMinutes;
+  doc["tSync"]   = cfg.timeSyncedUtc;
+  doc["usbMode"] = cfg.usbMode;
   return writeJsonAtomic("/config.json", "/config.tmp", doc);
 }
 
@@ -833,6 +845,7 @@ void loadConfig() {
   cfg.vibration = 2;
   cfg.timezoneOffsetMinutes = 0;
   cfg.timeSyncedUtc = false;
+  cfg.usbMode = USB_MODE_HYBRID;
 
   if (!LittleFS.exists("/config.json")) return;
   File f = LittleFS.open("/config.json", "r");
@@ -868,10 +881,12 @@ void loadConfig() {
   int b = doc["bright"] | 2;
   int v = doc["vib"]    | 2;
   int tz = doc["tzMin"] | 0;
+  int um = doc["usbMode"] | (int)USB_MODE_HYBRID;
   cfg.brightness = (b >= 0 && b < BRIGHT_LEVELS) ? (uint8_t)b : 2;
   cfg.vibration  = (v >= 0 && v < BRIGHT_LEVELS) ? (uint8_t)v : 2;
   cfg.timezoneOffsetMinutes = (tz >= -720 && tz <= 840) ? (int16_t)tz : 0;
   cfg.timeSyncedUtc = doc["tSync"] | false;
+  cfg.usbMode = (um == (int)USB_MODE_FIDO_ONLY) ? (uint8_t)USB_MODE_FIDO_ONLY : (uint8_t)USB_MODE_HYBRID;
 
   if (cfg.isInitialized && pin.length() == PIN_LEN && salt.isEmpty()) {
     if (!commitNewPin(pin.c_str(), false)) showFatalError("PIN upgrade fail");
@@ -1058,8 +1073,9 @@ static void usbHidEventCallback(void* arg, esp_event_base_t event_base,
 }
 
 bool waitHidReady(uint32_t timeoutMs = KBD_HID_READY_TIMEOUT_MS) {
+  if (!pHid) return false;
   unsigned long start = millis();
-  while (!HID.ready()) {
+  while (!pHid->ready()) {
     if ((unsigned long)(millis() - start) >= timeoutMs) return false;
     delay(1);
   }
@@ -1067,12 +1083,13 @@ bool waitHidReady(uint32_t timeoutMs = KBD_HID_READY_TIMEOUT_MS) {
 }
 
 bool sendHidKeyboardReport(uint8_t modifiers, uint8_t keycode) {
+  if (!pHid) return false;
   hid_keyboard_report_t report = {};
   report.modifier = modifiers;
   report.keycode[0] = keycode;
   for (int attempt = 0; attempt < 3; ++attempt) {
     if (!waitHidReady()) return false;
-    if (HID.SendReport(HID_REPORT_ID_KEYBOARD, &report, sizeof(report), 100)) {
+    if (pHid->SendReport(HID_REPORT_ID_KEYBOARD, &report, sizeof(report), 100)) {
       return true;
     }
     delay(5);
@@ -1192,6 +1209,46 @@ bool sendTotpReliable(const String& code, uint8_t charDelay = KBD_TOTP_CHAR_DELA
     sendHidKeyTap(0, HID_KEY_NUM_LOCK, 15);
   }
   return allOk;
+}
+
+// ============================================================
+// 7B. FIDO2 CTAPHID M0 任務（與 OLED/按鍵透過旗標解耦）
+// ============================================================
+static bool fidoSendPacketCb(const uint8_t pkt[skey::fido::CTAPHID_PACKET_SIZE], void*) {
+  return skeyFidoUsbSendPacket(pkt, 100);
+}
+
+static uint32_t fidoRngCb(void*) {
+  return esp_random();
+}
+
+static void fidoWinkCb(void*) {
+  g_fidoWinkPending = true;
+}
+
+static skey::fido::CtapHid g_ctapHid;
+
+static void fidoTaskMain(void*) {
+  skey::fido::CtapHidCallbacks cb;
+  cb.sendPacket = fidoSendPacketCb;
+  cb.rng32      = fidoRngCb;
+  cb.onWink     = fidoWinkCb;
+  cb.onCancel   = nullptr;
+  cb.onCbor     = nullptr;
+  cb.ctx        = nullptr;
+  g_ctapHid.setCallbacks(cb);
+
+  uint8_t pkt[skey::fido::CTAPHID_PACKET_SIZE] = {0};
+  while (true) {
+    bool got = skeyFidoUsbReceivePacket(pkt, 50);
+    g_ctapHid.setBusy(webServerRunning);
+    uint32_t nowMs = (uint32_t)millis();
+    if (got) {
+      g_ctapHid.onPacket(pkt, nowMs);
+      skey::secureZero(pkt, sizeof(pkt));
+    }
+    g_ctapHid.tick(nowMs);
+  }
 }
 
 // ============================================================
@@ -1348,11 +1405,13 @@ void drawPinInput(const char* title, bool showChars = false,
 // ============================================================
 void drawBrowse(uint32_t totpEpoch) {
   drawClockBar(totpEpoch);
+  const bool fidoOnly = (cfg.usbMode == USB_MODE_FIDO_ONLY);
   if (accounts.empty()) {
     u8g2.setFont(u8g2_font_helvB10_tr);
     u8g2.drawStr(34, 38, "No Accounts");
     u8g2.setFont(u8g2_font_5x7_tf);
-    u8g2.drawStr(10, 54, "Hold K4: Config Mode");
+    u8g2.drawStr(10, 52, "Hold K4: Config Mode");
+    if (fidoOnly) u8g2.drawStr(28, 62, "USB: FIDO-Only");
     return;
   }
   if (currentAccIdx < 0 || currentAccIdx >= (int)accounts.size()) currentAccIdx = 0;
@@ -1369,6 +1428,10 @@ void drawBrowse(uint32_t totpEpoch) {
   if (totpEpoch == 0) {
     u8g2.setFont(u8g2_font_6x10_tf);
     u8g2.drawStr(18, 46, "RTC Read Error");
+    if (fidoOnly) {
+      u8g2.setFont(u8g2_font_4x6_tf);
+      u8g2.drawStr(42, 60, "FIDO-Only");
+    }
   } else {
     String code;
     ScopedStringWipe wipeCode{code};
@@ -1376,12 +1439,24 @@ void drawBrowse(uint32_t totpEpoch) {
       u8g2.setFont(u8g2_font_logisoso20_tn);
       int cw = u8g2.getStrWidth(code.c_str());
       u8g2.setCursor((118 - cw) / 2, 50); u8g2.print(code);
-      u8g2.drawFrame(6, 54, 108, 5);
-      int fill = map((long)(totpEpoch % 30UL), 0, 30, 0, 106);
-      if (fill > 0) u8g2.drawBox(7, 55, fill, 3);
+      if (fidoOnly) {
+        u8g2.drawFrame(6, 54, 88, 5);
+        int fill = map((long)(totpEpoch % 30UL), 0, 30, 0, 86);
+        if (fill > 0) u8g2.drawBox(7, 55, fill, 3);
+        u8g2.setFont(u8g2_font_4x6_tf);
+        u8g2.drawStr(98, 59, "FIDO");
+      } else {
+        u8g2.drawFrame(6, 54, 108, 5);
+        int fill = map((long)(totpEpoch % 30UL), 0, 30, 0, 106);
+        if (fill > 0) u8g2.drawBox(7, 55, fill, 3);
+      }
     } else {
       u8g2.setFont(u8g2_font_6x10_tf);
       u8g2.drawStr(21, 46, secret.isEmpty() ? "No TOTP Key" : "Invalid TOTP Key");
+      if (fidoOnly) {
+        u8g2.setFont(u8g2_font_4x6_tf);
+        u8g2.drawStr(42, 60, "FIDO-Only");
+      }
     }
   }
 
@@ -1427,6 +1502,7 @@ void drawSysMenu() {
   const char* labels[SYS_MENU_COUNT] = {
     "Brightness",
     "Vibration",
+    "USB Mode",
     "Recovery Code",
     "Reset PIN",
     "Factory Reset"
@@ -1461,6 +1537,11 @@ void drawSysMenu() {
       u8g2.drawStr(3, row.y, labels[row.sel]);
       int lw = u8g2.getStrWidth(lvlBuf);
       u8g2.drawStr(115 - lw, row.y, lvlBuf);
+    } else if (row.sel == 2) {
+      const char* modeStr = (cfg.usbMode == USB_MODE_FIDO_ONLY) ? "< FIDO >" : "< Hybrid >";
+      u8g2.drawStr(3, row.y, labels[row.sel]);
+      int lw = u8g2.getStrWidth(modeStr);
+      u8g2.drawStr(115 - lw, row.y, modeStr);
     } else {
       u8g2.drawStr(3, row.y, labels[row.sel]);
     }
@@ -2657,11 +2738,19 @@ void setup() {
   loadAccounts();
   initWebServerRoutes();
 
-  USB.productName("SKey Pro"); USB.manufacturerName("SKey");
+  USB.productName("SKey Pro"); USB.manufacturerName("SKey"); USB.usbPower(100);
   USB.onEvent(usbHidEventCallback);
-  Keyboard.onEvent(usbHidEventCallback);
-  Keyboard.begin();
+  if (cfg.usbMode == USB_MODE_HYBRID) {
+    pHid = new USBHID();
+    pKeyboard = new USBHIDKeyboard();
+    pKeyboard->onEvent(usbHidEventCallback);
+    pKeyboard->begin();
+  }
+  if (!skeyFidoUsbInit()) showFatalError("FIDO USB init fail");
   USB.begin();
+  if (xTaskCreate(fidoTaskMain, "fido", 6144, nullptr, 3, nullptr) != pdPASS) {
+    showFatalError("FIDO task failed");
+  }
   pixel.begin();
   feedback(300, 0x00FF00);
   lastActivityMs = millis();
@@ -2679,6 +2768,13 @@ void setup() {
 // 14. Loop
 // ============================================================
 void loop() {
+  if (g_fidoWinkPending) {
+    g_fidoWinkPending = false;
+    recordActivity();
+    wakeOled();
+    feedback(120, 0x00AAFF);
+  }
+
   if (currentMode == MODE_CONFIG || currentMode == MODE_WEB_CONNECTED) {
     dnsServer.processNextRequest();
     server.handleClient();
@@ -3053,7 +3149,9 @@ void loop() {
         feedback(30, 0);
       }
     } else if (e.val == '3' || e.val == 'C') {
-      if (accounts.empty()) {
+      if (cfg.usbMode == USB_MODE_FIDO_ONLY) {
+        feedback(200, 0xFF6600);
+      } else if (accounts.empty()) {
         feedback(200, 0xFF6600);
       } else {
         fillMenuSel = 0;
@@ -3198,15 +3296,46 @@ void loop() {
       else if (e.val == '3') {
         if (sysMenuSel == 0) { sysMenuEditing = true; sysEditBackupVal = cfg.brightness; }
         else if (sysMenuSel == 1) { sysMenuEditing = true; sysEditBackupVal = cfg.vibration; }
-        else if (sysMenuSel == 2) {
+        else if (sysMenuSel == 2) { sysMenuEditing = true; sysEditBackupVal = cfg.usbMode; }
+        else if (sysMenuSel == 3) {
           currentMode = MODE_RECOVERY_INPUT;
           skey::secureZero(rcBuf, sizeof(rcBuf)); rcBufIdx = 0;
           pinLastCharTime = 0; pinInputStart = millis();
         }
-        else if (sysMenuSel == 3) { currentMode = MODE_PIN_SETTING; clearPinBuf(); }
-        else if (sysMenuSel == 4) { currentMode = MODE_FACTORY_PIN; clearPinBuf(); }
+        else if (sysMenuSel == 4) { currentMode = MODE_PIN_SETTING; clearPinBuf(); }
+        else if (sysMenuSel == 5) { currentMode = MODE_FACTORY_PIN; clearPinBuf(); }
       } else if (e.val == KEY_VAL_BACK) {
         currentMode = MODE_BROWSE;
+      }
+    } else if (sysMenuSel == 2) {
+      if (e.val == '1' || e.val == '2') {
+        cfg.usbMode = (cfg.usbMode == USB_MODE_FIDO_ONLY)
+                          ? (uint8_t)USB_MODE_HYBRID
+                          : (uint8_t)USB_MODE_FIDO_ONLY;
+        feedback(20, 0);
+      } else if (e.val == '3') {
+        if (cfg.usbMode != sysEditBackupVal) {
+          if (!saveConfig()) {
+            cfg.usbMode = sysEditBackupVal;
+            sysMenuEditing = false;
+            feedback(300, 0xFF0000);
+            break;
+          }
+          u8g2.clearBuffer();
+          u8g2.setFont(u8g2_font_6x10_tf);
+          u8g2.drawStr(14, 30, "Rebooting USB...");
+          u8g2.drawStr(14, 46, (cfg.usbMode == USB_MODE_FIDO_ONLY) ? "Mode: FIDO-Only" : "Mode: Hybrid");
+          u8g2.sendBuffer();
+          feedback(200, 0x00FF00);
+          delay(300);
+          ESP.restart();
+        }
+        sysMenuEditing = false;
+        feedback(100, 0x00FF00);
+      } else if (e.val == KEY_VAL_BACK) {
+        cfg.usbMode = sysEditBackupVal;
+        sysMenuEditing = false;
+        feedback(50, 0xFF6600);
       }
     } else {
       uint8_t& val = (sysMenuSel == 0) ? cfg.brightness : cfg.vibration;

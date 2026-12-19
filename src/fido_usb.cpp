@@ -1,0 +1,352 @@
+#include "fido/fido_usb.h"
+
+#if defined(ARDUINO_ARCH_ESP32)
+
+#include <Arduino.h>
+#include "sdkconfig.h"
+
+#if CONFIG_TINYUSB_ENABLED
+
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "esp32-hal-tinyusb.h"
+#include "device/usbd.h"
+#include "device/usbd_pvt.h"
+#include "class/hid/hid.h"
+
+// ============================================================
+// 標準 34-byte FIDO CTAPHID Report Descriptor（無 Report ID）
+// Usage Page: 0xF1D0 (FIDO Alliance), Usage: 0x01 (CTAPHID)
+// IN/OUT 固定 64 bytes，符合 CTAP2.1 §11.2.9
+// ============================================================
+static const uint8_t kFidoReportDescriptor[34] = {
+    0x06, 0xD0, 0xF1, // Usage Page (FIDO Alliance 0xF1D0)
+    0x09, 0x01,       // Usage (CTAPHID 0x01)
+    0xA1, 0x01,       // Collection (Application)
+    0x09, 0x20,       //   Usage (Input Report Data 0x20)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x26, 0xFF, 0x00, //   Logical Maximum (255)
+    0x75, 0x08,       //   Report Size (8)
+    0x95, 0x40,       //   Report Count (64)
+    0x81, 0x02,       //   Input (Data, Var, Abs)
+    0x09, 0x21,       //   Usage (Output Report Data 0x21)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x26, 0xFF, 0x00, //   Logical Maximum (255)
+    0x75, 0x08,       //   Report Size (8)
+    0x95, 0x40,       //   Report Count (64)
+    0x91, 0x02,       //   Output (Data, Var, Abs)
+    0xC0              // End Collection
+};
+
+static constexpr size_t   kFidoPktSize    = 64;
+static constexpr size_t   kRxQueueDepth   = 16;
+static constexpr size_t   kTxQueueDepth   = 32;
+static constexpr uint8_t  kInvalidItfNum  = 0xFF;
+
+static volatile bool     s_fidoEnabled  = false;
+static volatile bool     s_mounted      = false;
+static volatile bool     s_txBusy       = false;
+static volatile uint32_t s_rxCount      = 0;
+static volatile uint32_t s_txCount      = 0;
+
+static uint8_t s_fidoItfNum = kInvalidItfNum;
+static uint8_t s_rhport     = 0;
+static uint8_t s_epIn       = 0;
+static uint8_t s_epOut      = 0;
+static uint8_t s_idleRate   = 0;
+static uint8_t s_protoMode  = HID_PROTOCOL_REPORT;
+
+static tusb_hid_descriptor_hid_t s_hidDesc = {};
+static QueueHandle_t s_rxQueue = nullptr;
+static QueueHandle_t s_txQueue = nullptr;
+
+CFG_TUSB_MEM_ALIGN static uint8_t s_rxDmaBuf[kFidoPktSize]  = {0};
+CFG_TUSB_MEM_ALIGN static uint8_t s_txDmaBuf[kFidoPktSize]  = {0};
+CFG_TUSB_MEM_ALIGN static uint8_t s_ctrlRxBuf[kFidoPktSize] = {0};
+
+static void ctaphid_init(void) {
+  s_mounted = false;
+  s_txBusy = false;
+  s_epIn = 0;
+  s_epOut = 0;
+  s_idleRate = 0;
+  s_protoMode = HID_PROTOCOL_REPORT;
+}
+
+static void ctaphid_reset(uint8_t rhport) {
+  (void)rhport;
+  s_mounted = false;
+  s_txBusy = false;
+  s_epIn = 0;
+  s_epOut = 0;
+  if (s_rxQueue) xQueueReset(s_rxQueue);
+  if (s_txQueue) xQueueReset(s_txQueue);
+}
+
+static uint16_t ctaphid_open(uint8_t rhport, tusb_desc_interface_t const* desc_intf,
+                             uint16_t max_len) {
+  // 關鍵守護：TinyUSB 會先呼叫 _app_driver，必須嚴格比對介面編號避免搶走鍵盤介面
+  if (!s_fidoEnabled || !desc_intf ||
+      desc_intf->bInterfaceClass != TUSB_CLASS_HID ||
+      desc_intf->bInterfaceNumber != s_fidoItfNum) {
+    return 0;
+  }
+
+  if (max_len < TUD_HID_INOUT_DESC_LEN) {
+    return 0;
+  }
+
+  uint8_t const* p_desc = tu_desc_next(desc_intf);
+  if (tu_desc_type(p_desc) != HID_DESC_TYPE_HID ||
+      tu_desc_len(p_desc) < sizeof(tusb_hid_descriptor_hid_t)) {
+    return 0;
+  }
+  memcpy(&s_hidDesc, p_desc, sizeof(tusb_hid_descriptor_hid_t));
+
+  p_desc = tu_desc_next(p_desc);
+  uint8_t ep_out = 0;
+  uint8_t ep_in = 0;
+  if (!usbd_open_edpt_pair(rhport, p_desc, 2, TUSB_XFER_INTERRUPT, &ep_out, &ep_in)) {
+    return 0;
+  }
+
+  s_rhport = rhport;
+  s_epOut = ep_out;
+  s_epIn = ep_in;
+  s_txBusy = false;
+  s_mounted = true;
+
+  if (!usbd_edpt_xfer(rhport, s_epOut, s_rxDmaBuf, kFidoPktSize)) {
+    s_mounted = false;
+    return 0;
+  }
+
+  return TUD_HID_INOUT_DESC_LEN;
+}
+
+static bool ctaphid_control_xfer_cb(uint8_t rhport, uint8_t stage,
+                                    tusb_control_request_t const* request) {
+  if (!s_fidoEnabled || !request || request->wIndex != s_fidoItfNum) {
+    return false;
+  }
+
+  if (request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD) {
+    if (request->bRequest == TUSB_REQ_GET_DESCRIPTOR) {
+      uint8_t descType = static_cast<uint8_t>(request->wValue >> 8);
+      if (stage == CONTROL_STAGE_SETUP) {
+        if (descType == HID_DESC_TYPE_REPORT) {
+          return tud_control_xfer(rhport, request,
+                                  const_cast<uint8_t*>(kFidoReportDescriptor),
+                                  sizeof(kFidoReportDescriptor));
+        }
+        if (descType == HID_DESC_TYPE_HID) {
+          return tud_control_xfer(rhport, request, &s_hidDesc, sizeof(s_hidDesc));
+        }
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  if (request->bmRequestType_bit.type == TUSB_REQ_TYPE_CLASS) {
+    switch (request->bRequest) {
+      case HID_REQ_CONTROL_SET_IDLE:
+        if (stage == CONTROL_STAGE_SETUP) {
+          s_idleRate = static_cast<uint8_t>(request->wValue >> 8);
+          return tud_control_status(rhport, request);
+        }
+        return true;
+
+      case HID_REQ_CONTROL_GET_IDLE:
+        if (stage == CONTROL_STAGE_SETUP) {
+          return tud_control_xfer(rhport, request, &s_idleRate, 1);
+        }
+        return true;
+
+      case HID_REQ_CONTROL_GET_PROTOCOL:
+        if (stage == CONTROL_STAGE_SETUP) {
+          return tud_control_xfer(rhport, request, &s_protoMode, 1);
+        }
+        return true;
+
+      case HID_REQ_CONTROL_SET_PROTOCOL:
+        if (stage == CONTROL_STAGE_SETUP) {
+          return tud_control_status(rhport, request);
+        }
+        return true;
+
+      case HID_REQ_CONTROL_SET_REPORT:
+        if (stage == CONTROL_STAGE_SETUP) {
+          uint16_t rxLen = (request->wLength < kFidoPktSize)
+                               ? request->wLength
+                               : static_cast<uint16_t>(kFidoPktSize);
+          memset(s_ctrlRxBuf, 0, sizeof(s_ctrlRxBuf));
+          return tud_control_xfer(rhport, request, s_ctrlRxBuf, rxLen);
+        }
+        if (stage == CONTROL_STAGE_DATA) {
+          if (s_rxQueue && request->wLength > 0) {
+            uint8_t pkt[kFidoPktSize] = {0};
+            size_t copyLen = (request->wLength < kFidoPktSize)
+                                 ? request->wLength
+                                 : kFidoPktSize;
+            memcpy(pkt, s_ctrlRxBuf, copyLen);
+            if (xQueueSend(s_rxQueue, pkt, 0) == pdTRUE) {
+              s_rxCount = s_rxCount + 1;
+            }
+          }
+          return true;
+        }
+        return true;
+
+      default:
+        return false;
+    }
+  }
+
+  return false;
+}
+
+static bool ctaphid_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result,
+                            uint32_t xferred_bytes) {
+  if (ep_addr == s_epOut) {
+    if (result == XFER_RESULT_SUCCESS && xferred_bytes > 0 && s_rxQueue) {
+      uint8_t pkt[kFidoPktSize] = {0};
+      size_t copyLen = (xferred_bytes < kFidoPktSize) ? xferred_bytes : kFidoPktSize;
+      memcpy(pkt, s_rxDmaBuf, copyLen);
+      if (xQueueSend(s_rxQueue, pkt, 0) == pdTRUE) {
+        s_rxCount = s_rxCount + 1;
+      }
+    }
+    if (s_mounted && s_epOut != 0) {
+      usbd_edpt_xfer(rhport, s_epOut, s_rxDmaBuf, kFidoPktSize);
+    }
+    return true;
+  }
+
+  if (ep_addr == s_epIn) {
+    if (s_mounted && s_txQueue &&
+        xQueueReceive(s_txQueue, s_txDmaBuf, 0) == pdTRUE) {
+      if (usbd_edpt_xfer(rhport, s_epIn, s_txDmaBuf, kFidoPktSize)) {
+        s_txCount = s_txCount + 1;
+      } else {
+        s_txBusy = false;
+      }
+    } else {
+      s_txBusy = false;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+static void ctaphid_tx_kick_usbd(void* param) {
+  (void)param;
+  if (!s_mounted || s_txBusy || s_epIn == 0 || !s_txQueue) return;
+  if (!usbd_edpt_ready(s_rhport, s_epIn)) return;
+
+  if (xQueueReceive(s_txQueue, s_txDmaBuf, 0) == pdTRUE) {
+    s_txBusy = true;
+    if (usbd_edpt_xfer(s_rhport, s_epIn, s_txDmaBuf, kFidoPktSize)) {
+      s_txCount = s_txCount + 1;
+    } else {
+      s_txBusy = false;
+    }
+  }
+}
+
+static const usbd_class_driver_t s_ctaphidDriver = {
+#if CFG_TUSB_DEBUG >= CFG_TUD_LOG_LEVEL
+    .name            = "CTAPHID",
+#endif
+    .init            = ctaphid_init,
+    .reset           = ctaphid_reset,
+    .open            = ctaphid_open,
+    .control_xfer_cb = ctaphid_control_xfer_cb,
+    .xfer_cb         = ctaphid_xfer_cb,
+    .sof             = nullptr,
+};
+
+extern "C" usbd_class_driver_t const* usbd_app_driver_get_cb(uint8_t* driver_count) {
+  if (driver_count) *driver_count = 1;
+  return &s_ctaphidDriver;
+}
+
+extern "C" uint16_t skey_fido_load_descriptor(uint8_t* dst, uint8_t* itf) {
+  if (!dst || !itf) return 0;
+
+  uint8_t strIdx = tinyusb_add_string_descriptor("SKey FIDO2");
+  uint8_t epIn = tinyusb_get_free_in_endpoint();
+  if (epIn == 0) return 0;
+  uint8_t epOut = tinyusb_get_free_out_endpoint();
+  if (epOut == 0) return 0;
+
+  s_fidoItfNum = *itf;
+  uint8_t desc[TUD_HID_INOUT_DESC_LEN] = {
+      TUD_HID_INOUT_DESCRIPTOR(*itf, strIdx, HID_ITF_PROTOCOL_NONE,
+                               sizeof(kFidoReportDescriptor), epOut,
+                               static_cast<uint8_t>(0x80U | epIn),
+                               kFidoPktSize, 5)
+  };
+  *itf += 1;
+  memcpy(dst, desc, TUD_HID_INOUT_DESC_LEN);
+  return TUD_HID_INOUT_DESC_LEN;
+}
+
+bool skeyFidoUsbInit() {
+  if (!s_rxQueue) {
+    s_rxQueue = xQueueCreate(kRxQueueDepth, kFidoPktSize);
+  }
+  if (!s_txQueue) {
+    s_txQueue = xQueueCreate(kTxQueueDepth, kFidoPktSize);
+  }
+  if (!s_rxQueue || !s_txQueue) {
+    return false;
+  }
+
+  s_fidoEnabled = true;
+  return tinyusb_enable_interface(USB_INTERFACE_CUSTOM, TUD_HID_INOUT_DESC_LEN,
+                                  skey_fido_load_descriptor) == ESP_OK;
+}
+
+bool skeyFidoUsbReceivePacket(uint8_t outPkt[64], uint32_t waitMs) {
+  if (!outPkt || !s_rxQueue) return false;
+  return xQueueReceive(s_rxQueue, outPkt, pdMS_TO_TICKS(waitMs)) == pdTRUE;
+}
+
+bool skeyFidoUsbSendPacket(const uint8_t pkt[64], uint32_t timeoutMs) {
+  if (!pkt || !s_mounted || !s_txQueue) return false;
+  if (xQueueSend(s_txQueue, pkt, pdMS_TO_TICKS(timeoutMs)) != pdTRUE) {
+    return false;
+  }
+  usbd_defer_func(ctaphid_tx_kick_usbd, nullptr, false);
+  return true;
+}
+
+bool skeyFidoUsbIsMounted() {
+  return s_mounted;
+}
+
+void skeyFidoUsbGetStats(uint32_t& rxCount, uint32_t& txCount,
+                         uint8_t& itfNum, uint8_t& epIn, uint8_t& epOut) {
+  rxCount = s_rxCount;
+  txCount = s_txCount;
+  itfNum = s_fidoItfNum;
+  epIn = s_epIn;
+  epOut = s_epOut;
+}
+
+#else
+
+bool skeyFidoUsbInit() { return false; }
+bool skeyFidoUsbReceivePacket(uint8_t[64], uint32_t) { return false; }
+bool skeyFidoUsbSendPacket(const uint8_t[64], uint32_t) { return false; }
+bool skeyFidoUsbIsMounted() { return false; }
+void skeyFidoUsbGetStats(uint32_t& rx, uint32_t& tx, uint8_t& itf, uint8_t& epIn, uint8_t& epOut) {
+  rx = 0; tx = 0; itf = 0xFF; epIn = 0; epOut = 0;
+}
+
+#endif // CONFIG_TINYUSB_ENABLED
+#endif // ARDUINO_ARCH_ESP32
