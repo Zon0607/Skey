@@ -1,0 +1,16 @@
+# SKey Pro v3.0 — Linux udev rules for driverless FIDO2 (hidraw) & WebUSB
+#
+# Install:
+#   sudo cp udev/99-skey-fido.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger
+# Then unplug and re-plug SKey Pro.
+
+# ESP32-S3 TinyUSB default VID/PID (0x303a:0x1001, fallback 0x303a:0x0002)
+# FIDO2 CTAPHID (hidraw)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="0002", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+
+# WebUSB Vendor interface
+SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="1001", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="0002", TAG+="uaccess", MODE="0660", GROUP="plugdev"

@@ -3238,8 +3238,8 @@ void handleWebChangePin() {
          ".then(r=>r.json()).then(d=>{"
          "  if(d.ok){location.href='/changepin?step=2';}"
          "  else{_p_op=[];_upd_op();"
-         "    if(d.perm){alert('Device permanently locked!');location.href='/';}"
-         "    else if(d.locked){alert('PIN locked for '+(d.retryAfter||60)+'s.');location.href='/';}"
+         "    if(d.perm){sToast('Device permanently locked!',false);setTimeout(function(){location.href='/';},900);}"
+         "    else if(d.locked){sToast('PIN locked for '+(d.retryAfter||60)+'s.',false);setTimeout(function(){location.href='/';},900);}"
          "    else{err.innerText='Wrong PIN ('+d.remain+' left)';}}})"
          ".catch(()=>{err.innerText='Connection error';});}"
          "</script>"
@@ -3289,9 +3289,9 @@ void handleWebChangePin() {
          "    headers:{'Content-Type':'application/x-www-form-urlencoded'},"
          "    body:'np='+encodeURIComponent(_newPinMem)+'&cp='+encodeURIComponent(cp)+'&_csrf=" + csrf + "'})"
          "  .then(r=>r.json()).then(d=>{"
-         "    if(d.ok){_newPinMem='';alert('PIN updated!');location.href='/manage';}"
-         "    else if(d.err==='session'){alert('Session expired');location.href='/changepin';}"
-         "    else if(d.err==='csrf'){alert('Session expired');location.href='/';}"
+         "    if(d.ok){_newPinMem='';sToast('PIN updated!',true);setTimeout(function(){location.href='/manage';},700);}"
+         "    else if(d.err==='session'){sToast('Session expired',false);setTimeout(function(){location.href='/changepin';},700);}"
+         "    else if(d.err==='csrf'){sToast('Session expired',false);setTimeout(function(){location.href='/';},700);}"
          "    else if(d.err==='save'){err.innerText='Failed to save new PIN. Please try again.';_p_cp=[];_upd_cp();}"
          "    else{err.innerText='Invalid chars. Use 1/2/3/A/B/C';_p_cp=[];_upd_cp();}})"
          "  .catch(()=>{err.innerText='Connection error';});}"
@@ -3351,6 +3351,8 @@ void handleWebVerifyOldPin() {
   }
 }
 
+static void invalidateWebUsbSession();
+
 void handleWebUpdatePin() {
   touchWebActivity();
   sendNoCacheHeaders();
@@ -3385,6 +3387,7 @@ void handleWebUpdatePin() {
     return;
   }
   generateSessionToken();
+  invalidateWebUsbSession();
   server.sendHeader("Set-Cookie",
     String("sk=") + webSessionToken + "; Path=/; HttpOnly; SameSite=Strict");
   server.send(200, "application/json", "{\"ok\":true}");
@@ -3488,14 +3491,51 @@ void stopWebServer() {
 // ============================================================
 // 12B. WebUSB PC 管理 RPC（NDJSON，與 Wi-Fi AP 共用 PIN 鎖定與 Vault 驗證）
 // ============================================================
-static char          webUsbToken[33]  = {0};
-static bool          webUsbSessValid  = false;
-static unsigned long webUsbSessExpiry = 0;
+static char                 webUsbToken[33]       = {0};
+static bool                 webUsbSessValid       = false;
+static unsigned long        webUsbSessExpiry      = 0;
+static bool                 webUsbRestoreActive   = false;
+static bool                 webUsbRestoreAccounts = false;
+static bool                 webUsbRestoreFido     = false;
+static uint8_t              webUsbRestoreSeed[32] = {0};
+static size_t               webUsbRestoreRkCount  = 0;
+static std::vector<Account> webUsbRestoreAccStage;
+
+static bool hexToBytes(const char* hex, uint8_t* out, size_t expectedBytes) {
+  if (!hex || !out) return false;
+  if (strlen(hex) != expectedBytes * 2) return false;
+  auto nib = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  for (size_t i = 0; i < expectedBytes; ++i) {
+    int hi = nib(hex[i * 2]);
+    int lo = nib(hex[i * 2 + 1]);
+    if (hi < 0 || lo < 0) return false;
+    out[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+static void resetWebUsbRestoreState() {
+  if (webUsbRestoreFido) {
+    g_fidoStore.abortRestoreFido();
+  }
+  webUsbRestoreActive = false;
+  webUsbRestoreAccounts = false;
+  webUsbRestoreFido = false;
+  webUsbRestoreRkCount = 0;
+  webUsbRestoreAccStage.clear();
+  skey::secureZero(webUsbRestoreSeed, sizeof(webUsbRestoreSeed));
+}
 
 static void invalidateWebUsbSession() {
   webUsbSessValid = false;
   webUsbSessExpiry = 0;
   skey::secureZero(webUsbToken, sizeof(webUsbToken));
+  resetWebUsbRestoreState();
 }
 
 static bool checkWebUsbSession(const char* tok) {
@@ -3847,6 +3887,353 @@ static void handleWebUsbLoop() {
       o["rpId"] = m.rpId;
       o["user"] = m.userName;
       o["disp"] = m.userDisplayName;
+      std::string cidHex = skey::bytesToHex(m.credId, 32);
+      o["credId"] = cidHex.c_str();
+      o["hmac"] = m.hmacSecret;
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "fido_del") == 0) {
+    JsonDocument resp;
+    if (g_fidoPromptState.active) {
+      resp["ok"] = false; resp["err"] = "busy";
+    } else {
+      const char* cidHex = req["credId"] | "";
+      uint8_t cid[32] = {0};
+      if (!hexToBytes(cidHex, cid, sizeof(cid))) {
+        resp["ok"] = false; resp["err"] = "arg";
+      } else if (!g_fidoStore.deleteResidentKeyByCredId(cid, sizeof(cid))) {
+        resp["ok"] = false; resp["err"] = "not_found";
+      } else {
+        g_ctap2.clearSessionCaches();
+        resp["ok"] = true;
+      }
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "change_pin") == 0) {
+    JsonDocument resp;
+    unsigned long now = millis();
+    if (pinLocked) {
+      invalidateWebUsbSession();
+      resp["ok"] = false; resp["locked"] = true; resp["perm"] = true;
+      resp["retryAfter"] = 0; resp["remain"] = 0;
+      sendWebUsbJson(resp); return;
+    }
+    uint32_t activeRetry = remainingLockSeconds(pinLockUntil, now);
+    if (activeRetry > 0) {
+      resp["ok"] = false; resp["locked"] = true; resp["perm"] = false;
+      resp["retryAfter"] = activeRetry;
+      resp["remain"] = max(0, MAX_PIN_FAIL_PERM - pinFailCount);
+      sendWebUsbJson(resp); return;
+    }
+    String oldPin = req["oldPin"] | "";
+    String newPin = req["newPin"] | "";
+    ScopedStringWipe wo{oldPin}, wn{newPin};
+    oldPin.toUpperCase();
+    newPin.toUpperCase();
+    bool validNew = (newPin.length() == PIN_LEN);
+    if (validNew) {
+      for (int i = 0; i < PIN_LEN; ++i) {
+        if (!isPinChar((uint8_t)newPin[i])) { validNew = false; break; }
+      }
+    }
+    if (!validNew) {
+      resp["ok"] = false; resp["err"] = "invalid";
+    } else if (!verifyPinString(oldPin)) {
+      notePinFailure();
+      uint32_t retryAfter = remainingLockSeconds(pinLockUntil, millis());
+      bool lockedNow = pinLocked || (retryAfter > 0);
+      if (lockedNow) invalidateWebUsbSession();
+      resp["ok"] = false;
+      resp["locked"] = lockedNow;
+      resp["perm"] = pinLocked;
+      resp["retryAfter"] = retryAfter;
+      resp["remain"] = max(0, MAX_PIN_FAIL_PERM - pinFailCount);
+    } else {
+      notePinSuccess();
+      if (!commitNewPin(newPin.c_str(), false)) {
+        resp["ok"] = false; resp["err"] = "save";
+      } else {
+        invalidateWebSession();
+        const char* chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+        for (int i = 0; i < 32; ++i) webUsbToken[i] = chars[skey::randomIndex(36, espRngWrap)];
+        webUsbToken[32] = '\0';
+        webUsbSessValid = true;
+        webUsbSessExpiry = nonZeroMs(millis() + WEB_SESSION_MS);
+        resp["ok"] = true;
+        resp["tok"] = webUsbToken;
+        feedback(60, 0x00FF00);
+      }
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "backup_begin") == 0) {
+    JsonDocument resp;
+    auto pol = g_fidoStore.getBackupPolicy();
+    resp["ok"] = true;
+    resp["accCount"] = accounts.size();
+    resp["fidoPolicy"] = static_cast<uint8_t>(pol);
+    resp["exportable"] = (pol == skey::fido::BackupPolicy::EXPORTABLE_SEED);
+    resp["rkCount"] = g_fidoStore.residentKeyCount();
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "backup_get_acc") == 0) {
+    JsonDocument resp;
+    int idx = req["idx"] | -1;
+    if (idx < 0 || idx >= (int)accounts.size()) {
+      resp["ok"] = false; resp["err"] = "idx";
+    } else {
+      const Account& a = accounts[idx];
+      String lb = decrypt(a.lb);
+      String un = a.un.isEmpty() ? "" : decrypt(a.un);
+      String pw = a.pw.isEmpty() ? "" : decrypt(a.pw);
+      String sc = a.sc.isEmpty() ? "" : decrypt(a.sc);
+      ScopedStringWipe wl{lb}, wu{un}, wp{pw}, ws{sc};
+      resp["ok"] = true;
+      resp["l"] = lb;
+      resp["u"] = un;
+      resp["p"] = pw;
+      resp["s"] = sc;
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "backup_get_fido") == 0) {
+    JsonDocument resp;
+    uint8_t seed[32] = {0};
+    if (!g_fidoStore.exportMasterSecretIfAllowed(seed)) {
+      resp["ok"] = false; resp["err"] = "hw_bound";
+    } else {
+      std::string seedHex = skey::bytesToHex(seed, sizeof(seed));
+      skey::secureZero(seed, sizeof(seed));
+      skey::ScopedStdStringWipe ws{seedHex};
+      resp["ok"] = true;
+      resp["msecret"] = seedHex.c_str();
+      resp["rkCount"] = g_fidoStore.residentKeyCount();
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "backup_get_rk") == 0) {
+    JsonDocument resp;
+    if (g_fidoStore.getBackupPolicy() != skey::fido::BackupPolicy::EXPORTABLE_SEED) {
+      resp["ok"] = false; resp["err"] = "hw_bound";
+    } else {
+      int idx = req["idx"] | -1;
+      skey::fido::ResidentKeyRecord rec;
+      if (idx < 0 || !g_fidoStore.getResidentKeyByOrdinal((size_t)idx, rec)) {
+        resp["ok"] = false; resp["err"] = "idx";
+      } else {
+        std::string rphHex = skey::bytesToHex(rec.rpIdHash, 32);
+        std::string cidHex = skey::bytesToHex(rec.credId, 32);
+        std::string pkHex  = skey::bytesToHex(rec.privKey, 32);
+        std::string uidHex = skey::bytesToHex(rec.userId, rec.userIdLen);
+        skey::ScopedStdStringWipe wp{pkHex};
+        resp["ok"] = true;
+        resp["rpId"] = rec.rpId;
+        resp["userName"] = rec.userName;
+        resp["userDisp"] = rec.userDisplayName;
+        resp["credProtect"] = rec.credProtect;
+        resp["hmac"] = rec.hmacSecret;
+        resp["rpIdHash"] = rphHex.c_str();
+        resp["credId"] = cidHex.c_str();
+        resp["privKey"] = pkHex.c_str();
+        resp["userId"] = uidHex.c_str();
+        rec.wipeSecrets();
+      }
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "backup_restore_begin") == 0) {
+    JsonDocument resp;
+    unsigned long now = millis();
+    if (pinLocked) {
+      invalidateWebUsbSession();
+      resp["ok"] = false; resp["locked"] = true; resp["perm"] = true;
+      sendWebUsbJson(resp); return;
+    }
+    uint32_t activeRetry = remainingLockSeconds(pinLockUntil, now);
+    if (activeRetry > 0) {
+      resp["ok"] = false; resp["locked"] = true; resp["perm"] = false;
+      resp["retryAfter"] = activeRetry;
+      sendWebUsbJson(resp); return;
+    }
+    String pin = req["pin"] | "";
+    ScopedStringWipe wp{pin};
+    pin.toUpperCase();
+    if (!verifyPinString(pin)) {
+      notePinFailure();
+      uint32_t retryAfter = remainingLockSeconds(pinLockUntil, millis());
+      bool lockedNow = pinLocked || (retryAfter > 0);
+      if (lockedNow) invalidateWebUsbSession();
+      resp["ok"] = false;
+      resp["err"] = "pin";
+      resp["locked"] = lockedNow;
+      resp["perm"] = pinLocked;
+      resp["retryAfter"] = retryAfter;
+      resp["remain"] = max(0, MAX_PIN_FAIL_PERM - pinFailCount);
+      sendWebUsbJson(resp); return;
+    }
+    notePinSuccess();
+
+    bool doAcc = req["restoreAccounts"] | false;
+    bool doFido = req["restoreFido"] | false;
+    if (!doAcc && !doFido) {
+      resp["ok"] = false; resp["err"] = "arg";
+      sendWebUsbJson(resp); return;
+    }
+    if (doFido && g_fidoPromptState.active) {
+      resp["ok"] = false; resp["err"] = "busy";
+      sendWebUsbJson(resp); return;
+    }
+    resetWebUsbRestoreState();
+    if (doFido) {
+      const char* seedHex = req["msecret"] | "";
+      if (!hexToBytes(seedHex, webUsbRestoreSeed, 32) || !g_fidoStore.stageRestoreFidoBegin()) {
+        resetWebUsbRestoreState();
+        resp["ok"] = false; resp["err"] = "seed";
+        sendWebUsbJson(resp); return;
+      }
+      webUsbRestoreFido = true;
+    }
+    webUsbRestoreAccounts = doAcc;
+    webUsbRestoreActive = true;
+    resp["ok"] = true;
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "backup_put_acc") == 0) {
+    JsonDocument resp;
+    if (!webUsbRestoreActive || !webUsbRestoreAccounts) {
+      resp["ok"] = false; resp["err"] = "state";
+    } else if ((int)webUsbRestoreAccStage.size() >= MAX_ACCOUNTS) {
+      resp["ok"] = false; resp["err"] = "full";
+    } else {
+      String label = req["l"] | "";
+      String user = req["u"] | "";
+      String pass = req["p"] | "";
+      String rawSec = req["s"] | "";
+      ScopedStringWipe wu{user}, wp{pass}, ws{rawSec};
+      label.trim();
+      if (!skey::validateLabelUtf8(std::string(label.c_str()), 32, 96)) {
+        resp["ok"] = false; resp["err"] = "label";
+      } else if (user.length() > 64 || pass.length() > 64) {
+        resp["ok"] = false; resp["err"] = "len";
+      } else if ((!user.isEmpty() && !skey::isPrintableAscii(std::string(user.c_str()))) ||
+                 (!pass.isEmpty() && !skey::isPrintableAscii(std::string(pass.c_str())))) {
+        resp["ok"] = false; resp["err"] = "ascii";
+      } else if (!skey::isValidTotpSecretStr(std::string(rawSec.c_str()))) {
+        resp["ok"] = false; resp["err"] = "totp";
+      } else {
+        std::string normSec = skey::normalizeTotpSecretStr(std::string(rawSec.c_str()));
+        skey::ScopedStdStringWipe wn{normSec};
+        Account a;
+        a.id = 0; // assigned on commit
+        a.lb = encrypt(label);
+        a.un = user.isEmpty() ? "" : encrypt(user);
+        a.pw = pass.isEmpty() ? "" : encrypt(pass);
+        a.sc = normSec.empty() ? "" : encrypt(String(normSec.c_str()));
+        webUsbRestoreAccStage.push_back(a);
+        resp["ok"] = true;
+      }
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "backup_put_rk") == 0) {
+    JsonDocument resp;
+    if (!webUsbRestoreActive || !webUsbRestoreFido) {
+      resp["ok"] = false; resp["err"] = "state";
+    } else if (webUsbRestoreRkCount >= Esp32FidoStore::MAX_RK_SLOTS) {
+      resp["ok"] = false; resp["err"] = "full";
+    } else {
+      const char* rphHex = req["rpIdHash"] | "";
+      const char* cidHex = req["credId"] | "";
+      const char* pkHex  = req["privKey"] | "";
+      const char* uidHex = req["userId"] | "";
+      size_t uidHexLen = strlen(uidHex);
+      uint8_t cp = req["credProtect"] | (uint8_t)1;
+      if (cp < 1 || cp > 3) cp = 1;
+      skey::fido::ResidentKeyRecord rec;
+      bool hexOk = hexToBytes(rphHex, rec.rpIdHash, 32) &&
+                   hexToBytes(cidHex, rec.credId, 32) &&
+                   hexToBytes(pkHex, rec.privKey, 32) &&
+                   (uidHexLen >= 2 && uidHexLen <= 128 && (uidHexLen % 2 == 0)) &&
+                   hexToBytes(uidHex, rec.userId, uidHexLen / 2);
+      if (!hexOk) {
+        rec.wipeSecrets();
+        resp["ok"] = false; resp["err"] = "hex";
+      } else {
+        rec.userIdLen = static_cast<uint8_t>(uidHexLen / 2);
+        rec.credProtect = cp;
+        rec.hmacSecret = req["hmac"] | false;
+        strncpy(rec.rpId, req["rpId"] | "", sizeof(rec.rpId) - 1);
+        strncpy(rec.userName, req["userName"] | "", sizeof(rec.userName) - 1);
+        strncpy(rec.userDisplayName, req["userDisp"] | "", sizeof(rec.userDisplayName) - 1);
+        bool ok = g_fidoStore.stageRestoreRk(static_cast<uint8_t>(webUsbRestoreRkCount),
+                                             webUsbRestoreSeed, rec);
+        rec.wipeSecrets();
+        if (ok) {
+          webUsbRestoreRkCount++;
+          resp["ok"] = true;
+        } else {
+          resp["ok"] = false; resp["err"] = "stage";
+        }
+      }
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "backup_restore_commit") == 0) {
+    JsonDocument resp;
+    if (!webUsbRestoreActive) {
+      resp["ok"] = false; resp["err"] = "state";
+      sendWebUsbJson(resp); return;
+    }
+    bool ok = true;
+    if (webUsbRestoreAccounts) {
+      std::vector<Account> oldAcc = accounts;
+      int oldIdx = currentAccIdx;
+      for (auto& a : webUsbRestoreAccStage) {
+        a.id = allocateAccountId();
+      }
+      accounts = webUsbRestoreAccStage;
+      if (currentAccIdx >= (int)accounts.size()) currentAccIdx = max(0, (int)accounts.size() - 1);
+      bool saved = false;
+      { ScopedFsLock lock; saved = saveAccounts(); }
+      if (!saved) {
+        accounts = oldAcc;
+        currentAccIdx = oldIdx;
+        ok = false;
+      }
+    }
+    if (ok && webUsbRestoreFido) {
+      ok = g_fidoStore.commitRestoreFido(webUsbRestoreSeed, webUsbRestoreRkCount);
+      g_ctap2.clearSessionCaches();
+    }
+    resetWebUsbRestoreState();
+    if (ok) {
+      markOledDirty();
+      feedback(80, 0x00FF00);
+      resp["ok"] = true;
+    } else {
+      resp["ok"] = false; resp["err"] = "commit";
     }
     sendWebUsbJson(resp);
     return;
