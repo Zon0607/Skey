@@ -26,6 +26,15 @@ struct IFidoCrypto {
   virtual bool hkdfSha256(const uint8_t* ikm, size_t ikmLen,
                           const uint8_t* info, size_t infoLen,
                           uint8_t* out, size_t outLen) = 0;
+  virtual bool hmacSha256(const uint8_t* key, size_t keyLen,
+                          const uint8_t* data, size_t dataLen,
+                          uint8_t out[32]) = 0;
+  virtual bool aes256CbcEncryptNoPad(const uint8_t key[32], const uint8_t iv[16],
+                                     const uint8_t* pt, size_t len,
+                                     uint8_t* ct) = 0;
+  virtual bool aes256CbcDecryptNoPad(const uint8_t key[32], const uint8_t iv[16],
+                                     const uint8_t* ct, size_t len,
+                                     uint8_t* pt) = 0;
 
   virtual bool aes256GcmEncrypt(const uint8_t key[32], const uint8_t iv[12],
                                 const uint8_t* aad, size_t aadLen,
@@ -76,6 +85,51 @@ public:
                   const uint8_t* info, size_t infoLen,
                   uint8_t* out, size_t outLen) override {
     return skey::hkdfSha256(ikm, ikmLen, info, infoLen, out, outLen);
+  }
+
+  bool hmacSha256(const uint8_t* key, size_t keyLen,
+                  const uint8_t* data, size_t dataLen,
+                  uint8_t out[32]) override {
+    if (!out || (keyLen > 0 && !key) || (dataLen > 0 && !data)) return false;
+    const mbedtls_md_info_t* md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (!md) return false;
+    static const uint8_t kEmpty = 0;
+    return mbedtls_md_hmac(md,
+                           (keyLen > 0) ? key : &kEmpty, keyLen,
+                           (dataLen > 0) ? data : &kEmpty, dataLen,
+                           out) == 0;
+  }
+
+  bool aes256CbcEncryptNoPad(const uint8_t key[32], const uint8_t iv[16],
+                             const uint8_t* pt, size_t len,
+                             uint8_t* ct) override {
+    if (!key || !iv || !pt || !ct || len == 0 || (len % 16U) != 0) return false;
+    uint8_t ivCopy[16];
+    memcpy(ivCopy, iv, sizeof(ivCopy));
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    bool ok = (mbedtls_aes_setkey_enc(&aes, key, 256) == 0) &&
+              (mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, len, ivCopy, pt, ct) == 0);
+    mbedtls_aes_free(&aes);
+    skey::secureZero(ivCopy, sizeof(ivCopy));
+    if (!ok) skey::secureZero(ct, len);
+    return ok;
+  }
+
+  bool aes256CbcDecryptNoPad(const uint8_t key[32], const uint8_t iv[16],
+                             const uint8_t* ct, size_t len,
+                             uint8_t* pt) override {
+    if (!key || !iv || !ct || !pt || len == 0 || (len % 16U) != 0) return false;
+    uint8_t ivCopy[16];
+    memcpy(ivCopy, iv, sizeof(ivCopy));
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    bool ok = (mbedtls_aes_setkey_dec(&aes, key, 256) == 0) &&
+              (mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, len, ivCopy, ct, pt) == 0);
+    mbedtls_aes_free(&aes);
+    skey::secureZero(ivCopy, sizeof(ivCopy));
+    if (!ok) skey::secureZero(pt, len);
+    return ok;
   }
 
   bool aes256GcmEncrypt(const uint8_t key[32], const uint8_t iv[12],

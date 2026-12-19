@@ -216,6 +216,7 @@ static volatile bool webServerRunning     = false;
 
 // FIDO2 CTAPHID M0 狀態
 static volatile bool g_fidoWinkPending    = false;
+static SemaphoreHandle_t g_fsMutex        = nullptr;
 
 // 填入選單
 int fillMenuSel = 0;
@@ -225,7 +226,7 @@ const int FILL_MENU_COUNT = 4;
 int     sysMenuSel       = 0;
 bool    sysMenuEditing   = false;
 uint8_t sysEditBackupVal = 0;
-const int SYS_MENU_COUNT = 6;
+const int SYS_MENU_COUNT = 7;
 
 // 填入完成提示
 unsigned long fillDoneTime  = 0;
@@ -1242,8 +1243,34 @@ static void fidoWinkCb(void*) {
   g_fidoWinkPending = true;
 }
 
+struct ScopedFsLock {
+  bool locked = false;
+  ScopedFsLock() {
+    if (g_fsMutex) {
+      locked = (xSemaphoreTake(g_fsMutex, portMAX_DELAY) == pdTRUE);
+    }
+  }
+  ~ScopedFsLock() {
+    if (locked && g_fsMutex) {
+      xSemaphoreGive(g_fsMutex);
+    }
+  }
+};
+
+struct FidoRkMeta {
+  char rpId[65];
+  char userName[65];
+  char userDisplayName[65];
+};
+
+static skey::fido::MbedTlsFidoCrypto g_fidoCrypto(fillEspRandom);
+
 class Esp32FidoStore : public skey::fido::IFidoStore {
 public:
+  static constexpr size_t MAX_RK_SLOTS = 64;
+  static constexpr size_t RK_PT_LEN    = 357;
+  static constexpr size_t RK_FILE_LEN  = 1 + 12 + RK_PT_LEN + 16; // 386
+
   bool getMasterSecret(uint8_t out[32]) override {
     if (!out) return false;
     Preferences prefs;
@@ -1271,6 +1298,327 @@ public:
     if (!ok) return false;
     outCount = next;
     return true;
+  }
+
+  skey::fido::BackupPolicy getBackupPolicy() const override {
+    Preferences prefs;
+    if (!prefs.begin("skey_fido", true)) return skey::fido::BackupPolicy::HARDWARE_BOUND;
+    uint8_t v = prefs.getUChar("bkpol", 0);
+    prefs.end();
+    return (v == 1) ? skey::fido::BackupPolicy::EXPORTABLE_SEED
+                    : skey::fido::BackupPolicy::HARDWARE_BOUND;
+  }
+
+  bool setBackupPolicy(skey::fido::BackupPolicy p) {
+    if (residentKeyCount() > 0) return false; // 僅空憑證庫允許切換備份語意
+    Preferences prefs;
+    if (!prefs.begin("skey_fido", false)) return false;
+    uint8_t val = static_cast<uint8_t>(p);
+    bool ok = (prefs.putUChar("bkpol", val) == 1U);
+    prefs.end();
+    return ok;
+  }
+
+  bool hasPin() const override {
+    Preferences prefs;
+    if (!prefs.begin("skey_fido", true)) return false;
+    bool set = prefs.getBool("pinSet", false);
+    prefs.end();
+    return set;
+  }
+
+  bool getPinHashRecord(uint8_t outHash[32]) const override {
+    if (!outHash) return false;
+    Preferences prefs;
+    if (!prefs.begin("skey_fido", true)) return false;
+    size_t n = prefs.getBool("pinSet", false) ? prefs.getBytes("pinHash", outHash, 32) : 0;
+    prefs.end();
+    return n == 32;
+  }
+
+  bool setPinHashRecord(const uint8_t hash[32], uint8_t retries) override {
+    if (!hash) return false;
+    Preferences prefs;
+    if (!prefs.begin("skey_fido", false)) return false;
+    bool ok = (prefs.putBytes("pinHash", hash, 32) == 32) &&
+              (prefs.putUChar("pinRet", retries) == 1U) &&
+              (prefs.putBool("pinSet", true) == 1U);
+    prefs.end();
+    return ok;
+  }
+
+  uint8_t getPinRetries() const override {
+    Preferences prefs;
+    if (!prefs.begin("skey_fido", true)) return 0;
+    uint8_t r = prefs.getUChar("pinRet", skey::fido::PIN_MAX_RETRIES);
+    prefs.end();
+    return r;
+  }
+
+  bool setPinRetries(uint8_t retries) override {
+    Preferences prefs;
+    if (!prefs.begin("skey_fido", false)) return false;
+    bool ok = (prefs.putUChar("pinRet", retries) == 1U);
+    prefs.end();
+    return ok;
+  }
+
+  size_t residentKeyCount() const override {
+    ScopedFsLock lock;
+    size_t cnt = 0;
+    char path[24];
+    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+      slotPath(i, path, sizeof(path));
+      if (LittleFS.exists(path)) ++cnt;
+    }
+    return cnt;
+  }
+
+  size_t maxResidentKeys() const override { return MAX_RK_SLOTS; }
+
+  bool putResidentKey(const skey::fido::ResidentKeyRecord& rec) override {
+    uint8_t rkKey[32] = {0};
+    if (!deriveRkKey(rkKey)) return false;
+
+    ScopedFsLock lock;
+    if (!LittleFS.exists("/fido")) LittleFS.mkdir("/fido");
+    if (!LittleFS.exists("/fido/rk")) LittleFS.mkdir("/fido/rk");
+
+    int targetSlot = -1;
+    int firstFree = -1;
+    skey::fido::ResidentKeyRecord existing;
+    char path[24];
+
+    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+      slotPath(i, path, sizeof(path));
+      if (!LittleFS.exists(path)) {
+        if (firstFree < 0) firstFree = static_cast<int>(i);
+        continue;
+      }
+      if (readSlotLocked(static_cast<uint8_t>(i), rkKey, existing)) {
+        bool sameUser = (memcmp(existing.rpIdHash, rec.rpIdHash, 32) == 0) &&
+                        (existing.userIdLen == rec.userIdLen) &&
+                        (memcmp(existing.userId, rec.userId, rec.userIdLen) == 0);
+        existing.wipeSecrets();
+        if (sameUser) {
+          targetSlot = static_cast<int>(i);
+          break;
+        }
+      }
+    }
+    if (targetSlot < 0) targetSlot = firstFree;
+    if (targetSlot < 0) {
+      skey::secureZero(rkKey, sizeof(rkKey));
+      return false;
+    }
+
+    bool ok = writeSlotLocked(static_cast<uint8_t>(targetSlot), rkKey, rec);
+    skey::secureZero(rkKey, sizeof(rkKey));
+    return ok;
+  }
+
+  bool findResidentKeyByCredId(const uint8_t rpIdHash[32],
+                               const uint8_t* credId, size_t credIdLen,
+                               skey::fido::ResidentKeyRecord& outRec) override {
+    if (credIdLen != skey::fido::FIDO_RK_CRED_ID_LEN || !credId) return false;
+    uint8_t rkKey[32] = {0};
+    if (!deriveRkKey(rkKey)) return false;
+
+    ScopedFsLock lock;
+    skey::fido::ResidentKeyRecord tmp;
+    char path[24];
+    bool found = false;
+    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+      slotPath(i, path, sizeof(path));
+      if (!LittleFS.exists(path)) continue;
+      if (readSlotLocked(static_cast<uint8_t>(i), rkKey, tmp)) {
+        if (memcmp(tmp.rpIdHash, rpIdHash, 32) == 0 &&
+            memcmp(tmp.credId, credId, skey::fido::FIDO_RK_CRED_ID_LEN) == 0) {
+          outRec = tmp;
+          found = true;
+          break;
+        }
+        tmp.wipeSecrets();
+      }
+    }
+    tmp.wipeSecrets();
+    skey::secureZero(rkKey, sizeof(rkKey));
+    return found;
+  }
+
+  size_t findResidentKeysByRp(const uint8_t rpIdHash[32],
+                              skey::fido::ResidentKeyRecord* outList,
+                              size_t maxOut) override {
+    if (!outList || maxOut == 0) return 0;
+    uint8_t rkKey[32] = {0};
+    if (!deriveRkKey(rkKey)) return 0;
+
+    ScopedFsLock lock;
+    skey::fido::ResidentKeyRecord tmp;
+    char path[24];
+    size_t count = 0;
+    for (size_t i = 0; i < MAX_RK_SLOTS && count < maxOut; ++i) {
+      slotPath(i, path, sizeof(path));
+      if (!LittleFS.exists(path)) continue;
+      if (readSlotLocked(static_cast<uint8_t>(i), rkKey, tmp)) {
+        if (memcmp(tmp.rpIdHash, rpIdHash, 32) == 0) {
+          outList[count++] = tmp;
+        }
+        tmp.wipeSecrets();
+      }
+    }
+    skey::secureZero(rkKey, sizeof(rkKey));
+    return count;
+  }
+
+  void listResidentKeyMeta(std::vector<FidoRkMeta>& outMeta) {
+    outMeta.clear();
+    uint8_t rkKey[32] = {0};
+    if (!deriveRkKey(rkKey)) return;
+
+    ScopedFsLock lock;
+    skey::fido::ResidentKeyRecord tmp;
+    char path[24];
+    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+      slotPath(i, path, sizeof(path));
+      if (!LittleFS.exists(path)) continue;
+      if (readSlotLocked(static_cast<uint8_t>(i), rkKey, tmp)) {
+        FidoRkMeta m = {};
+        strncpy(m.rpId, tmp.rpId, sizeof(m.rpId) - 1);
+        strncpy(m.userName, tmp.userName, sizeof(m.userName) - 1);
+        strncpy(m.userDisplayName, tmp.userDisplayName, sizeof(m.userDisplayName) - 1);
+        outMeta.push_back(m);
+        tmp.wipeSecrets();
+      }
+    }
+    skey::secureZero(rkKey, sizeof(rkKey));
+  }
+
+  bool resetAll() override {
+    {
+      ScopedFsLock lock;
+      char path[24];
+      for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+        slotPath(i, path, sizeof(path));
+        if (LittleFS.exists(path)) LittleFS.remove(path);
+      }
+      if (LittleFS.exists("/fido/rk/tmp.enc")) LittleFS.remove("/fido/rk/tmp.enc");
+    }
+    Preferences prefs;
+    if (!prefs.begin("skey_fido", false)) return false;
+    bool cleared = prefs.clear();
+    if (cleared) {
+      uint8_t fresh[32] = {0};
+      esp_fill_random(fresh, sizeof(fresh));
+      cleared = (prefs.putBytes("msecret", fresh, sizeof(fresh)) == sizeof(fresh));
+      skey::secureZero(fresh, sizeof(fresh));
+    }
+    prefs.end();
+    return cleared;
+  }
+
+private:
+  static void slotPath(size_t slot, char* buf, size_t bufLen) {
+    snprintf(buf, bufLen, "/fido/rk/%02u.enc", static_cast<unsigned>(slot));
+  }
+
+  bool deriveRkKey(uint8_t outKey[32]) {
+    uint8_t master[32] = {0};
+    bool ok = getMasterSecret(master);
+    if (ok) {
+      static const uint8_t kInfo[] = "SKeyFIDO-RK-v1";
+      ok = g_fidoCrypto.hkdfSha256(master, sizeof(master), kInfo, sizeof(kInfo) - 1, outKey, 32);
+    }
+    skey::secureZero(master, sizeof(master));
+    return ok;
+  }
+
+  bool writeSlotLocked(uint8_t slot, const uint8_t rkKey[32],
+                       const skey::fido::ResidentKeyRecord& rec) {
+    uint8_t pt[RK_PT_LEN] = {0};
+    size_t off = 0;
+    memcpy(pt + off, rec.rpIdHash, 32); off += 32;
+    memcpy(pt + off, rec.credId, 32);   off += 32;
+    memcpy(pt + off, rec.privKey, 32);  off += 32;
+    memcpy(pt + off, rec.userId, 64);   off += 64;
+    pt[off++] = rec.userIdLen;
+    pt[off++] = rec.credProtect;
+    memcpy(pt + off, rec.rpId, 65);            off += 65;
+    memcpy(pt + off, rec.userName, 65);        off += 65;
+    memcpy(pt + off, rec.userDisplayName, 65); off += 65;
+
+    uint8_t fileBuf[RK_FILE_LEN] = {0};
+    fileBuf[0] = 0x01;
+    esp_fill_random(fileBuf + 1, 12);
+    uint8_t aad[3] = {'R', 'K', slot};
+
+    bool ok = g_fidoCrypto.aes256GcmEncrypt(
+        rkKey, fileBuf + 1, aad, sizeof(aad),
+        pt, RK_PT_LEN, fileBuf + 13, fileBuf + 13 + RK_PT_LEN);
+    skey::secureZero(pt, sizeof(pt));
+    if (!ok) return false;
+
+    const char* tmpPath = "/fido/rk/tmp.enc";
+    char finalPath[24];
+    slotPath(slot, finalPath, sizeof(finalPath));
+    if (LittleFS.exists(tmpPath)) LittleFS.remove(tmpPath);
+    File f = LittleFS.open(tmpPath, "w");
+    if (!f) {
+      skey::secureZero(fileBuf, sizeof(fileBuf));
+      return false;
+    }
+    size_t written = f.write(fileBuf, sizeof(fileBuf));
+    f.flush();
+    f.close();
+    skey::secureZero(fileBuf, sizeof(fileBuf));
+    if (written != sizeof(fileBuf)) {
+      LittleFS.remove(tmpPath);
+      return false;
+    }
+    if (LittleFS.exists(finalPath)) LittleFS.remove(finalPath);
+    if (!LittleFS.rename(tmpPath, finalPath)) {
+      LittleFS.remove(tmpPath);
+      return false;
+    }
+    return true;
+  }
+
+  bool readSlotLocked(uint8_t slot, const uint8_t rkKey[32],
+                      skey::fido::ResidentKeyRecord& outRec) {
+    char path[24];
+    slotPath(slot, path, sizeof(path));
+    File f = LittleFS.open(path, "r");
+    if (!f || f.size() != RK_FILE_LEN) {
+      if (f) f.close();
+      return false;
+    }
+    uint8_t fileBuf[RK_FILE_LEN] = {0};
+    size_t rd = f.read(fileBuf, sizeof(fileBuf));
+    f.close();
+    if (rd != sizeof(fileBuf) || fileBuf[0] != 0x01) return false;
+
+    uint8_t aad[3] = {'R', 'K', slot};
+    uint8_t pt[RK_PT_LEN] = {0};
+    bool ok = g_fidoCrypto.aes256GcmDecrypt(
+        rkKey, fileBuf + 1, aad, sizeof(aad),
+        fileBuf + 13, RK_PT_LEN, fileBuf + 13 + RK_PT_LEN, pt);
+    if (!ok) return false;
+
+    size_t off = 0;
+    memcpy(outRec.rpIdHash, pt + off, 32); off += 32;
+    memcpy(outRec.credId, pt + off, 32);   off += 32;
+    memcpy(outRec.privKey, pt + off, 32);  off += 32;
+    memcpy(outRec.userId, pt + off, 64);   off += 64;
+    outRec.userIdLen   = pt[off++];
+    outRec.credProtect = pt[off++];
+    memcpy(outRec.rpId, pt + off, 65);            off += 65;
+    memcpy(outRec.userName, pt + off, 65);        off += 65;
+    memcpy(outRec.userDisplayName, pt + off, 65); off += 65;
+    outRec.rpId[64] = '\0';
+    outRec.userName[64] = '\0';
+    outRec.userDisplayName[64] = '\0';
+    skey::secureZero(pt, sizeof(pt));
+    return (outRec.userIdLen <= 64);
   }
 };
 
@@ -1345,14 +1693,14 @@ public:
   }
 };
 
-static skey::fido::MbedTlsFidoCrypto g_fidoCrypto(fillEspRandom);
-static Esp32FidoStore                g_fidoStore;
-static Esp32FidoPrompt               g_fidoPrompt;
-static skey::fido::Ctap2Engine       g_ctap2(g_fidoCrypto, g_fidoStore, g_fidoPrompt);
+static Esp32FidoStore          g_fidoStore;
+static Esp32FidoPrompt         g_fidoPrompt;
+static skey::fido::Ctap2Engine g_ctap2(g_fidoCrypto, g_fidoStore, g_fidoPrompt);
 
 static bool fidoCborCb(uint32_t cid, const uint8_t* req, size_t reqLen,
                        uint8_t* resp, size_t maxResp, size_t& outRespLen, void*) {
-  return g_ctap2.handleCbor(cid, req, reqLen, resp, maxResp, outRespLen);
+  return g_ctap2.handleCbor(cid, req, reqLen, resp, maxResp, outRespLen,
+                            static_cast<uint32_t>(millis()));
 }
 
 static void fidoTaskMain(void*) {
@@ -1672,6 +2020,7 @@ void drawSysMenu() {
     "Brightness",
     "Vibration",
     "USB Mode",
+    "FIDO Backup",
     "Recovery Code",
     "Reset PIN",
     "Factory Reset"
@@ -1711,6 +2060,14 @@ void drawSysMenu() {
       u8g2.drawStr(3, row.y, labels[row.sel]);
       int lw = u8g2.getStrWidth(modeStr);
       u8g2.drawStr(115 - lw, row.y, modeStr);
+    } else if (row.sel == 3) {
+      auto pol = g_fidoStore.getBackupPolicy();
+      const char* polStr = (sysMenuEditing && row.isCurrent)
+                               ? (sysEditBackupVal == 1 ? "< Export >" : "< HW >")
+                               : (pol == skey::fido::BackupPolicy::EXPORTABLE_SEED ? "< Export >" : "< HW >");
+      u8g2.drawStr(3, row.y, labels[row.sel]);
+      int lw = u8g2.getStrWidth(polStr);
+      u8g2.drawStr(115 - lw, row.y, polStr);
     } else {
       u8g2.drawStr(3, row.y, labels[row.sel]);
     }
@@ -2899,6 +3256,8 @@ void setup() {
     rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
   }
   if (!LittleFS.begin(true)) showFatalError("LittleFS failed");
+  g_fsMutex = xSemaphoreCreateMutex();
+  if (!g_fsMutex) showFatalError("FS mutex failed");
 
   initDeviceKey();
   loadConfig();
@@ -3521,14 +3880,37 @@ void loop() {
         else if (sysMenuSel == 1) { sysMenuEditing = true; sysEditBackupVal = cfg.vibration; }
         else if (sysMenuSel == 2) { sysMenuEditing = true; sysEditBackupVal = cfg.usbMode; }
         else if (sysMenuSel == 3) {
+          if (g_fidoStore.residentKeyCount() > 0) {
+            feedback(300, 0xFF0000); // 需先 Reset 清空 Passkeys 才可切換備份策略
+          } else {
+            sysMenuEditing = true;
+            sysEditBackupVal = static_cast<uint8_t>(g_fidoStore.getBackupPolicy());
+          }
+        }
+        else if (sysMenuSel == 4) {
           currentMode = MODE_RECOVERY_INPUT;
           skey::secureZero(rcBuf, sizeof(rcBuf)); rcBufIdx = 0;
           pinLastCharTime = 0; pinInputStart = millis();
         }
-        else if (sysMenuSel == 4) { currentMode = MODE_PIN_SETTING; clearPinBuf(); }
-        else if (sysMenuSel == 5) { currentMode = MODE_FACTORY_PIN; clearPinBuf(); }
+        else if (sysMenuSel == 5) { currentMode = MODE_PIN_SETTING; clearPinBuf(); }
+        else if (sysMenuSel == 6) { currentMode = MODE_FACTORY_PIN; clearPinBuf(); }
       } else if (e.val == KEY_VAL_BACK) {
         currentMode = MODE_BROWSE;
+      }
+    } else if (sysMenuSel == 3) {
+      if (e.val == '1' || e.val == '2') {
+        sysEditBackupVal = (sysEditBackupVal == 1) ? 0 : 1;
+        feedback(20, 0);
+      } else if (e.val == '3') {
+        auto target = (sysEditBackupVal == 1)
+                          ? skey::fido::BackupPolicy::EXPORTABLE_SEED
+                          : skey::fido::BackupPolicy::HARDWARE_BOUND;
+        bool ok = (target == g_fidoStore.getBackupPolicy()) || g_fidoStore.setBackupPolicy(target);
+        sysMenuEditing = false;
+        feedback(ok ? 100 : 300, ok ? 0x00FF00 : 0xFF0000);
+      } else if (e.val == KEY_VAL_BACK) {
+        sysMenuEditing = false;
+        feedback(50, 0xFF6600);
       }
     } else if (sysMenuSel == 2) {
       if (e.val == '1' || e.val == '2') {
