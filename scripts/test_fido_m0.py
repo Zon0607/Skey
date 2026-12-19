@@ -23,6 +23,7 @@ BROADCAST_CID = 0xFFFFFFFF
 CMD_PING = 0x01
 CMD_INIT = 0x06
 CMD_WINK = 0x08
+CMD_CBOR = 0x10
 CMD_ERROR = 0x3F
 
 CAPFLAG_WINK = 0x01
@@ -152,7 +153,15 @@ def _run_tests(write_fn, read_fn, info_str: str):
         assert resp == payload, f"PING({sz}) payload mismatch"
         print(f"[PASS] CTAPHID_PING {sz:4d} bytes ({elapsed_ms:5.1f} ms)")
 
-    print("\nALL M0 CTAPHID HARDWARE TESTS PASSED!")
+    # 4. CTAPHID_CBOR(0x04 authenticatorGetInfo) if supported
+    if caps & CAPFLAG_CBOR:
+        rcmd, resp = _transact(write_fn, read_fn, cid, CMD_CBOR, b"\x04")
+        assert rcmd == CMD_CBOR and len(resp) > 1 and resp[0] == 0x00, (
+            f"GetInfo failed: cmd=0x{rcmd:02x} status=0x{resp[0] if resp else -1:02x}"
+        )
+        print(f"[PASS] CTAP2 GetInfo ({len(resp) - 1} bytes CBOR): {resp[1:].hex()[:64]}...")
+
+    print("\nALL M0/M1 CTAPHID HARDWARE TESTS PASSED!")
 
 
 def main() -> int:
@@ -212,7 +221,12 @@ def main() -> int:
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
                 assert resp == payload
                 print(f"[PASS] CTAPHID_PING {sz:4d} bytes ({elapsed_ms:5.1f} ms)")
-            print("\nALL M0 CTAPHID HARDWARE TESTS PASSED!")
+            if caps & CAPFLAG_CBOR:
+                from fido2.ctap2 import Ctap2
+                c2 = Ctap2(dev)
+                gi = c2.get_info()
+                print(f"[PASS] CTAP2 GetInfo: versions={gi.versions} aaguid={gi.aaguid.hex()} options={gi.options}")
+            print("\nALL M0/M1 CTAPHID HARDWARE TESTS PASSED!")
         finally:
             dev.close()
 

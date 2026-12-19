@@ -44,6 +44,9 @@
 #include "skey_core.h"
 #include "fido/ctaphid.h"
 #include "fido/fido_usb.h"
+#include "fido/cbor.h"
+#include "fido/fido_crypto.h"
+#include "fido/ctap2.h"
 
 // ============================================================
 // 系統常數
@@ -125,6 +128,7 @@ enum SystemMode {
   MODE_WEB_CONNECTED,
   MODE_PIN_LOCKED,
   MODE_RC_WIPE,
+  MODE_FIDO_PROMPT,
 };
 
 enum FillMode {
@@ -1212,8 +1216,20 @@ bool sendTotpReliable(const String& code, uint8_t charDelay = KBD_TOTP_CHAR_DELA
 }
 
 // ============================================================
-// 7B. FIDO2 CTAPHID M0 任務（與 OLED/按鍵透過旗標解耦）
+// 7B. FIDO2 CTAPHID + CTAP2.1 M1/M2 任務（獨立命名空間與 OLED 確認）
 // ============================================================
+struct FidoPromptState {
+  volatile bool     active     = false;
+  volatile uint8_t  op         = 0;
+  char              rpId[65]   = {0};
+  char              userName[65] = {0};
+  volatile uint32_t deadlineMs = 0;
+  volatile int8_t   result     = -1; // -1 pending, 0 approved, 1 denied
+};
+
+static FidoPromptState       g_fidoPromptState;
+static skey::fido::CtapHid   g_ctapHid;
+
 static bool fidoSendPacketCb(const uint8_t pkt[skey::fido::CTAPHID_PACKET_SIZE], void*) {
   return skeyFidoUsbSendPacket(pkt, 100);
 }
@@ -1226,7 +1242,118 @@ static void fidoWinkCb(void*) {
   g_fidoWinkPending = true;
 }
 
-static skey::fido::CtapHid g_ctapHid;
+class Esp32FidoStore : public skey::fido::IFidoStore {
+public:
+  bool getMasterSecret(uint8_t out[32]) override {
+    if (!out) return false;
+    Preferences prefs;
+    if (!prefs.begin("skey_fido", false)) return false;
+    size_t n = prefs.getBytes("msecret", out, 32);
+    if (n != 32) {
+      esp_fill_random(out, 32);
+      if (prefs.putBytes("msecret", out, 32) != 32) {
+        skey::secureZero(out, 32);
+        prefs.end();
+        return false;
+      }
+    }
+    prefs.end();
+    return true;
+  }
+
+  bool nextSignCount(uint32_t& outCount) override {
+    Preferences prefs;
+    if (!prefs.begin("skey_fido", false)) return false;
+    uint32_t next = prefs.getUInt("signcnt", 0) + 1U;
+    if (next == 0) next = 1;
+    bool ok = (prefs.putUInt("signcnt", next) == sizeof(uint32_t));
+    prefs.end();
+    if (!ok) return false;
+    outCount = next;
+    return true;
+  }
+};
+
+class Esp32FidoPrompt : public skey::fido::IFidoUserPrompt {
+public:
+  skey::fido::UpResult requestUserPresence(uint32_t cid, skey::fido::UpOp op,
+                                           const char* rpId, const char* userName,
+                                           uint32_t timeoutMs) override {
+    if (webServerRunning ||
+        currentMode == MODE_FIRST_BOOT ||
+        currentMode == MODE_RC_WIPE ||
+        currentMode == MODE_CONFIG ||
+        currentMode == MODE_WEB_CONNECTED) {
+      return skey::fido::UpResult::DENIED;
+    }
+
+    strncpy(g_fidoPromptState.rpId, rpId ? rpId : "", sizeof(g_fidoPromptState.rpId) - 1);
+    g_fidoPromptState.rpId[sizeof(g_fidoPromptState.rpId) - 1] = '\0';
+    strncpy(g_fidoPromptState.userName, userName ? userName : "",
+            sizeof(g_fidoPromptState.userName) - 1);
+    g_fidoPromptState.userName[sizeof(g_fidoPromptState.userName) - 1] = '\0';
+    g_fidoPromptState.op = static_cast<uint8_t>(op);
+    uint32_t startMs = static_cast<uint32_t>(millis());
+    g_fidoPromptState.deadlineMs = startMs + timeoutMs;
+    g_fidoPromptState.result = -1;
+    g_fidoPromptState.active = true;
+
+    uint32_t lastKeepaliveMs = startMs;
+    g_ctapHid.sendKeepalive(cid, skey::fido::KEEPALIVE_UPNEEDED);
+
+    uint8_t pkt[skey::fido::CTAPHID_PACKET_SIZE] = {0};
+    while (true) {
+      int8_t res = g_fidoPromptState.result;
+      if (res >= 0) {
+        g_fidoPromptState.active = false;
+        g_fidoPromptState.result = -1;
+        return (res == 0) ? skey::fido::UpResult::APPROVED
+                          : skey::fido::UpResult::DENIED;
+      }
+
+      uint32_t nowMs = static_cast<uint32_t>(millis());
+      if (static_cast<uint32_t>(nowMs - startMs) >= timeoutMs) {
+        g_fidoPromptState.active = false;
+        g_fidoPromptState.result = -1;
+        return skey::fido::UpResult::TIMEOUT;
+      }
+
+      if (skeyFidoUsbReceivePacket(pkt, 50)) {
+        uint32_t pktCid = (static_cast<uint32_t>(pkt[0]) << 24) |
+                          (static_cast<uint32_t>(pkt[1]) << 16) |
+                          (static_cast<uint32_t>(pkt[2]) << 8)  |
+                          static_cast<uint32_t>(pkt[3]);
+        bool isCancel = ((pkt[4] & 0x80U) != 0) &&
+                        ((pkt[4] & 0x7FU) == skey::fido::CMD_CANCEL);
+        skey::secureZero(pkt, sizeof(pkt));
+        if (pktCid == cid && isCancel) {
+          g_fidoPromptState.active = false;
+          g_fidoPromptState.result = -1;
+          return skey::fido::UpResult::CANCELLED;
+        }
+        if (pktCid != cid && pktCid != 0) {
+          g_ctapHid.sendError(pktCid, skey::fido::ERR_CHANNEL_BUSY);
+        }
+      }
+
+      nowMs = static_cast<uint32_t>(millis());
+      if (static_cast<uint32_t>(nowMs - lastKeepaliveMs) >= 100UL) {
+        g_ctapHid.sendKeepalive(cid, skey::fido::KEEPALIVE_UPNEEDED);
+        lastKeepaliveMs = nowMs;
+      }
+    }
+  }
+};
+
+static skey::fido::MbedTlsFidoCrypto g_fidoCrypto(fillEspRandom);
+static Esp32FidoStore                g_fidoStore;
+static Esp32FidoPrompt               g_fidoPrompt;
+static skey::fido::Ctap2Engine       g_ctap2(g_fidoCrypto, g_fidoStore, g_fidoPrompt);
+
+static bool fidoCborCb(uint32_t cid, const uint8_t* req, size_t reqLen,
+                       uint8_t* resp, size_t maxResp, size_t& outRespLen, void*) {
+  return g_ctap2.handleCbor(cid, req, reqLen, resp, maxResp, outRespLen);
+}
 
 static void fidoTaskMain(void*) {
   skey::fido::CtapHidCallbacks cb;
@@ -1234,7 +1361,7 @@ static void fidoTaskMain(void*) {
   cb.rng32      = fidoRngCb;
   cb.onWink     = fidoWinkCb;
   cb.onCancel   = nullptr;
-  cb.onCbor     = nullptr;
+  cb.onCbor     = fidoCborCb;
   cb.ctx        = nullptr;
   g_ctapHid.setCallbacks(cb);
 
@@ -1403,6 +1530,48 @@ void drawPinInput(const char* title, bool showChars = false,
 // ============================================================
 // 11. 主介面與子選單繪製
 // ============================================================
+void drawFidoPrompt() {
+  const char* title = "FIDO REQUEST";
+  switch (static_cast<skey::fido::UpOp>(g_fidoPromptState.op)) {
+    case skey::fido::UpOp::REGISTER: title = "FIDO REGISTER"; break;
+    case skey::fido::UpOp::SIGN_IN:  title = "FIDO SIGN IN";  break;
+    case skey::fido::UpOp::SELECT:   title = "FIDO SELECT";   break;
+    case skey::fido::UpOp::RESET:    title = "FIDO RESET";    break;
+  }
+
+  u8g2.setFont(u8g2_font_6x10_tf);
+  u8g2.drawStr(2, 10, title);
+
+  uint32_t nowMs = static_cast<uint32_t>(millis());
+  int32_t remMs = static_cast<int32_t>(g_fidoPromptState.deadlineMs - nowMs);
+  int remSec = (remMs > 0) ? static_cast<int>((remMs + 999L) / 1000L) : 0;
+  char tbuf[16];
+  snprintf(tbuf, sizeof(tbuf), "%2ds", remSec);
+  int tw = u8g2.getStrWidth(tbuf);
+  u8g2.drawStr(126 - tw, 10, tbuf);
+  u8g2.drawHLine(0, 13, 128);
+
+  char rpDisp[22];
+  strncpy(rpDisp, g_fidoPromptState.rpId, sizeof(rpDisp) - 1);
+  rpDisp[sizeof(rpDisp) - 1] = '\0';
+  u8g2.setFont(u8g2_font_6x10_tf);
+  int rw = u8g2.getStrWidth(rpDisp);
+  u8g2.drawStr((rw < 126) ? (128 - rw) / 2 : 1, 29, rpDisp);
+
+  if (g_fidoPromptState.userName[0] != '\0') {
+    char usrDisp[25];
+    strncpy(usrDisp, g_fidoPromptState.userName, sizeof(usrDisp) - 1);
+    usrDisp[sizeof(usrDisp) - 1] = '\0';
+    u8g2.setFont(u8g2_font_5x7_tf);
+    int uw = u8g2.getStrWidth(usrDisp);
+    u8g2.drawStr((uw < 126) ? (128 - uw) / 2 : 1, 44, usrDisp);
+  }
+
+  u8g2.drawHLine(0, 54, 128);
+  u8g2.setFont(u8g2_font_5x7_tf);
+  u8g2.drawStr(10, 63, "K3:Confirm  K4:Deny");
+}
+
 void drawBrowse(uint32_t totpEpoch) {
   drawClockBar(totpEpoch);
   const bool fidoOnly = (cfg.usbMode == USB_MODE_FIDO_ONLY);
@@ -2697,6 +2866,10 @@ void performFactoryWipe() {
   bool cleared = prefs.clear();
   prefs.end();
   if (!cleared) showFatalError("NVS clear failed");
+  if (prefs.begin("skey_fido", false)) {
+    prefs.clear();
+    prefs.end();
+  }
   skey::secureZero(deviceMasterKey, sizeof(deviceMasterKey));
   skey::secureZero(aesKey, sizeof(aesKey));
   skey::secureZero(hmacKey, sizeof(hmacKey));
@@ -2748,7 +2921,7 @@ void setup() {
   }
   if (!skeyFidoUsbInit()) showFatalError("FIDO USB init fail");
   USB.begin();
-  if (xTaskCreate(fidoTaskMain, "fido", 6144, nullptr, 3, nullptr) != pdPASS) {
+  if (xTaskCreate(fidoTaskMain, "fido", 12288, nullptr, 3, nullptr) != pdPASS) {
     showFatalError("FIDO task failed");
   }
   pixel.begin();
@@ -2870,6 +3043,19 @@ void loop() {
     return;
   }
 
+  // ── FIDO2 OLED WYSIWYS 確認攔截（在 getButton 前喚醒避免首鍵被吞）──
+  static SystemMode fidoReturnMode = MODE_BROWSE;
+  static int lastDrawnFidoSec = -1;
+  if (g_fidoPromptState.active && currentMode != MODE_FIDO_PROMPT) {
+    fidoReturnMode = currentMode;
+    currentMode = MODE_FIDO_PROMPT;
+    lastDrawnFidoSec = -1;
+    recordActivity();
+    wakeOled();
+    markOledDirty();
+    feedback(80, 0x00AAFF);
+  }
+
   ButtonEvt e = getButton();
   if (e.val != KEY_VAL_NONE) {
     recordActivity();
@@ -2877,6 +3063,43 @@ void loop() {
       wakeOled();
       e.val = KEY_VAL_NONE; // 首鍵僅喚醒螢幕，避免誤觸操作
     }
+  }
+
+  if (currentMode == MODE_FIDO_PROMPT) {
+    if (!g_fidoPromptState.active) {
+      currentMode = fidoReturnMode;
+      markOledDirty();
+      return;
+    }
+    if (e.val == '3' || e.val == 'C') {
+      g_fidoPromptState.result = 0;
+      g_fidoPromptState.active = false;
+      currentMode = fidoReturnMode;
+      markOledDirty();
+      feedback(80, 0x00FF00);
+      return;
+    }
+    if (e.val == KEY_VAL_DEL || e.val == KEY_VAL_BACK) {
+      g_fidoPromptState.result = 1;
+      g_fidoPromptState.active = false;
+      currentMode = fidoReturnMode;
+      markOledDirty();
+      feedback(80, 0xFF0000);
+      return;
+    }
+    uint32_t nowFidoMs = static_cast<uint32_t>(millis());
+    int32_t remFidoMs = static_cast<int32_t>(g_fidoPromptState.deadlineMs - nowFidoMs);
+    int curFidoSec = (remFidoMs > 0) ? static_cast<int>((remFidoMs + 999L) / 1000L) : 0;
+    if (oledDirty || lastDrawnMode != (int)MODE_FIDO_PROMPT || curFidoSec != lastDrawnFidoSec) {
+      lastDrawnMode = (int)MODE_FIDO_PROMPT;
+      lastDrawnFidoSec = curFidoSec;
+      u8g2.clearBuffer();
+      drawFidoPrompt();
+      u8g2.sendBuffer();
+      oledDirty = false;
+    }
+    delay(15);
+    return;
   }
 
   // ── 全域鎖定檢查（溢出安全）──────────────────────────────────
