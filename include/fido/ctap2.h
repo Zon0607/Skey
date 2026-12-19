@@ -58,6 +58,15 @@ static constexpr uint8_t PIN_CMD_CHANGE_PIN           = 0x04;
 static constexpr uint8_t PIN_CMD_GET_PIN_TOKEN        = 0x05;
 static constexpr uint8_t PIN_CMD_GET_TOKEN_WITH_PERMS = 0x09;
 
+// CredentialManagement subcommands (CTAP2.1 §6.8)
+static constexpr uint8_t CM_CMD_GET_CREDS_METADATA    = 0x01;
+static constexpr uint8_t CM_CMD_ENUMERATE_RPS_BEGIN   = 0x02;
+static constexpr uint8_t CM_CMD_ENUMERATE_RPS_NEXT    = 0x03;
+static constexpr uint8_t CM_CMD_ENUMERATE_CREDS_BEGIN = 0x04;
+static constexpr uint8_t CM_CMD_ENUMERATE_CREDS_NEXT  = 0x05;
+static constexpr uint8_t CM_CMD_DELETE_CREDENTIAL     = 0x06;
+static constexpr uint8_t CM_CMD_UPDATE_USER_INFO      = 0x07;
+
 // pinUvAuthToken permissions
 static constexpr uint8_t PERM_MC   = 0x01;
 static constexpr uint8_t PERM_GA   = 0x02;
@@ -83,6 +92,7 @@ static constexpr size_t   FIDO_MAX_RP_ID_LEN   = 255;
 static constexpr size_t   FIDO_MAX_USER_ID_LEN = 64;
 static constexpr size_t   FIDO_RK_CRED_ID_LEN  = 32;
 static constexpr size_t   FIDO_MAX_PENDING_GA  = 8;
+static constexpr size_t   FIDO_MAX_CM_SLOTS    = 64;
 static constexpr uint32_t FIDO_UP_TIMEOUT_MS   = 30000;
 
 // SKey Pro v3 專屬 16-byte AAGUID（"SKeyPro3\x80\x01FIDO2\x00"）
@@ -109,6 +119,7 @@ struct ResidentKeyRecord {
   char    userName[65]        = {0};
   char    userDisplayName[65] = {0};
   uint8_t credProtect         = 1;
+  bool    hmacSecret          = false;
 
   void wipeSecrets() {
     skey::secureZero(privKey, sizeof(privKey));
@@ -137,6 +148,11 @@ struct IFidoStore {
                                        ResidentKeyRecord& outRec) = 0;
   virtual size_t findResidentKeysByRp(const uint8_t rpIdHash[32],
                                       ResidentKeyRecord* outList, size_t maxOut) = 0;
+  virtual bool getResidentKeyAtSlot(size_t slot, ResidentKeyRecord& outRec) = 0;
+  virtual bool deleteResidentKeyByCredId(const uint8_t* credId, size_t credIdLen) = 0;
+  virtual bool updateResidentKeyUser(const uint8_t* credId, size_t credIdLen,
+                                     const uint8_t* userId, uint8_t userIdLen,
+                                     const char* userName, const char* userDisp) = 0;
 
   // authenticatorReset：僅清除 FIDO2 命名空間，絕不刪除密碼／TOTP Vault
   virtual bool resetAll() = 0;
@@ -174,6 +190,7 @@ public:
   ~Ctap2Engine() {
     clearPinToken();
     clearPendingAssertions();
+    clearCredMgmtState();
     skey::secureZero(ecdhPriv_, sizeof(ecdhPriv_));
   }
 
@@ -184,6 +201,7 @@ public:
     if (!resp || maxResp < 1) return false;
     if (!req || reqLen < 1) {
       clearPendingAssertions();
+      clearCredMgmtState();
       return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_COMMAND);
     }
 
@@ -194,6 +212,9 @@ public:
     // CTAP2.1 §6.3：任何非 GetNextAssertion 指令都會立即清除暫存的後續憑證
     if (cmd != CTAP2_CMD_GET_NEXT_ASSERTION) {
       clearPendingAssertions();
+    }
+    if (cmd != CTAP2_CMD_CRED_MGMT) {
+      clearCredMgmtState();
     }
 
     switch (cmd) {
@@ -215,12 +236,21 @@ public:
       case CTAP2_CMD_GET_NEXT_ASSERTION:
         return handleGetNextAssertion(resp, maxResp, outRespLen, nowMs);
 
+      case CTAP2_CMD_CRED_MGMT:
+        return handleCredMgmt(body, bodyLen, resp, maxResp, outRespLen, nowMs);
+
       case CTAP2_CMD_RESET:
         return handleReset(cid, resp, outRespLen, nowMs);
 
       default:
         return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_COMMAND);
     }
+  }
+
+  // 清除待續傳的 GetNextAssertion 與 CredentialManagement 列舉快取（不重置重試鎖定）
+  void clearSessionCaches() {
+    clearPendingAssertions();
+    clearCredMgmtState();
   }
 
   // 模擬重插 USB / 斷電後清除 RAM 狀態
@@ -230,6 +260,7 @@ public:
     skey::secureZero(ecdhPriv_, sizeof(ecdhPriv_));
     clearPinToken();
     clearPendingAssertions();
+    clearCredMgmtState();
   }
 
 private:
@@ -288,6 +319,14 @@ private:
   uint32_t         pendingSignCnt_ = 0;
   uint32_t         pendingExpiry_  = 0;
 
+  // CredentialManagement enumeration state (RAM only, < 160B)
+  uint8_t cmRpSlots_[FIDO_MAX_CM_SLOTS]   = {0};
+  size_t  cmRpCount_                      = 0;
+  size_t  cmRpIdx_                        = 0;
+  uint8_t cmCredSlots_[FIDO_MAX_CM_SLOTS] = {0};
+  size_t  cmCredCount_                    = 0;
+  size_t  cmCredIdx_                      = 0;
+
   static bool writeStatus(uint8_t* resp, size_t& outLen, uint8_t code) {
     resp[0] = code;
     outLen = 1;
@@ -332,6 +371,15 @@ private:
     skey::secureZero(pendingCdh_, sizeof(pendingCdh_));
   }
 
+  void clearCredMgmtState() {
+    cmRpCount_ = 0;
+    cmRpIdx_ = 0;
+    cmCredCount_ = 0;
+    cmCredIdx_ = 0;
+    memset(cmRpSlots_, 0, sizeof(cmRpSlots_));
+    memset(cmCredSlots_, 0, sizeof(cmCredSlots_));
+  }
+
   bool ensureEcdhKey() {
     if (ecdhReady_) return true;
     ecdhReady_ = crypto_.p256GenerateKeyPair(ecdhPriv_, ecdhPubX_, ecdhPubY_);
@@ -352,6 +400,7 @@ private:
 
   bool deriveWrapKey(uint8_t outKey[32]) { return deriveSubKey("SKeyFIDO-CredWrap-v1", outKey); }
   bool derivePinPepper(uint8_t outKey[32]) { return deriveSubKey("SKeyFIDO-PIN-v1", outKey); }
+  bool deriveHmacSecretRoot(uint8_t outKey[32]) { return deriveSubKey("SKeyFIDO-HmacSecret-v1", outKey); }
 
   bool deriveSharedSecret(uint8_t proto, const uint8_t peerX[32], const uint8_t peerY[32],
                           SharedKeys& outKeys) {
@@ -541,12 +590,13 @@ private:
 
   bool wrapStatelessCred(const uint8_t wrapKey[32], const uint8_t rpIdHash[32],
                          const uint8_t privKey[32], uint8_t credProtect,
+                         bool hmacSecret,
                          uint8_t outCredId[STATELESS_CRED_ID_LEN]) {
     uint8_t nonce[12] = {0};
     if (!crypto_.randomBytes(nonce, sizeof(nonce))) return false;
     uint8_t pt[STATELESS_PT_LEN] = {0};
     memcpy(pt, privKey, 32);
-    pt[32] = 0x00;
+    pt[32] = hmacSecret ? 0x01U : 0x00U;
     pt[33] = credProtect;
 
     uint8_t aad[33];
@@ -568,8 +618,10 @@ private:
 
   bool unwrapStatelessCred(const uint8_t wrapKey[32], const uint8_t rpIdHash[32],
                            const uint8_t* credId, size_t credIdLen,
-                           uint8_t outPrivKey[32], uint8_t& outCredProtect) {
+                           uint8_t outPrivKey[32], uint8_t& outCredProtect,
+                           bool& outHmacSecret) {
     outCredProtect = 1;
+    outHmacSecret = false;
     if (!credId || credIdLen != STATELESS_CRED_ID_LEN || credId[0] != STATELESS_CRED_VER) {
       return false;
     }
@@ -584,6 +636,7 @@ private:
         credId + 1 + 12 + STATELESS_PT_LEN, pt);
     if (ok) {
       memcpy(outPrivKey, pt, 32);
+      outHmacSecret = (pt[32] & 0x01U) != 0;
       outCredProtect = pt[33];
     }
     skey::secureZero(pt, sizeof(pt));
@@ -636,19 +689,21 @@ private:
 
     // 2: extensions
     w.writeUint(2);
-    w.writeArrayHeader(1);
+    w.writeArrayHeader(2);
     w.writeText("credProtect");
+    w.writeText("hmac-secret");
 
     // 3: aaguid
     w.writeUint(3);
     w.writeBytes(kSkeyAaguid, sizeof(kSkeyAaguid));
 
-    // 4: options（Canonical 順序："rk" len 2, "up" len 2, "plat" len 4, "clientPin" len 9）
+    // 4: options（Canonical 順序："rk" len 2, "up" len 2, "plat" len 4, "credMgmt" len 8, "clientPin" len 9）
     w.writeUint(4);
-    w.writeMapHeader(4);
+    w.writeMapHeader(5);
     w.writeText("rk");        w.writeBool(true);
     w.writeText("up");        w.writeBool(true);
     w.writeText("plat");      w.writeBool(false);
+    w.writeText("credMgmt");  w.writeBool(true);
     w.writeText("clientPin"); w.writeBool(store_.hasPin());
 
     // 5: maxMsgSize
@@ -983,6 +1038,8 @@ private:
     uint64_t pinProto = 0;
     bool optRk = false, optUv = false, optUpInvalid = false;
     uint8_t credProtect = 1;
+    bool hasCredProtectExt = false;
+    bool extHmacSecret = false;
     Span excludeList[FIDO_MAX_CRED_LIST];
     size_t excludeCount = 0;
 
@@ -1063,6 +1120,11 @@ private:
                 return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_PARAMETER);
               }
               credProtect = static_cast<uint8_t>(pol);
+              hasCredProtectExt = true;
+            } else if (CborReader::textEquals(ek, ekl, "hmac-secret")) {
+              bool hs = false;
+              if (!r.readBool(hs)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+              if (hs) extHmacSecret = true;
             } else if (!r.skipValue()) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
           }
           break;
@@ -1140,8 +1202,9 @@ private:
       tmpRk.wipeSecrets();
       if (!matched) {
         uint8_t tmpPriv[32] = {0}, tmpProt = 0;
+        bool tmpHmac = false;
         matched = unwrapStatelessCred(wrapKey, rpIdHash, excludeList[i].ptr,
-                                      excludeList[i].len, tmpPriv, tmpProt);
+                                      excludeList[i].len, tmpPriv, tmpProt, tmpHmac);
         skey::secureZero(tmpPriv, sizeof(tmpPriv));
       }
       if (matched) {
@@ -1169,6 +1232,7 @@ private:
           copyTruncated(rec.userName, sizeof(rec.userName), userNamePtr, userNameLen);
           copyTruncated(rec.userDisplayName, sizeof(rec.userDisplayName), userDispPtr, userDispLen);
           rec.credProtect = credProtect;
+          rec.hmacSecret = extHmacSecret;
           ok = store_.putResidentKey(rec);
           rec.wipeSecrets();
           if (!ok) {
@@ -1179,7 +1243,7 @@ private:
         }
       } else {
         credIdLen = STATELESS_CRED_ID_LEN;
-        ok = wrapStatelessCred(wrapKey, rpIdHash, privKey, credProtect, credIdBuf);
+        ok = wrapStatelessCred(wrapKey, rpIdHash, privKey, credProtect, extHmacSecret, credIdBuf);
       }
     }
     skey::secureZero(wrapKey, sizeof(wrapKey));
@@ -1195,8 +1259,31 @@ private:
       return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
     }
 
-    uint8_t flags = static_cast<uint8_t>(0x41U | (uvVerified ? 0x04U : 0x00U));
-    uint8_t authData[32 + 1 + 4 + 16 + 2 + STATELESS_CRED_ID_LEN + 96] = {0};
+    size_t extCount = (hasCredProtectExt ? 1U : 0U) + (extHmacSecret ? 1U : 0U);
+    uint8_t extBuf[96] = {0};
+    size_t extLen = 0;
+    if (extCount > 0) {
+      CborWriter ew(extBuf, sizeof(extBuf));
+      ew.writeMapHeader(extCount);
+      // Canonical order: "credProtect" (len 11, 'c') < "hmac-secret" (len 11, 'h')
+      if (hasCredProtectExt) {
+        ew.writeText("credProtect");
+        ew.writeUint(credProtect);
+      }
+      if (extHmacSecret) {
+        ew.writeText("hmac-secret");
+        ew.writeBool(true);
+      }
+      if (!ew.ok()) {
+        skey::secureZero(privKey, sizeof(privKey));
+        return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      }
+      extLen = ew.length();
+    }
+
+    uint8_t flags = static_cast<uint8_t>(0x41U | (uvVerified ? 0x04U : 0x00U) |
+                                         (extLen > 0 ? 0x80U : 0x00U));
+    uint8_t authData[32 + 1 + 4 + 16 + 2 + STATELESS_CRED_ID_LEN + 96 + 96] = {0};
     size_t adLen = 0;
     memcpy(authData + adLen, rpIdHash, 32); adLen += 32;
     authData[adLen++] = flags;
@@ -1206,6 +1293,10 @@ private:
     authData[adLen++] = static_cast<uint8_t>(credIdLen & 0xFFU);
     memcpy(authData + adLen, credIdBuf, credIdLen); adLen += credIdLen;
     memcpy(authData + adLen, coseBuf, cw.length()); adLen += cw.length();
+    if (extLen > 0) {
+      memcpy(authData + adLen, extBuf, extLen);
+      adLen += extLen;
+    }
 
     uint8_t sigInput[sizeof(authData) + 32];
     memcpy(sigInput, authData, adLen);
@@ -1243,18 +1334,31 @@ private:
                                bool includeUser,
                                const uint8_t* userId, uint8_t userIdLen,
                                const char* userName, const char* userDisp,
-                               size_t numCredentials) {
-    uint8_t authData[37] = {0};
+                               size_t numCredentials,
+                               const uint8_t* hmacSecretEnc = nullptr,
+                               size_t hmacSecretEncLen = 0) {
+    uint8_t authData[37 + 128] = {0};
+    size_t adLen = 37;
     memcpy(authData, rpIdHash, 32);
     authData[32] = flags;
     writeBe32(authData + 33, signCount);
 
+    if (hmacSecretEnc && hmacSecretEncLen > 0) {
+      authData[32] = static_cast<uint8_t>(authData[32] | 0x80U);
+      CborWriter ew(authData + adLen, sizeof(authData) - adLen);
+      ew.writeMapHeader(1);
+      ew.writeText("hmac-secret");
+      ew.writeBytes(hmacSecretEnc, hmacSecretEncLen);
+      if (!ew.ok()) return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      adLen += ew.length();
+    }
+
     uint8_t sigInput[sizeof(authData) + 32];
-    memcpy(sigInput, authData, sizeof(authData));
-    memcpy(sigInput + sizeof(authData), clientDataHash, 32);
+    memcpy(sigInput, authData, adLen);
+    memcpy(sigInput + adLen, clientDataHash, 32);
     uint8_t sigHash[32] = {0}, derSig[80] = {0};
     size_t derSigLen = 0;
-    if (!crypto_.sha256(sigInput, sizeof(sigInput), sigHash) ||
+    if (!crypto_.sha256(sigInput, adLen + 32, sigHash) ||
         !crypto_.p256EcdsaSignDer(privKey, sigHash, derSig, sizeof(derSig), derSigLen)) {
       return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
     }
@@ -1272,7 +1376,7 @@ private:
     w.writeText("id");   w.writeBytes(credId, credIdLen);
     w.writeText("type"); w.writeText("public-key");
     // 2: authData
-    w.writeUint(2); w.writeBytes(authData, sizeof(authData));
+    w.writeUint(2); w.writeBytes(authData, adLen);
     // 3: signature
     w.writeUint(3); w.writeBytes(derSig, derSigLen);
     // 4: user (Canonical: "id" len 2 < "name" len 4 < "displayName" len 11)
@@ -1312,6 +1416,14 @@ private:
     Span allowList[FIDO_MAX_CRED_LIST];
     size_t allowCount = 0;
 
+    // hmac-secret extension input
+    bool hasHmacSecretReq = false;
+    bool hsHasPeer = false;
+    uint8_t hsPeerX[32] = {0}, hsPeerY[32] = {0};
+    const uint8_t* hsSaltEnc = nullptr;  size_t hsSaltEncLen = 0;
+    const uint8_t* hsSaltAuth = nullptr; size_t hsSaltAuthLen = 0;
+    uint64_t hsProto = 1; // CTAP2.1 §12.5: default protocol 1 when omitted
+
     for (size_t i = 0; i < mapLen; ++i) {
       uint64_t key = 0;
       if (!r.readUint(key)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
@@ -1327,9 +1439,46 @@ private:
             return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
           }
           break;
-        case 4:
-          if (!r.skipValue()) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        case 4: {
+          size_t em = 0;
+          if (!r.readMapHeader(em)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+          for (size_t j = 0; j < em; ++j) {
+            const char* ek = nullptr; size_t ekl = 0;
+            if (!r.readText(ek, ekl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+            if (CborReader::textEquals(ek, ekl, "hmac-secret")) {
+              hasHmacSecretReq = true;
+              size_t hm = 0;
+              if (!r.readMapHeader(hm)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+              for (size_t k = 0; k < hm; ++k) {
+                uint64_t hk = 0;
+                if (!r.readUint(hk)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+                switch (hk) {
+                  case 1:
+                    if (!parseCoseP256Key(r, hsPeerX, hsPeerY)) {
+                      return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_PARAMETER);
+                    }
+                    hsHasPeer = true;
+                    break;
+                  case 2:
+                    if (!r.readBytes(hsSaltEnc, hsSaltEncLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+                    break;
+                  case 3:
+                    if (!r.readBytes(hsSaltAuth, hsSaltAuthLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+                    break;
+                  case 4:
+                    if (!r.readUint(hsProto)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+                    break;
+                  default:
+                    if (!r.skipValue()) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+                    break;
+                }
+              }
+            } else if (!r.skipValue()) {
+              return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+            }
+          }
           break;
+        }
         case 5: {
           size_t om = 0;
           if (!r.readMapHeader(om)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
@@ -1377,10 +1526,38 @@ private:
                          store_.hasPin() ? CTAP2_ERR_PIN_REQUIRED : CTAP2_ERR_PIN_NOT_SET);
     }
 
+    // 驗證並解密 hmac-secret 輸入鹽值
+    SharedKeys hsShared;
+    uint8_t hsSalts[64] = {0};
+    size_t hsSaltLen = 0;
+    if (hasHmacSecretReq) {
+      if (!hsHasPeer || !hsSaltEnc || !hsSaltAuth) {
+        return writeStatus(resp, outRespLen, CTAP2_ERR_MISSING_PARAMETER);
+      }
+      if (hsProto != 1 && hsProto != 2) {
+        return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_PARAMETER);
+      }
+      if (!deriveSharedSecret(static_cast<uint8_t>(hsProto), hsPeerX, hsPeerY, hsShared)) {
+        return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_PARAMETER);
+      }
+      if (!verifyMac(hsShared.proto, hsShared.hmacKey, hsSaltEnc, hsSaltEncLen,
+                     hsSaltAuth, hsSaltAuthLen)) {
+        hsShared.wipe();
+        return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_AUTH_INVALID);
+      }
+      if (!decryptPinData(hsShared, hsSaltEnc, hsSaltEncLen, hsSalts, sizeof(hsSalts), hsSaltLen) ||
+          (hsSaltLen != 32U && hsSaltLen != 64U)) {
+        skey::secureZero(hsSalts, sizeof(hsSalts));
+        hsShared.wipe();
+        return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_LENGTH);
+      }
+    }
+
     // 候選憑證收集
     ResidentKeyRecord matches[FIDO_MAX_PENDING_GA];
     size_t matchCount = 0;
     bool isStatelessMatch = false;
+    bool matchedHasHmac = false;
     Span statelessCred;
 
     if (allowCount > 0) {
@@ -1390,18 +1567,22 @@ private:
         ResidentKeyRecord rk;
         if (store_.findResidentKeyByCredId(rpIdHash, allowList[i].ptr, allowList[i].len, rk)) {
           if (rk.credProtect >= 3 && !uvVerified) { rk.wipeSecrets(); continue; }
+          matchedHasHmac = rk.hmacSecret;
           matches[matchCount++] = rk;
           break;
         }
         if (haveWrap) {
           uint8_t priv[32] = {0}, prot = 1;
-          if (unwrapStatelessCred(wrapKey, rpIdHash, allowList[i].ptr, allowList[i].len, priv, prot)) {
+          bool slHmac = false;
+          if (unwrapStatelessCred(wrapKey, rpIdHash, allowList[i].ptr, allowList[i].len,
+                                  priv, prot, slHmac)) {
             if (prot >= 3 && !uvVerified) { skey::secureZero(priv, sizeof(priv)); continue; }
             memcpy(matches[0].rpIdHash, rpIdHash, 32);
             memcpy(matches[0].privKey, priv, 32);
             skey::secureZero(priv, sizeof(priv));
             statelessCred = allowList[i];
             isStatelessMatch = true;
+            matchedHasHmac = slHmac;
             matchCount = 1;
             break;
           }
@@ -1419,9 +1600,14 @@ private:
         matches[matchCount++] = rkList[i];
         rkList[i].wipeSecrets();
       }
+      if (matchCount > 0) matchedHasHmac = matches[0].hmacSecret;
     }
 
-    if (matchCount == 0) return writeStatus(resp, outRespLen, CTAP2_ERR_NO_CREDENTIALS);
+    if (matchCount == 0) {
+      skey::secureZero(hsSalts, sizeof(hsSalts));
+      hsShared.wipe();
+      return writeStatus(resp, outRespLen, CTAP2_ERR_NO_CREDENTIALS);
+    }
 
     if (optUp) {
       char rpLabel[65];
@@ -1433,6 +1619,8 @@ private:
       UpResult upRes = prompt_.requestUserPresence(cid, UpOp::SIGN_IN, rpLabel, uHint, FIDO_UP_TIMEOUT_MS);
       if (upRes != UpResult::APPROVED) {
         for (size_t i = 0; i < matchCount; ++i) matches[i].wipeSecrets();
+        skey::secureZero(hsSalts, sizeof(hsSalts));
+        hsShared.wipe();
         return writeStatus(resp, outRespLen, mapUpError(upRes));
       }
     }
@@ -1441,25 +1629,61 @@ private:
     if (optUp && store_.getBackupPolicy() == BackupPolicy::HARDWARE_BOUND) {
       if (!store_.nextSignCount(signCount)) {
         for (size_t i = 0; i < matchCount; ++i) matches[i].wipeSecrets();
+        skey::secureZero(hsSalts, sizeof(hsSalts));
+        hsShared.wipe();
         return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
       }
     }
 
     uint8_t flags = static_cast<uint8_t>((optUp ? 0x01U : 0x00U) | (uvVerified ? 0x04U : 0x00U));
     bool includeUser = !isStatelessMatch;
+    const uint8_t* outCredId = isStatelessMatch ? statelessCred.ptr : matches[0].credId;
+    size_t outCredIdLen = isStatelessMatch ? statelessCred.len : FIDO_RK_CRED_ID_LEN;
+
+    // 計算並加密 hmac-secret 回應（僅當請求與憑證皆啟用）
+    uint8_t hsEncOut[80] = {0};
+    size_t hsEncOutLen = 0;
+    if (hasHmacSecretReq && matchedHasHmac) {
+      uint8_t hmacRoot[32] = {0};
+      uint8_t credRandom[32] = {0};
+      uint8_t msg[3 + 32 + STATELESS_CRED_ID_LEN] = {0};
+      uint8_t plainOut[64] = {0};
+      memcpy(msg, uvVerified ? "UV1" : "UV0", 3);
+      memcpy(msg + 3, rpIdHash, 32);
+      memcpy(msg + 3 + 32, outCredId, outCredIdLen);
+      bool hsOk = deriveHmacSecretRoot(hmacRoot) &&
+                  crypto_.hmacSha256(hmacRoot, sizeof(hmacRoot), msg, 3 + 32 + outCredIdLen, credRandom) &&
+                  crypto_.hmacSha256(credRandom, sizeof(credRandom), hsSalts, 32, plainOut) &&
+                  (hsSaltLen == 32U ||
+                   crypto_.hmacSha256(credRandom, sizeof(credRandom), hsSalts + 32, 32, plainOut + 32)) &&
+                  encryptPinData(hsShared, plainOut, hsSaltLen, hsEncOut, sizeof(hsEncOut), hsEncOutLen);
+      skey::secureZero(hmacRoot, sizeof(hmacRoot));
+      skey::secureZero(credRandom, sizeof(credRandom));
+      skey::secureZero(msg, sizeof(msg));
+      skey::secureZero(plainOut, sizeof(plainOut));
+      if (!hsOk) {
+        for (size_t i = 0; i < matchCount; ++i) matches[i].wipeSecrets();
+        skey::secureZero(hsSalts, sizeof(hsSalts));
+        hsShared.wipe();
+        return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      }
+    }
+    skey::secureZero(hsSalts, sizeof(hsSalts));
+    hsShared.wipe();
 
     bool ok = encodeAssertionResponse(
         resp, maxResp, outRespLen,
         rpIdHash,
-        isStatelessMatch ? statelessCred.ptr : matches[0].credId,
-        isStatelessMatch ? statelessCred.len : FIDO_RK_CRED_ID_LEN,
+        outCredId, outCredIdLen,
         matches[0].privKey,
         clientDataHash,
         flags, signCount,
         includeUser,
         matches[0].userId, matches[0].userIdLen,
         matches[0].userName, matches[0].userDisplayName,
-        matchCount);
+        matchCount,
+        (hsEncOutLen > 0) ? hsEncOut : nullptr, hsEncOutLen);
+    skey::secureZero(hsEncOut, sizeof(hsEncOut));
     matches[0].wipeSecrets();
 
     if (ok && matchCount > 1) {
@@ -1508,6 +1732,370 @@ private:
       clearPendingAssertions();
     }
     return ok;
+  }
+
+  // ------------------------------------------------------------
+  // 0x0A authenticatorCredentialManagement（CTAP2.1 §6.8）
+  // ------------------------------------------------------------
+  uint8_t verifyCredMgmtAuth(uint8_t subCmd, const uint8_t* rawParams, size_t rawParamsLen,
+                             uint64_t pinProto, const uint8_t* pinParam, size_t pinParamLen,
+                             uint32_t nowMs) {
+    if (!store_.hasPin()) return CTAP2_ERR_PIN_NOT_SET;
+    if (!pinParam) return CTAP2_ERR_PIN_REQUIRED;
+    if (!pinTokenValid_) return CTAP2_ERR_PIN_TOKEN_EXPIRED;
+    if (static_cast<int32_t>(pinTokenExpiryMs_ - nowMs) <= 0) {
+      clearPinToken();
+      return CTAP2_ERR_PIN_TOKEN_EXPIRED;
+    }
+    if (pinProto != pinTokenProto_) return CTAP2_ERR_PIN_AUTH_INVALID;
+    if ((pinTokenPerms_ & PERM_CM) == 0) return CTAP2_ERR_PIN_AUTH_INVALID;
+    if (pinTokenHasRp_ && subCmd != CM_CMD_ENUMERATE_CREDS_BEGIN) {
+      return CTAP2_ERR_PIN_AUTH_INVALID;
+    }
+    if (rawParamsLen > 511U) return CTAP2_ERR_REQUEST_TOO_LARGE;
+
+    uint8_t msg[512];
+    msg[0] = subCmd;
+    if (rawParamsLen > 0 && rawParams) {
+      memcpy(msg + 1, rawParams, rawParamsLen);
+    }
+    bool ok = verifyMac(pinTokenProto_, pinToken_, msg, 1 + rawParamsLen, pinParam, pinParamLen);
+    skey::secureZero(msg, 1 + rawParamsLen);
+    return ok ? CTAP2_OK : CTAP2_ERR_PIN_AUTH_INVALID;
+  }
+
+  static bool parseCredDescriptorMap(CborReader& r, Span& outId) {
+    size_t m = 0;
+    if (!r.readMapHeader(m)) return false;
+    bool isPk = false;
+    outId = Span{};
+    for (size_t i = 0; i < m; ++i) {
+      const char* k = nullptr; size_t kl = 0;
+      if (!r.readText(k, kl)) return false;
+      if (CborReader::textEquals(k, kl, "type")) {
+        const char* v = nullptr; size_t vl = 0;
+        if (!r.readText(v, vl)) return false;
+        isPk = CborReader::textEquals(v, vl, "public-key");
+      } else if (CborReader::textEquals(k, kl, "id")) {
+        if (!r.readBytes(outId.ptr, outId.len)) return false;
+      } else if (!r.skipValue()) {
+        return false;
+      }
+    }
+    return isPk && outId.ptr && outId.len > 0;
+  }
+
+  bool encodeCmCredential(const ResidentKeyRecord& rec, size_t totalCredentials,
+                          uint8_t* resp, size_t maxResp, size_t& outRespLen) {
+    uint8_t pubX[32] = {0}, pubY[32] = {0};
+    if (!crypto_.p256PublicFromPrivate(rec.privKey, pubX, pubY)) {
+      return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+    }
+
+    size_t mapFields = (totalCredentials > 0) ? 5U : 4U;
+    resp[0] = CTAP2_OK;
+    CborWriter w(resp + 1, maxResp - 1);
+    w.writeMapHeader(mapFields);
+
+    // 6: user (Canonical: "id" len 2 < "name" len 4 < "displayName" len 11)
+    bool hasName = (rec.userName[0] != '\0');
+    bool hasDisp = (rec.userDisplayName[0] != '\0');
+    size_t uFields = 1U + (hasName ? 1U : 0U) + (hasDisp ? 1U : 0U);
+    w.writeUint(6);
+    w.writeMapHeader(uFields);
+    w.writeText("id"); w.writeBytes(rec.userId, rec.userIdLen);
+    if (hasName) { w.writeText("name"); w.writeText(rec.userName); }
+    if (hasDisp) { w.writeText("displayName"); w.writeText(rec.userDisplayName); }
+
+    // 7: credentialID descriptor
+    w.writeUint(7);
+    w.writeMapHeader(2);
+    w.writeText("id");   w.writeBytes(rec.credId, FIDO_RK_CRED_ID_LEN);
+    w.writeText("type"); w.writeText("public-key");
+
+    // 8: publicKey (COSE ES256)
+    w.writeUint(8);
+    if (!writeCoseKeyP256(w, COSE_ALG_ES256, pubX, pubY)) {
+      return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+    }
+
+    // 9: totalCredentials (only on Begin)
+    if (totalCredentials > 0) {
+      w.writeUint(9);
+      w.writeUint(totalCredentials);
+    }
+
+    // 10: credProtect
+    w.writeUint(10);
+    w.writeUint((rec.credProtect >= 1 && rec.credProtect <= 3) ? rec.credProtect : 1U);
+
+    if (!w.ok()) return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+    outRespLen = 1 + w.length();
+    return true;
+  }
+
+  bool handleCredMgmt(const uint8_t* body, size_t bodyLen,
+                      uint8_t* resp, size_t maxResp, size_t& outRespLen,
+                      uint32_t nowMs) {
+    CborReader r(body, bodyLen);
+    size_t mLen = 0;
+    if (!r.readMapHeader(mLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+
+    uint64_t subCmd = 0;
+    bool hasSubCmd = false;
+    const uint8_t* rawParams = nullptr;
+    size_t rawParamsLen = 0;
+    uint64_t pinProto = 0;
+    const uint8_t* pinParam = nullptr;
+    size_t pinParamLen = 0;
+
+    for (size_t i = 0; i < mLen; ++i) {
+      uint64_t key = 0;
+      if (!r.readUint(key)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+      switch (key) {
+        case 1:
+          if (!r.readUint(subCmd)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+          hasSubCmd = true;
+          break;
+        case 2: {
+          size_t startOff = r.offset();
+          if (!r.skipValue()) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+          size_t endOff = r.offset();
+          rawParams = body + startOff;
+          rawParamsLen = endOff - startOff;
+          break;
+        }
+        case 3:
+          if (!r.readUint(pinProto)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+          break;
+        case 4:
+          if (!r.readBytes(pinParam, pinParamLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+          break;
+        default:
+          if (!r.skipValue()) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+          break;
+      }
+    }
+    if (r.hasMore() || !hasSubCmd) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+
+    // 續傳指令（不須重新驗證 MAC）
+    if (subCmd == CM_CMD_ENUMERATE_RPS_NEXT) {
+      if (cmRpIdx_ >= cmRpCount_) {
+        clearCredMgmtState();
+        return writeStatus(resp, outRespLen, CTAP2_ERR_NOT_ALLOWED);
+      }
+      ResidentKeyRecord rec;
+      bool got = store_.getResidentKeyAtSlot(cmRpSlots_[cmRpIdx_++], rec);
+      if (!got) {
+        clearCredMgmtState();
+        return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      }
+      rec.wipeSecrets();
+      resp[0] = CTAP2_OK;
+      CborWriter w(resp + 1, maxResp - 1);
+      w.writeMapHeader(2);
+      w.writeUint(3); w.writeMapHeader(1); w.writeText("id"); w.writeText(rec.rpId);
+      w.writeUint(4); w.writeBytes(rec.rpIdHash, 32);
+      if (!w.ok()) return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      outRespLen = 1 + w.length();
+      return true;
+    }
+
+    if (subCmd == CM_CMD_ENUMERATE_CREDS_NEXT) {
+      if (cmCredIdx_ >= cmCredCount_) {
+        clearCredMgmtState();
+        return writeStatus(resp, outRespLen, CTAP2_ERR_NOT_ALLOWED);
+      }
+      ResidentKeyRecord rec;
+      bool got = store_.getResidentKeyAtSlot(cmCredSlots_[cmCredIdx_++], rec);
+      if (!got) {
+        clearCredMgmtState();
+        return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      }
+      bool ok = encodeCmCredential(rec, 0, resp, maxResp, outRespLen);
+      rec.wipeSecrets();
+      return ok;
+    }
+
+    // 其餘 CM 指令皆須驗證 PERM_CM pinUvAuthParam
+    uint8_t authRc = verifyCredMgmtAuth(static_cast<uint8_t>(subCmd), rawParams, rawParamsLen,
+                                        pinProto, pinParam, pinParamLen, nowMs);
+    if (authRc != CTAP2_OK) return writeStatus(resp, outRespLen, authRc);
+
+    if (subCmd == CM_CMD_GET_CREDS_METADATA) {
+      size_t cur = store_.residentKeyCount();
+      size_t maxRk = store_.maxResidentKeys();
+      size_t rem = (maxRk > cur) ? (maxRk - cur) : 0;
+      resp[0] = CTAP2_OK;
+      CborWriter w(resp + 1, maxResp - 1);
+      w.writeMapHeader(2);
+      w.writeUint(1); w.writeUint(cur);
+      w.writeUint(2); w.writeUint(rem);
+      if (!w.ok()) return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      outRespLen = 1 + w.length();
+      return true;
+    }
+
+    if (subCmd == CM_CMD_ENUMERATE_RPS_BEGIN) {
+      cmRpCount_ = 0;
+      cmRpIdx_ = 0;
+      size_t maxRk = store_.maxResidentKeys();
+      if (maxRk > FIDO_MAX_CM_SLOTS) maxRk = FIDO_MAX_CM_SLOTS;
+
+      ResidentKeyRecord rec, prev;
+      for (size_t s = 0; s < maxRk; ++s) {
+        if (!store_.getResidentKeyAtSlot(s, rec)) continue;
+        rec.wipeSecrets();
+        bool dup = false;
+        for (size_t j = 0; j < cmRpCount_; ++j) {
+          if (store_.getResidentKeyAtSlot(cmRpSlots_[j], prev)) {
+            prev.wipeSecrets();
+            if (memcmp(prev.rpIdHash, rec.rpIdHash, 32) == 0) {
+              dup = true;
+              break;
+            }
+          }
+        }
+        if (!dup && cmRpCount_ < FIDO_MAX_CM_SLOTS) {
+          cmRpSlots_[cmRpCount_++] = static_cast<uint8_t>(s);
+        }
+      }
+      if (cmRpCount_ == 0) return writeStatus(resp, outRespLen, CTAP2_ERR_NO_CREDENTIALS);
+
+      if (!store_.getResidentKeyAtSlot(cmRpSlots_[0], rec)) {
+        clearCredMgmtState();
+        return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      }
+      rec.wipeSecrets();
+      cmRpIdx_ = 1;
+      resp[0] = CTAP2_OK;
+      CborWriter w(resp + 1, maxResp - 1);
+      w.writeMapHeader(3);
+      w.writeUint(3); w.writeMapHeader(1); w.writeText("id"); w.writeText(rec.rpId);
+      w.writeUint(4); w.writeBytes(rec.rpIdHash, 32);
+      w.writeUint(5); w.writeUint(cmRpCount_);
+      if (!w.ok()) return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      outRespLen = 1 + w.length();
+      return true;
+    }
+
+    if (subCmd == CM_CMD_ENUMERATE_CREDS_BEGIN) {
+      if (!rawParams || rawParamsLen == 0) return writeStatus(resp, outRespLen, CTAP2_ERR_MISSING_PARAMETER);
+      CborReader pr(rawParams, rawParamsLen);
+      size_t pm = 0;
+      if (!pr.readMapHeader(pm)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+      const uint8_t* rpHash = nullptr; size_t rpHashLen = 0;
+      for (size_t i = 0; i < pm; ++i) {
+        uint64_t pk = 0;
+        if (!pr.readUint(pk)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        if (pk == 1) {
+          if (!pr.readBytes(rpHash, rpHashLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        } else if (!pr.skipValue()) {
+          return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        }
+      }
+      if (!rpHash || rpHashLen != 32) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_PARAMETER);
+      if (pinTokenHasRp_ && !skey::ctEqual(pinTokenRpHash_, rpHash, 32)) {
+        return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_AUTH_INVALID);
+      }
+
+      cmCredCount_ = 0;
+      cmCredIdx_ = 0;
+      size_t maxRk = store_.maxResidentKeys();
+      if (maxRk > FIDO_MAX_CM_SLOTS) maxRk = FIDO_MAX_CM_SLOTS;
+      ResidentKeyRecord rec;
+      for (size_t s = 0; s < maxRk; ++s) {
+        if (!store_.getResidentKeyAtSlot(s, rec)) continue;
+        rec.wipeSecrets();
+        if (memcmp(rec.rpIdHash, rpHash, 32) == 0 && cmCredCount_ < FIDO_MAX_CM_SLOTS) {
+          cmCredSlots_[cmCredCount_++] = static_cast<uint8_t>(s);
+        }
+      }
+      if (cmCredCount_ == 0) return writeStatus(resp, outRespLen, CTAP2_ERR_NO_CREDENTIALS);
+      if (!store_.getResidentKeyAtSlot(cmCredSlots_[0], rec)) {
+        clearCredMgmtState();
+        return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      }
+      cmCredIdx_ = 1;
+      bool ok = encodeCmCredential(rec, cmCredCount_, resp, maxResp, outRespLen);
+      rec.wipeSecrets();
+      return ok;
+    }
+
+    if (subCmd == CM_CMD_DELETE_CREDENTIAL) {
+      if (!rawParams || rawParamsLen == 0) return writeStatus(resp, outRespLen, CTAP2_ERR_MISSING_PARAMETER);
+      CborReader pr(rawParams, rawParamsLen);
+      size_t pm = 0;
+      if (!pr.readMapHeader(pm)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+      Span credId;
+      for (size_t i = 0; i < pm; ++i) {
+        uint64_t pk = 0;
+        if (!pr.readUint(pk)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        if (pk == 2) {
+          if (!parseCredDescriptorMap(pr, credId)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        } else if (!pr.skipValue()) {
+          return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        }
+      }
+      if (!credId.ptr || credId.len != FIDO_RK_CRED_ID_LEN) {
+        return writeStatus(resp, outRespLen, CTAP2_ERR_NO_CREDENTIALS);
+      }
+      clearCredMgmtState();
+      return writeStatus(resp, outRespLen,
+                         store_.deleteResidentKeyByCredId(credId.ptr, credId.len)
+                             ? CTAP2_OK : CTAP2_ERR_NO_CREDENTIALS);
+    }
+
+    if (subCmd == CM_CMD_UPDATE_USER_INFO) {
+      if (!rawParams || rawParamsLen == 0) return writeStatus(resp, outRespLen, CTAP2_ERR_MISSING_PARAMETER);
+      CborReader pr(rawParams, rawParamsLen);
+      size_t pm = 0;
+      if (!pr.readMapHeader(pm)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+      Span credId;
+      const uint8_t* userId = nullptr; size_t userIdLen = 0;
+      const char* userName = nullptr;  size_t userNameLen = 0;
+      const char* userDisp = nullptr;  size_t userDispLen = 0;
+      bool hasUser = false;
+      for (size_t i = 0; i < pm; ++i) {
+        uint64_t pk = 0;
+        if (!pr.readUint(pk)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        if (pk == 2) {
+          if (!parseCredDescriptorMap(pr, credId)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        } else if (pk == 6) {
+          hasUser = true;
+          size_t um = 0;
+          if (!pr.readMapHeader(um)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+          for (size_t j = 0; j < um; ++j) {
+            const char* uk = nullptr; size_t ukl = 0;
+            if (!pr.readText(uk, ukl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+            if (CborReader::textEquals(uk, ukl, "id")) {
+              if (!pr.readBytes(userId, userIdLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+            } else if (CborReader::textEquals(uk, ukl, "name")) {
+              if (!pr.readText(userName, userNameLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+            } else if (CborReader::textEquals(uk, ukl, "displayName")) {
+              if (!pr.readText(userDisp, userDispLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+            } else if (!pr.skipValue()) {
+              return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+            }
+          }
+        } else if (!pr.skipValue()) {
+          return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        }
+      }
+      if (!credId.ptr || !hasUser || !userId || userIdLen == 0 || userIdLen > FIDO_MAX_USER_ID_LEN) {
+        return writeStatus(resp, outRespLen, CTAP2_ERR_MISSING_PARAMETER);
+      }
+      char nameBuf[65] = {0}, dispBuf[65] = {0};
+      copyTruncated(nameBuf, sizeof(nameBuf), userName, userNameLen);
+      copyTruncated(dispBuf, sizeof(dispBuf), userDisp, userDispLen);
+      return writeStatus(resp, outRespLen,
+                         store_.updateResidentKeyUser(credId.ptr, credId.len,
+                                                      userId, static_cast<uint8_t>(userIdLen),
+                                                      nameBuf, dispBuf)
+                             ? CTAP2_OK : CTAP2_ERR_NO_CREDENTIALS);
+    }
+
+    return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_COMMAND);
   }
 
   // ------------------------------------------------------------

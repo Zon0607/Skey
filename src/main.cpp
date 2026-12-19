@@ -1263,9 +1263,11 @@ struct ScopedFsLock {
 };
 
 struct FidoRkMeta {
-  char rpId[65];
-  char userName[65];
-  char userDisplayName[65];
+  uint8_t credId[32];
+  bool    hmacSecret;
+  char    rpId[65];
+  char    userName[65];
+  char    userDisplayName[65];
 };
 
 static skey::fido::MbedTlsFidoCrypto g_fidoCrypto(fillEspRandom);
@@ -1277,23 +1279,12 @@ public:
   static constexpr size_t RK_FILE_LEN  = 1 + 12 + RK_PT_LEN + 16; // 386
 
   bool getMasterSecret(uint8_t out[32]) override {
-    if (!out) return false;
-    Preferences prefs;
-    if (!prefs.begin("skey_fido", false)) return false;
-    size_t n = prefs.getBytes("msecret", out, 32);
-    if (n != 32) {
-      esp_fill_random(out, 32);
-      if (prefs.putBytes("msecret", out, 32) != 32) {
-        skey::secureZero(out, 32);
-        prefs.end();
-        return false;
-      }
-    }
-    prefs.end();
-    return true;
+    ScopedFsLock lock;
+    return getMasterSecretLocked(out);
   }
 
   bool nextSignCount(uint32_t& outCount) override {
+    ScopedFsLock lock;
     Preferences prefs;
     if (!prefs.begin("skey_fido", false)) return false;
     uint32_t next = prefs.getUInt("signcnt", 0) + 1U;
@@ -1306,16 +1297,13 @@ public:
   }
 
   skey::fido::BackupPolicy getBackupPolicy() const override {
-    Preferences prefs;
-    if (!prefs.begin("skey_fido", true)) return skey::fido::BackupPolicy::HARDWARE_BOUND;
-    uint8_t v = prefs.getUChar("bkpol", 0);
-    prefs.end();
-    return (v == 1) ? skey::fido::BackupPolicy::EXPORTABLE_SEED
-                    : skey::fido::BackupPolicy::HARDWARE_BOUND;
+    ScopedFsLock lock;
+    return getBackupPolicyLocked();
   }
 
   bool setBackupPolicy(skey::fido::BackupPolicy p) {
-    if (residentKeyCount() > 0) return false; // 僅空憑證庫允許切換備份語意
+    ScopedFsLock lock;
+    if (residentKeyCountLocked() > 0) return false; // 僅空憑證庫允許切換備份語意
     Preferences prefs;
     if (!prefs.begin("skey_fido", false)) return false;
     uint8_t val = static_cast<uint8_t>(p);
@@ -1324,7 +1312,17 @@ public:
     return ok;
   }
 
+  bool exportMasterSecretIfAllowed(uint8_t out[32]) {
+    if (!out) return false;
+    ScopedFsLock lock;
+    if (getBackupPolicyLocked() != skey::fido::BackupPolicy::EXPORTABLE_SEED) {
+      return false;
+    }
+    return getMasterSecretLocked(out);
+  }
+
   bool hasPin() const override {
+    ScopedFsLock lock;
     Preferences prefs;
     if (!prefs.begin("skey_fido", true)) return false;
     bool set = prefs.getBool("pinSet", false);
@@ -1334,6 +1332,7 @@ public:
 
   bool getPinHashRecord(uint8_t outHash[32]) const override {
     if (!outHash) return false;
+    ScopedFsLock lock;
     Preferences prefs;
     if (!prefs.begin("skey_fido", true)) return false;
     size_t n = prefs.getBool("pinSet", false) ? prefs.getBytes("pinHash", outHash, 32) : 0;
@@ -1343,6 +1342,7 @@ public:
 
   bool setPinHashRecord(const uint8_t hash[32], uint8_t retries) override {
     if (!hash) return false;
+    ScopedFsLock lock;
     Preferences prefs;
     if (!prefs.begin("skey_fido", false)) return false;
     bool ok = (prefs.putBytes("pinHash", hash, 32) == 32) &&
@@ -1353,6 +1353,7 @@ public:
   }
 
   uint8_t getPinRetries() const override {
+    ScopedFsLock lock;
     Preferences prefs;
     if (!prefs.begin("skey_fido", true)) return 0;
     uint8_t r = prefs.getUChar("pinRet", skey::fido::PIN_MAX_RETRIES);
@@ -1361,6 +1362,7 @@ public:
   }
 
   bool setPinRetries(uint8_t retries) override {
+    ScopedFsLock lock;
     Preferences prefs;
     if (!prefs.begin("skey_fido", false)) return false;
     bool ok = (prefs.putUChar("pinRet", retries) == 1U);
@@ -1370,22 +1372,16 @@ public:
 
   size_t residentKeyCount() const override {
     ScopedFsLock lock;
-    size_t cnt = 0;
-    char path[24];
-    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
-      slotPath(i, path, sizeof(path));
-      if (LittleFS.exists(path)) ++cnt;
-    }
-    return cnt;
+    return residentKeyCountLocked();
   }
 
   size_t maxResidentKeys() const override { return MAX_RK_SLOTS; }
 
   bool putResidentKey(const skey::fido::ResidentKeyRecord& rec) override {
-    uint8_t rkKey[32] = {0};
-    if (!deriveRkKey(rkKey)) return false;
-
     ScopedFsLock lock;
+    uint8_t rkKey[32] = {0};
+    if (!deriveRkKeyLocked(rkKey)) return false;
+
     if (!LittleFS.exists("/fido")) LittleFS.mkdir("/fido");
     if (!LittleFS.exists("/fido/rk")) LittleFS.mkdir("/fido/rk");
 
@@ -1426,10 +1422,10 @@ public:
                                const uint8_t* credId, size_t credIdLen,
                                skey::fido::ResidentKeyRecord& outRec) override {
     if (credIdLen != skey::fido::FIDO_RK_CRED_ID_LEN || !credId) return false;
-    uint8_t rkKey[32] = {0};
-    if (!deriveRkKey(rkKey)) return false;
-
     ScopedFsLock lock;
+    uint8_t rkKey[32] = {0};
+    if (!deriveRkKeyLocked(rkKey)) return false;
+
     skey::fido::ResidentKeyRecord tmp;
     char path[24];
     bool found = false;
@@ -1455,10 +1451,10 @@ public:
                               skey::fido::ResidentKeyRecord* outList,
                               size_t maxOut) override {
     if (!outList || maxOut == 0) return 0;
-    uint8_t rkKey[32] = {0};
-    if (!deriveRkKey(rkKey)) return 0;
-
     ScopedFsLock lock;
+    uint8_t rkKey[32] = {0};
+    if (!deriveRkKeyLocked(rkKey)) return 0;
+
     skey::fido::ResidentKeyRecord tmp;
     char path[24];
     size_t count = 0;
@@ -1476,12 +1472,108 @@ public:
     return count;
   }
 
+  bool getResidentKeyAtSlot(size_t slot, skey::fido::ResidentKeyRecord& outRec) override {
+    if (slot >= MAX_RK_SLOTS) return false;
+    ScopedFsLock lock;
+    uint8_t rkKey[32] = {0};
+    if (!deriveRkKeyLocked(rkKey)) return false;
+    bool ok = readSlotLocked(static_cast<uint8_t>(slot), rkKey, outRec);
+    skey::secureZero(rkKey, sizeof(rkKey));
+    return ok;
+  }
+
+  bool getResidentKeyByOrdinal(size_t ord, skey::fido::ResidentKeyRecord& outRec) {
+    ScopedFsLock lock;
+    uint8_t rkKey[32] = {0};
+    if (!deriveRkKeyLocked(rkKey)) return false;
+    char path[24];
+    size_t seen = 0;
+    skey::fido::ResidentKeyRecord tmp;
+    bool ok = false;
+    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+      slotPath(i, path, sizeof(path));
+      if (!LittleFS.exists(path)) continue;
+      if (readSlotLocked(static_cast<uint8_t>(i), rkKey, tmp)) {
+        if (seen == ord) {
+          outRec = tmp;
+          ok = true;
+          break;
+        }
+        tmp.wipeSecrets();
+        ++seen;
+      }
+    }
+    tmp.wipeSecrets();
+    skey::secureZero(rkKey, sizeof(rkKey));
+    return ok;
+  }
+
+  bool deleteResidentKeyByCredId(const uint8_t* credId, size_t credIdLen) override {
+    if (!credId || credIdLen != skey::fido::FIDO_RK_CRED_ID_LEN) return false;
+    ScopedFsLock lock;
+    uint8_t rkKey[32] = {0};
+    if (!deriveRkKeyLocked(rkKey)) return false;
+
+    skey::fido::ResidentKeyRecord tmp;
+    char path[24];
+    bool deleted = false;
+    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+      slotPath(i, path, sizeof(path));
+      if (!LittleFS.exists(path)) continue;
+      if (readSlotLocked(static_cast<uint8_t>(i), rkKey, tmp)) {
+        bool match = (memcmp(tmp.credId, credId, skey::fido::FIDO_RK_CRED_ID_LEN) == 0);
+        tmp.wipeSecrets();
+        if (match) {
+          deleted = LittleFS.remove(path);
+          break;
+        }
+      }
+    }
+    skey::secureZero(rkKey, sizeof(rkKey));
+    return deleted;
+  }
+
+  bool updateResidentKeyUser(const uint8_t* credId, size_t credIdLen,
+                             const uint8_t* userId, uint8_t userIdLen,
+                             const char* userName, const char* userDisp) override {
+    if (!credId || credIdLen != skey::fido::FIDO_RK_CRED_ID_LEN ||
+        !userId || userIdLen == 0 || userIdLen > 64) return false;
+    ScopedFsLock lock;
+    uint8_t rkKey[32] = {0};
+    if (!deriveRkKeyLocked(rkKey)) return false;
+
+    skey::fido::ResidentKeyRecord tmp;
+    char path[24];
+    bool updated = false;
+    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+      slotPath(i, path, sizeof(path));
+      if (!LittleFS.exists(path)) continue;
+      if (readSlotLocked(static_cast<uint8_t>(i), rkKey, tmp)) {
+        if (memcmp(tmp.credId, credId, skey::fido::FIDO_RK_CRED_ID_LEN) == 0) {
+          memset(tmp.userId, 0, sizeof(tmp.userId));
+          memcpy(tmp.userId, userId, userIdLen);
+          tmp.userIdLen = userIdLen;
+          memset(tmp.userName, 0, sizeof(tmp.userName));
+          if (userName) strncpy(tmp.userName, userName, sizeof(tmp.userName) - 1);
+          memset(tmp.userDisplayName, 0, sizeof(tmp.userDisplayName));
+          if (userDisp) strncpy(tmp.userDisplayName, userDisp, sizeof(tmp.userDisplayName) - 1);
+          updated = writeSlotLocked(static_cast<uint8_t>(i), rkKey, tmp);
+          tmp.wipeSecrets();
+          break;
+        }
+        tmp.wipeSecrets();
+      }
+    }
+    skey::secureZero(rkKey, sizeof(rkKey));
+    return updated;
+  }
+
   void listResidentKeyMeta(std::vector<FidoRkMeta>& outMeta) {
     outMeta.clear();
-    uint8_t rkKey[32] = {0};
-    if (!deriveRkKey(rkKey)) return;
-
     ScopedFsLock lock;
+    uint8_t rkKey[32] = {0};
+    if (!deriveRkKeyLocked(rkKey)) return;
+
     skey::fido::ResidentKeyRecord tmp;
     char path[24];
     for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
@@ -1489,6 +1581,8 @@ public:
       if (!LittleFS.exists(path)) continue;
       if (readSlotLocked(static_cast<uint8_t>(i), rkKey, tmp)) {
         FidoRkMeta m = {};
+        memcpy(m.credId, tmp.credId, 32);
+        m.hmacSecret = tmp.hmacSecret;
         strncpy(m.rpId, tmp.rpId, sizeof(m.rpId) - 1);
         strncpy(m.userName, tmp.userName, sizeof(m.userName) - 1);
         strncpy(m.userDisplayName, tmp.userDisplayName, sizeof(m.userDisplayName) - 1);
@@ -1499,16 +1593,83 @@ public:
     skey::secureZero(rkKey, sizeof(rkKey));
   }
 
-  bool resetAll() override {
-    {
-      ScopedFsLock lock;
-      char path[24];
-      for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
-        slotPath(i, path, sizeof(path));
-        if (LittleFS.exists(path)) LittleFS.remove(path);
-      }
-      if (LittleFS.exists("/fido/rk/tmp.enc")) LittleFS.remove("/fido/rk/tmp.enc");
+  bool stageRestoreFidoBegin() {
+    ScopedFsLock lock;
+    if (!LittleFS.exists("/fido")) LittleFS.mkdir("/fido");
+    if (!LittleFS.exists("/fido/rk_imp")) LittleFS.mkdir("/fido/rk_imp");
+    clearImportDirLocked();
+    return true;
+  }
+
+  bool stageRestoreRk(uint8_t slotIdx, const uint8_t seed[32],
+                      const skey::fido::ResidentKeyRecord& rec) {
+    if (slotIdx >= MAX_RK_SLOTS || !seed) return false;
+    ScopedFsLock lock;
+    uint8_t rkKey[32] = {0};
+    static const uint8_t kInfo[] = "SKeyFIDO-RK-v1";
+    if (!g_fidoCrypto.hkdfSha256(seed, 32, kInfo, sizeof(kInfo) - 1, rkKey, 32)) {
+      return false;
     }
+    if (!LittleFS.exists("/fido")) LittleFS.mkdir("/fido");
+    if (!LittleFS.exists("/fido/rk_imp")) LittleFS.mkdir("/fido/rk_imp");
+    char impPath[28];
+    impSlotPath(slotIdx, impPath, sizeof(impPath));
+    bool ok = writeSlotToPathLocked(impPath, "/fido/rk_imp/tmp.enc", slotIdx, rkKey, rec);
+    skey::secureZero(rkKey, sizeof(rkKey));
+    return ok;
+  }
+
+  bool commitRestoreFido(const uint8_t seed[32], size_t stagedCount) {
+    if (!seed || stagedCount > MAX_RK_SLOTS) return false;
+    ScopedFsLock lock;
+    if (!LittleFS.exists("/fido")) LittleFS.mkdir("/fido");
+    if (!LittleFS.exists("/fido/rk")) LittleFS.mkdir("/fido/rk");
+
+    Preferences prefs;
+    if (!prefs.begin("skey_fido", false)) return false;
+    bool prefOk = prefs.clear() &&
+                  (prefs.putBytes("msecret", seed, 32) == 32) &&
+                  (prefs.putUChar("bkpol", 1U) == 1U) &&
+                  (prefs.putUInt("signcnt", 0U) == sizeof(uint32_t));
+    prefs.end();
+    if (!prefOk) {
+      clearImportDirLocked();
+      return false;
+    }
+
+    char path[24], impPath[28];
+    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+      slotPath(i, path, sizeof(path));
+      if (LittleFS.exists(path)) LittleFS.remove(path);
+    }
+    if (LittleFS.exists("/fido/rk/tmp.enc")) LittleFS.remove("/fido/rk/tmp.enc");
+
+    bool ok = true;
+    for (size_t i = 0; i < stagedCount; ++i) {
+      impSlotPath(i, impPath, sizeof(impPath));
+      slotPath(i, path, sizeof(path));
+      if (!LittleFS.exists(impPath) || !LittleFS.rename(impPath, path)) {
+        ok = false;
+      }
+    }
+    clearImportDirLocked();
+    return ok;
+  }
+
+  void abortRestoreFido() {
+    ScopedFsLock lock;
+    clearImportDirLocked();
+  }
+
+  bool resetAll() override {
+    ScopedFsLock lock;
+    char path[24];
+    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+      slotPath(i, path, sizeof(path));
+      if (LittleFS.exists(path)) LittleFS.remove(path);
+    }
+    if (LittleFS.exists("/fido/rk/tmp.enc")) LittleFS.remove("/fido/rk/tmp.enc");
+    clearImportDirLocked();
     Preferences prefs;
     if (!prefs.begin("skey_fido", false)) return false;
     bool cleared = prefs.clear();
@@ -1527,9 +1688,58 @@ private:
     snprintf(buf, bufLen, "/fido/rk/%02u.enc", static_cast<unsigned>(slot));
   }
 
-  bool deriveRkKey(uint8_t outKey[32]) {
+  static void impSlotPath(size_t slot, char* buf, size_t bufLen) {
+    snprintf(buf, bufLen, "/fido/rk_imp/%02u.enc", static_cast<unsigned>(slot));
+  }
+
+  void clearImportDirLocked() {
+    char impPath[28];
+    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+      impSlotPath(i, impPath, sizeof(impPath));
+      if (LittleFS.exists(impPath)) LittleFS.remove(impPath);
+    }
+    if (LittleFS.exists("/fido/rk_imp/tmp.enc")) LittleFS.remove("/fido/rk_imp/tmp.enc");
+  }
+
+  bool getMasterSecretLocked(uint8_t out[32]) {
+    if (!out) return false;
+    Preferences prefs;
+    if (!prefs.begin("skey_fido", false)) return false;
+    size_t n = prefs.getBytes("msecret", out, 32);
+    if (n != 32) {
+      esp_fill_random(out, 32);
+      if (prefs.putBytes("msecret", out, 32) != 32) {
+        skey::secureZero(out, 32);
+        prefs.end();
+        return false;
+      }
+    }
+    prefs.end();
+    return true;
+  }
+
+  skey::fido::BackupPolicy getBackupPolicyLocked() const {
+    Preferences prefs;
+    if (!prefs.begin("skey_fido", true)) return skey::fido::BackupPolicy::HARDWARE_BOUND;
+    uint8_t v = prefs.getUChar("bkpol", 0);
+    prefs.end();
+    return (v == 1) ? skey::fido::BackupPolicy::EXPORTABLE_SEED
+                    : skey::fido::BackupPolicy::HARDWARE_BOUND;
+  }
+
+  size_t residentKeyCountLocked() const {
+    size_t cnt = 0;
+    char path[24];
+    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+      slotPath(i, path, sizeof(path));
+      if (LittleFS.exists(path)) ++cnt;
+    }
+    return cnt;
+  }
+
+  bool deriveRkKeyLocked(uint8_t outKey[32]) {
     uint8_t master[32] = {0};
-    bool ok = getMasterSecret(master);
+    bool ok = getMasterSecretLocked(master);
     if (ok) {
       static const uint8_t kInfo[] = "SKeyFIDO-RK-v1";
       ok = g_fidoCrypto.hkdfSha256(master, sizeof(master), kInfo, sizeof(kInfo) - 1, outKey, 32);
@@ -1538,8 +1748,9 @@ private:
     return ok;
   }
 
-  bool writeSlotLocked(uint8_t slot, const uint8_t rkKey[32],
-                       const skey::fido::ResidentKeyRecord& rec) {
+  bool writeSlotToPathLocked(const char* finalPath, const char* tmpPath,
+                             uint8_t slot, const uint8_t rkKey[32],
+                             const skey::fido::ResidentKeyRecord& rec) {
     uint8_t pt[RK_PT_LEN] = {0};
     size_t off = 0;
     memcpy(pt + off, rec.rpIdHash, 32); off += 32;
@@ -1547,7 +1758,7 @@ private:
     memcpy(pt + off, rec.privKey, 32);  off += 32;
     memcpy(pt + off, rec.userId, 64);   off += 64;
     pt[off++] = rec.userIdLen;
-    pt[off++] = rec.credProtect;
+    pt[off++] = static_cast<uint8_t>((rec.credProtect & 0x07U) | (rec.hmacSecret ? 0x80U : 0x00U));
     memcpy(pt + off, rec.rpId, 65);            off += 65;
     memcpy(pt + off, rec.userName, 65);        off += 65;
     memcpy(pt + off, rec.userDisplayName, 65); off += 65;
@@ -1563,9 +1774,6 @@ private:
     skey::secureZero(pt, sizeof(pt));
     if (!ok) return false;
 
-    const char* tmpPath = "/fido/rk/tmp.enc";
-    char finalPath[24];
-    slotPath(slot, finalPath, sizeof(finalPath));
     if (LittleFS.exists(tmpPath)) LittleFS.remove(tmpPath);
     File f = LittleFS.open(tmpPath, "w");
     if (!f) {
@@ -1586,6 +1794,13 @@ private:
       return false;
     }
     return true;
+  }
+
+  bool writeSlotLocked(uint8_t slot, const uint8_t rkKey[32],
+                       const skey::fido::ResidentKeyRecord& rec) {
+    char finalPath[24];
+    slotPath(slot, finalPath, sizeof(finalPath));
+    return writeSlotToPathLocked(finalPath, "/fido/rk/tmp.enc", slot, rkKey, rec);
   }
 
   bool readSlotLocked(uint8_t slot, const uint8_t rkKey[32],
@@ -1615,7 +1830,10 @@ private:
     memcpy(outRec.privKey, pt + off, 32);  off += 32;
     memcpy(outRec.userId, pt + off, 64);   off += 64;
     outRec.userIdLen   = pt[off++];
-    outRec.credProtect = pt[off++];
+    uint8_t cpByte     = pt[off++];
+    outRec.credProtect = cpByte & 0x07U;
+    if (outRec.credProtect < 1 || outRec.credProtect > 3) outRec.credProtect = 1;
+    outRec.hmacSecret  = (cpByte & 0x80U) != 0;
     memcpy(outRec.rpId, pt + off, 65);            off += 65;
     memcpy(outRec.userName, pt + off, 65);        off += 65;
     memcpy(outRec.userDisplayName, pt + off, 65); off += 65;

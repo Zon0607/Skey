@@ -98,6 +98,41 @@ struct MockStore : IFidoStore {
     }
     return n;
   }
+  bool getResidentKeyAtSlot(size_t slot, ResidentKeyRecord& outRec) override {
+    if (slot >= rks.size()) return false;
+    outRec = rks[slot];
+    return true;
+  }
+  bool deleteResidentKeyByCredId(const uint8_t* credId, size_t credIdLen) override {
+    if (!credId || credIdLen != FIDO_RK_CRED_ID_LEN) return false;
+    for (auto it = rks.begin(); it != rks.end(); ++it) {
+      if (memcmp(it->credId, credId, FIDO_RK_CRED_ID_LEN) == 0) {
+        rks.erase(it);
+        return true;
+      }
+    }
+    return false;
+  }
+  bool updateResidentKeyUser(const uint8_t* credId, size_t credIdLen,
+                             const uint8_t* userId, uint8_t userIdLen,
+                             const char* userName, const char* userDisp) override {
+    if (!credId || credIdLen != FIDO_RK_CRED_ID_LEN || !userId || userIdLen == 0 || userIdLen > 64) {
+      return false;
+    }
+    for (auto& rk : rks) {
+      if (memcmp(rk.credId, credId, FIDO_RK_CRED_ID_LEN) == 0) {
+        memset(rk.userId, 0, sizeof(rk.userId));
+        memcpy(rk.userId, userId, userIdLen);
+        rk.userIdLen = userIdLen;
+        memset(rk.userName, 0, sizeof(rk.userName));
+        if (userName) strncpy(rk.userName, userName, sizeof(rk.userName) - 1);
+        memset(rk.userDisplayName, 0, sizeof(rk.userDisplayName));
+        if (userDisp) strncpy(rk.userDisplayName, userDisp, sizeof(rk.userDisplayName) - 1);
+        return true;
+      }
+    }
+    return false;
+  }
   bool resetAll() override {
     for (size_t i = 0; i < 32; ++i) secret[i] ^= 0x5A;
     counter = 0;
@@ -329,12 +364,13 @@ static std::vector<uint8_t> buildMakeCredReq(const char* rpId,
                                              uint8_t pinProto = 2,
                                              uint8_t credProtect = 0,
                                              int64_t alg = -7,
-                                             bool includeOptionsUp = false) {
+                                             bool includeOptionsUp = false,
+                                             bool extHmacSecret = false) {
   uint8_t buf[640];
   CborWriter w(buf, sizeof(buf));
   size_t fields = 4;
   if (excludeCredId) fields++;
-  if (credProtect > 0) fields++;
+  if (credProtect > 0 || extHmacSecret) fields++;
   if (rk || includeOptionsUp) fields++;
   if (pinParam) fields += 2;
 
@@ -355,9 +391,11 @@ static std::vector<uint8_t> buildMakeCredReq(const char* rpId,
     w.writeText("id"); w.writeBytes(excludeCredId, excludeLen);
     w.writeText("type"); w.writeText("public-key");
   }
-  if (credProtect > 0) {
-    w.writeUint(6); w.writeMapHeader(1);
-    w.writeText("credProtect"); w.writeUint(credProtect);
+  if (credProtect > 0 || extHmacSecret) {
+    size_t ec = (credProtect > 0 ? 1U : 0U) + (extHmacSecret ? 1U : 0U);
+    w.writeUint(6); w.writeMapHeader(ec);
+    if (credProtect > 0) { w.writeText("credProtect"); w.writeUint(credProtect); }
+    if (extHmacSecret)   { w.writeText("hmac-secret"); w.writeBool(true); }
   }
   if (rk || includeOptionsUp) {
     w.writeUint(7); w.writeMapHeader(1);
@@ -606,7 +644,7 @@ static void testCtap2M2AndM3(bool dumpVectors) {
                                  nullptr, 0, &mcPinParam, 2, 2);
   assert(engine.handleCbor(1, rk1Req.data(), rk1Req.size(), resp, sizeof(resp), respLen, 1200));
   assert(resp[0] == CTAP2_OK && store.rks.size() == 1);
-  extractCredIdFromMakeResp(resp, respLen, 0x45); // UP|UV|AT
+  extractCredIdFromMakeResp(resp, respLen, 0xC5); // UP|UV|AT|ED (credProtect)
 
   // Duplicate (rpIdHash, userId1) overwrites existing RK (still count == 1, replaces keypair)
   assert(engine.handleCbor(1, rk1Req.data(), rk1Req.size(), resp, sizeof(resp), respLen, 1210));
@@ -661,15 +699,269 @@ static void testCtap2M2AndM3(bool dumpVectors) {
   }
 }
 
+static std::vector<uint8_t> buildGetAssertionHmacReq(const char* rpId,
+                                                    const uint8_t cdh[32],
+                                                    const uint8_t* credId, size_t credLen,
+                                                    HostPinSession& hs,
+                                                    MbedTlsFidoCrypto& crypto,
+                                                    const uint8_t* salts, size_t saltLen,
+                                                    bool corruptAuth = false,
+                                                    const std::vector<uint8_t>* pinParam = nullptr,
+                                                    uint8_t pinProto = 2) {
+  auto saltEnc = hs.enc(crypto, salts, saltLen);
+  auto saltAuth = hs.mac(crypto, hs.hmacKey, saltEnc.data(), saltEnc.size());
+  if (corruptAuth) saltAuth[0] ^= 0xFF;
+
+  uint8_t buf[768];
+  CborWriter w(buf, sizeof(buf));
+  size_t fields = pinParam ? 6 : 4;
+  w.writeMapHeader(fields);
+  w.writeUint(1); w.writeText(rpId);
+  w.writeUint(2); w.writeBytes(cdh, 32);
+  w.writeUint(3); w.writeArrayHeader(1);
+    w.writeMapHeader(2);
+    w.writeText("id"); w.writeBytes(credId, credLen);
+    w.writeText("type"); w.writeText("public-key");
+  w.writeUint(4); w.writeMapHeader(1);
+    w.writeText("hmac-secret"); w.writeMapHeader(4);
+    w.writeUint(1); hs.writeHostCoseKey(w);
+    w.writeUint(2); w.writeBytes(saltEnc.data(), saltEnc.size());
+    w.writeUint(3); w.writeBytes(saltAuth.data(), saltAuth.size());
+    w.writeUint(4); w.writeUint(hs.proto);
+  if (pinParam) {
+    w.writeUint(6); w.writeBytes(pinParam->data(), pinParam->size());
+    w.writeUint(7); w.writeUint(pinProto);
+  }
+  assert(w.ok());
+  std::vector<uint8_t> out = {CTAP2_CMD_GET_ASSERTION};
+  out.insert(out.end(), buf, buf + w.length());
+  return out;
+}
+
+static std::vector<uint8_t> extractHmacSecretFromGaResp(const uint8_t* resp, size_t respLen,
+                                                        uint8_t expectedFlags = 0x85) {
+  assert(respLen > 1 && resp[0] == CTAP2_OK);
+  CborReader r(resp + 1, respLen - 1);
+  size_t m = 0; assert(r.readMapHeader(m));
+  for (size_t i = 0; i < m; ++i) {
+    uint64_t k = 0; assert(r.readUint(k));
+    if (k == 2) {
+      const uint8_t* ad = nullptr; size_t adLen = 0;
+      assert(r.readBytes(ad, adLen) && adLen > 37);
+      assert(ad[32] == expectedFlags);
+      CborReader er(ad + 37, adLen - 37);
+      size_t em = 0; assert(er.readMapHeader(em) && em == 1);
+      const char* ek = nullptr; size_t ekl = 0;
+      assert(er.readText(ek, ekl) && CborReader::textEquals(ek, ekl, "hmac-secret"));
+      const uint8_t* out = nullptr; size_t outLen = 0;
+      assert(er.readBytes(out, outLen));
+      return std::vector<uint8_t>(out, out + outLen);
+    } else {
+      assert(r.skipValue());
+    }
+  }
+  assert(false && "Missing hmac-secret in authData");
+  return {};
+}
+
+static std::vector<uint8_t> buildCredMgmtReq(uint8_t subCmd,
+                                             const std::vector<uint8_t>& rawParams,
+                                             HostPinSession& pin,
+                                             MbedTlsFidoCrypto& crypto,
+                                             bool withAuth = true) {
+  uint8_t buf[512];
+  CborWriter w(buf, sizeof(buf));
+  size_t fields = withAuth ? (rawParams.empty() ? 3 : 4) : 1;
+  w.writeMapHeader(fields);
+  w.writeUint(1); w.writeUint(subCmd);
+  if (!rawParams.empty()) {
+    w.writeUint(2); w.writeRaw(rawParams.data(), rawParams.size());
+  }
+  if (withAuth) {
+    std::vector<uint8_t> macIn = {subCmd};
+    macIn.insert(macIn.end(), rawParams.begin(), rawParams.end());
+    auto auth = pin.mac(crypto, pin.token, macIn.data(), macIn.size());
+    w.writeUint(3); w.writeUint(pin.proto);
+    w.writeUint(4); w.writeBytes(auth.data(), auth.size());
+  }
+  assert(w.ok());
+  std::vector<uint8_t> out = {CTAP2_CMD_CRED_MGMT};
+  out.insert(out.end(), buf, buf + w.length());
+  return out;
+}
+
+static void testCtap2M4(bool dumpVectors) {
+  g_rngState = 0x51C0FFEEUL;
+  MbedTlsFidoCrypto crypto(testRandom);
+  MockStore store;
+  MockPrompt prompt;
+  Ctap2Engine engine(crypto, store, prompt);
+
+  uint8_t resp[2048];
+  size_t respLen = 0;
+
+  HostPinSession pin;
+  pin.negotiate(crypto, engine, 2);
+  assert(pin.setPin(crypto, engine, "246810") == CTAP2_OK);
+  assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_GA, nullptr, 1000) == CTAP2_OK);
+
+  const uint8_t regCdh[32] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                              0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
+                              0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                              0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F};
+  const uint8_t gaCdh[32]  = {0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+                              0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F,
+                              0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+                              0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF};
+  const uint8_t u1[4] = {1, 2, 3, 4}, u2[4] = {5, 6, 7, 8}, u3[4] = {9, 10, 11, 12};
+
+  // 1. Register 3 RKs across 2 RPs; rk1 has credProtect=2 & hmac-secret=true
+  auto mcPin = pin.mac(crypto, pin.token, regCdh, 32);
+  auto r1 = buildMakeCredReq("webauthn.io", regCdh, u1, 4, "alice@webauthn.io", true,
+                             nullptr, 0, &mcPin, 2, 2, -7, false, true);
+  assert(engine.handleCbor(1, r1.data(), r1.size(), resp, sizeof(resp), respLen, 1100));
+  auto cred1 = extractCredIdFromMakeResp(resp, respLen, 0xC5);
+  if (dumpVectors) printHex("HS_MAKE_CRED_RESP", resp, respLen);
+
+  auto r2 = buildMakeCredReq("webauthn.io", regCdh, u2, 4, "bob@webauthn.io", true,
+                             nullptr, 0, &mcPin, 2, 1, -7, false, false);
+  assert(engine.handleCbor(1, r2.data(), r2.size(), resp, sizeof(resp), respLen, 1110));
+  auto cred2 = extractCredIdFromMakeResp(resp, respLen, 0xC5);
+
+  auto r3 = buildMakeCredReq("github.com", regCdh, u3, 4, "dev@github.com", true,
+                             nullptr, 0, &mcPin, 2, 1, -7, false, false);
+  assert(engine.handleCbor(1, r3.data(), r3.size(), resp, sizeof(resp), respLen, 1120));
+  (void)extractCredIdFromMakeResp(resp, respLen, 0xC5);
+  assert(store.rks.size() == 3);
+
+  // 2. hmac-secret Protocol 2 (64B two-salt), deterministic & UV separation, bad saltAuth
+  uint8_t salts[64];
+  for (size_t i = 0; i < sizeof(salts); ++i) salts[i] = static_cast<uint8_t>(i + 1);
+  HostPinSession hs2; hs2.negotiate(crypto, engine, 2);
+  auto gaPin = pin.mac(crypto, pin.token, gaCdh, 32);
+
+  auto badHs = buildGetAssertionHmacReq("webauthn.io", gaCdh, cred1.data(), cred1.size(),
+                                        hs2, crypto, salts, 64, true, &gaPin, 2);
+  assert(engine.handleCbor(1, badHs.data(), badHs.size(), resp, sizeof(resp), respLen, 1200));
+  assert(resp[0] == CTAP2_ERR_PIN_AUTH_INVALID);
+
+  auto gaHs1 = buildGetAssertionHmacReq("webauthn.io", gaCdh, cred1.data(), cred1.size(),
+                                        hs2, crypto, salts, 64, false, &gaPin, 2);
+  assert(engine.handleCbor(1, gaHs1.data(), gaHs1.size(), resp, sizeof(resp), respLen, 1210));
+  auto enc1 = extractHmacSecretFromGaResp(resp, respLen, 0x85);
+  auto dec1 = hs2.dec(crypto, enc1.data(), enc1.size());
+  assert(dec1.size() == 64);
+  if (dumpVectors) printHex("HS_GET_ASSERT_RESP", resp, respLen);
+
+  // Repeat with Protocol 1 and 32B single-salt -> first 32B matches dec1[0..31] when UV=true
+  HostPinSession hs1; hs1.negotiate(crypto, engine, 1);
+  auto gaHsP1 = buildGetAssertionHmacReq("webauthn.io", gaCdh, cred1.data(), cred1.size(),
+                                         hs1, crypto, salts, 32, false, &gaPin, 2);
+  assert(engine.handleCbor(1, gaHsP1.data(), gaHsP1.size(), resp, sizeof(resp), respLen, 1220));
+  auto encP1 = extractHmacSecretFromGaResp(resp, respLen, 0x85);
+  auto decP1 = hs1.dec(crypto, encP1.data(), encP1.size());
+  assert(decP1.size() == 32 && memcmp(decP1.data(), dec1.data(), 32) == 0);
+
+  // Same salt with UV=false -> must produce a different secret
+  auto gaHsNoUv = buildGetAssertionHmacReq("webauthn.io", gaCdh, cred1.data(), cred1.size(),
+                                           hs2, crypto, salts, 32, false, nullptr, 2);
+  assert(engine.handleCbor(1, gaHsNoUv.data(), gaHsNoUv.size(), resp, sizeof(resp), respLen, 1230));
+  auto encNoUv = extractHmacSecretFromGaResp(resp, respLen, 0x81);
+  auto decNoUv = hs2.dec(crypto, encNoUv.data(), encNoUv.size());
+  assert(decNoUv.size() == 32 && memcmp(decNoUv.data(), dec1.data(), 32) != 0);
+
+  // 3. CredentialManagement (0x0A) — token WITHOUT PERM_CM rejected
+  auto cmDenied = buildCredMgmtReq(CM_CMD_GET_CREDS_METADATA, {}, pin, crypto);
+  assert(engine.handleCbor(1, cmDenied.data(), cmDenied.size(), resp, sizeof(resp), respLen, 1300));
+  assert(resp[0] == CTAP2_ERR_PIN_AUTH_INVALID);
+
+  // Acquire PERM_CM token
+  assert(pin.getToken(crypto, engine, "246810", PERM_CM, nullptr, 1310) == CTAP2_OK);
+
+  // getCredsMetadata -> existing=3, remaining=5
+  auto cmMeta = buildCredMgmtReq(CM_CMD_GET_CREDS_METADATA, {}, pin, crypto);
+  assert(engine.handleCbor(1, cmMeta.data(), cmMeta.size(), resp, sizeof(resp), respLen, 1320));
+  assert(resp[0] == CTAP2_OK);
+  {
+    CborReader r(resp + 1, respLen - 1);
+    size_t m = 0; assert(r.readMapHeader(m) && m == 2);
+    uint64_t k, v;
+    assert(r.readUint(k) && k == 1 && r.readUint(v) && v == 3);
+    assert(r.readUint(k) && k == 2 && r.readUint(v) && v == 5);
+  }
+
+  // enumerateRPsBegin + Next -> 2 unique RPs
+  auto cmRpBeg = buildCredMgmtReq(CM_CMD_ENUMERATE_RPS_BEGIN, {}, pin, crypto);
+  assert(engine.handleCbor(1, cmRpBeg.data(), cmRpBeg.size(), resp, sizeof(resp), respLen, 1330));
+  assert(resp[0] == CTAP2_OK);
+  auto cmRpNext = buildCredMgmtReq(CM_CMD_ENUMERATE_RPS_NEXT, {}, pin, crypto, false);
+  assert(engine.handleCbor(1, cmRpNext.data(), cmRpNext.size(), resp, sizeof(resp), respLen, 1340));
+  assert(resp[0] == CTAP2_OK);
+  assert(engine.handleCbor(1, cmRpNext.data(), cmRpNext.size(), resp, sizeof(resp), respLen, 1350));
+  assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
+
+  // enumerateCredentialsBegin + Next for webauthn.io -> 2 creds
+  uint8_t rpHash[32] = {0};
+  assert(crypto.sha256(reinterpret_cast<const uint8_t*>("webauthn.io"), 11, rpHash));
+  uint8_t pBuf[64];
+  CborWriter pw(pBuf, sizeof(pBuf));
+  pw.writeMapHeader(1); pw.writeUint(1); pw.writeBytes(rpHash, 32);
+  auto cmCredBeg = buildCredMgmtReq(CM_CMD_ENUMERATE_CREDS_BEGIN,
+                                    std::vector<uint8_t>(pBuf, pBuf + pw.length()), pin, crypto);
+  assert(engine.handleCbor(1, cmCredBeg.data(), cmCredBeg.size(), resp, sizeof(resp), respLen, 1360));
+  assert(resp[0] == CTAP2_OK);
+  auto cmCredNext = buildCredMgmtReq(CM_CMD_ENUMERATE_CREDS_NEXT, {}, pin, crypto, false);
+  assert(engine.handleCbor(1, cmCredNext.data(), cmCredNext.size(), resp, sizeof(resp), respLen, 1370));
+  assert(resp[0] == CTAP2_OK);
+  assert(engine.handleCbor(1, cmCredNext.data(), cmCredNext.size(), resp, sizeof(resp), respLen, 1380));
+  assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
+
+  // updateUserInformation on cred2
+  uint8_t uBuf[160];
+  CborWriter uw(uBuf, sizeof(uBuf));
+  uw.writeMapHeader(2);
+  uw.writeUint(2); uw.writeMapHeader(2);
+    uw.writeText("id"); uw.writeBytes(cred2.data(), cred2.size());
+    uw.writeText("type"); uw.writeText("public-key");
+  uw.writeUint(6); uw.writeMapHeader(3);
+    uw.writeText("id"); uw.writeBytes(u2, sizeof(u2));
+    uw.writeText("name"); uw.writeText("bob2@webauthn.io");
+    uw.writeText("displayName"); uw.writeText("Bob Updated");
+  auto cmUpd = buildCredMgmtReq(CM_CMD_UPDATE_USER_INFO,
+                                std::vector<uint8_t>(uBuf, uBuf + uw.length()), pin, crypto);
+  assert(engine.handleCbor(1, cmUpd.data(), cmUpd.size(), resp, sizeof(resp), respLen, 1390));
+  assert(resp[0] == CTAP2_OK && strcmp(store.rks[1].userDisplayName, "Bob Updated") == 0);
+
+  // deleteCredential on cred2 -> count becomes 2, second delete -> NO_CREDENTIALS
+  uint8_t dBuf[64];
+  CborWriter dw(dBuf, sizeof(dBuf));
+  dw.writeMapHeader(1);
+  dw.writeUint(2); dw.writeMapHeader(2);
+    dw.writeText("id"); dw.writeBytes(cred2.data(), cred2.size());
+    dw.writeText("type"); dw.writeText("public-key");
+  std::vector<uint8_t> delParams(dBuf, dBuf + dw.length());
+  auto cmDel = buildCredMgmtReq(CM_CMD_DELETE_CREDENTIAL, delParams, pin, crypto);
+  assert(engine.handleCbor(1, cmDel.data(), cmDel.size(), resp, sizeof(resp), respLen, 1400));
+  assert(resp[0] == CTAP2_OK && store.rks.size() == 2);
+  assert(engine.handleCbor(1, cmDel.data(), cmDel.size(), resp, sizeof(resp), respLen, 1410));
+  assert(resp[0] == CTAP2_ERR_NO_CREDENTIALS);
+
+  if (!dumpVectors) {
+    printf("[PASS] CTAP2.1 M4 (hmac-secret v1/v2 32B/64B & UV separation, CredentialManagement 0x0A)\n");
+  }
+}
+
 int main(int argc, char** argv) {
   bool dumpVectors = (argc > 1 && strcmp(argv[1], "--dump-vectors") == 0);
   if (dumpVectors) {
     testCtap2M2AndM3(true);
+    testCtap2M4(true);
     return 0;
   }
   testCborCodec();
   testCrypto();
   testCtap2M2AndM3(false);
+  testCtap2M4(false);
   printf("ALL FIDO CTAP2 UNIT TESTS PASSED!\n");
   return 0;
 }
