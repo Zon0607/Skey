@@ -1,0 +1,19 @@
+#ifndef SKEY_WEBUSB_H
+#define SKEY_WEBUSB_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+// 在 USB.begin() 之前呼叫，註冊 WebUSB Vendor 介面（修正 WinUSB bFirstInterface）
+bool skeyWebUsbInit(uint8_t expectedItfNum);
+
+// 目前 WebUSB Vendor 介面是否已完成主機 USB 列舉
+bool skeyWebUsbIsMounted();
+
+// 非阻塞讀取一行 NDJSON（遇到 '\n' 回傳 true 並填入 null-terminated 字串）
+bool skeyWebUsbPollLine(char* outBuf, size_t maxLen);
+
+// 以 <=64B 分塊寫出 NDJSON 回應（結尾自動補 '\n'，附逾時保護避免卡死 loop）
+bool skeyWebUsbSendLine(const char* jsonStr, size_t len);
+
+#endif // SKEY_WEBUSB_H

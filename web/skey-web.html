@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SKey Pro v3.0 — WebUSB Console</title>
+<style>
+:root{
+  --bg:#0b0f17;--surface:#131a26;--surface2:#192233;--border:#232f45;
+  --accent:#38bdf8;--accent-dim:#0c4a6e;--ok:#22c55e;--warn:#f59e0b;
+  --danger:#f43f5e;--text:#e5edf7;--muted:#8b9bb4;--radius:14px;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;padding:18px;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  background:radial-gradient(circle at top,#132038 0%,var(--bg) 52%);
+  color:var(--text);min-height:100vh;
+}
+.app{max-width:860px;margin:0 auto}
+header{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  padding:14px 18px;background:rgba(19,26,38,.86);backdrop-filter:blur(12px);
+  border:1px solid var(--border);border-radius:var(--radius);margin-bottom:16px;
+}
+.brand{display:flex;align-items:center;gap:10px}
+.logo{
+  width:38px;height:38px;border-radius:10px;display:grid;place-items:center;font-weight:800;
+  background:linear-gradient(135deg,#0ea5e9,#22c55e);color:#06131f;font-size:18px;
+}
+.brand h1{margin:0;font-size:18px;letter-spacing:.3px}
+.brand .sub{font-size:12px;color:var(--muted)}
+.status-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pill{
+  padding:5px 10px;border-radius:999px;font-size:12px;font-weight:600;
+  border:1px solid var(--border);background:var(--surface2);color:var(--muted);
+}
+.pill.ok{color:#86efac;border-color:#166534;background:rgba(34,197,94,.12)}
+.pill.warn{color:#fde68a;border-color:#92400e;background:rgba(245,158,11,.12)}
+button{
+  border:none;border-radius:10px;padding:9px 14px;font-size:13px;font-weight:600;
+  cursor:pointer;transition:transform .08s,opacity .15s,background .15s;color:var(--text);
+  background:var(--surface2);border:1px solid var(--border);
+}
+button:hover{filter:brightness(1.12)}
+button:active{transform:scale(.97)}
+button:disabled{opacity:.5;cursor:not-allowed}
+.btn-accent{background:var(--accent);color:#062032;border-color:transparent}
+.btn-ok{background:var(--ok);color:#042410;border-color:transparent}
+.btn-danger{background:var(--danger);color:#fff;border-color:transparent}
+.btn-sm{padding:6px 10px;font-size:12px;border-radius:8px}
+.card{
+  background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
+  padding:16px;margin-bottom:14px;
+}
+.hero{text-align:center;padding:44px 20px}
+.hero h2{margin:0 0 8px;font-size:22px}
+.hero p{color:var(--muted);margin:0 0 22px;font-size:14px;line-height:1.6}
+.tabs{display:flex;gap:8px;margin-bottom:14px}
+.tab{
+  padding:9px 16px;border-radius:10px;font-size:13px;font-weight:600;
+  background:transparent;border:1px solid transparent;color:var(--muted);
+}
+.tab.active{background:var(--surface);border-color:var(--border);color:var(--accent)}
+.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+input,select{
+  width:100%;padding:10px 12px;border-radius:10px;background:#0e1420;
+  border:1px solid var(--border);color:var(--text);font-size:14px;outline:none;
+}
+input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(56,189,248,.16)}
+.toolbar input{flex:1;min-width:180px}
+.acc-list{display:grid;gap:10px}
+.acc-item{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  background:var(--surface2);border:1px solid var(--border);border-radius:12px;padding:12px 14px;
+}
+.acc-meta{min-width:160px;flex:1}
+.acc-title{font-weight:700;font-size:15px;display:flex;align-items:center;gap:8px}
+.acc-user{font-size:12px;color:var(--muted);margin-top:2px;word-break:break-all}
+.tag{font-size:10px;padding:2px 6px;border-radius:6px;background:rgba(56,189,248,.15);color:var(--accent)}
+.acc-actions{display:flex;gap:6px;flex-wrap:wrap}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:14px}
+.metric{background:var(--surface2);border:1px solid var(--border);border-radius:12px;padding:12px 14px}
+.metric .k{font-size:12px;color:var(--muted)}
+.metric .v{font-size:20px;font-weight:800;margin-top:4px;color:var(--accent)}
+.pin-display{
+  text-align:center;font-size:28px;letter-spacing:12px;color:var(--accent);
+  font-family:ui-monospace,monospace;padding:10px;margin:8px 0 12px;
+  background:#0e1420;border:1px solid var(--border);border-radius:12px;
+}
+.pin-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;max-width:270px;margin:0 auto 12px}
+.pin-btn{height:56px;font-size:22px;font-weight:800;color:var(--accent);border-color:rgba(56,189,248,.45)}
+.field{margin-bottom:12px}
+.field label{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted);margin-bottom:5px}
+.rev-box{
+  display:none;padding:9px 11px;margin:6px 0;background:#090d14;border:1px dashed var(--accent);
+  border-radius:8px;font-family:ui-monospace,monospace;font-size:13px;word-break:break-all;
+}
+.chk{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);margin-top:4px}
+.chk input{width:auto}
+.row{display:flex;gap:8px;align-items:center}
+.modal-bg{
+  position:fixed;inset:0;background:rgba(4,7,12,.72);backdrop-filter:blur(4px);
+  display:none;align-items:center;justify-content:center;padding:16px;z-index:40;
+}
+.modal-bg.open{display:flex}
+.modal{
+  width:100%;max-width:440px;background:var(--surface);border:1px solid var(--border);
+  border-radius:16px;padding:20px;box-shadow:0 24px 60px rgba(0,0,0,.55);max-height:92vh;overflow:auto;
+}
+.modal h3{margin:0 0 12px;font-size:18px}
+.err{color:#fda4af;font-size:13px;min-height:18px;margin-top:6px;text-align:center}
+.toast{
+  position:fixed;bottom:20px;left:50%;transform:translateX(-50%) translateY(20px);
+  background:#172235;border:1px solid var(--border);color:var(--text);
+  padding:10px 18px;border-radius:999px;font-size:13px;font-weight:600;
+  box-shadow:0 10px 30px rgba(0,0,0,.45);opacity:0;pointer-events:none;
+  transition:opacity .2s,transform .2s;z-index:60;
+}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.toast.ok{border-color:#166534;color:#86efac}
+.toast.err{border-color:#9f1239;color:#fda4af}
+.hidden{display:none!important}
+.bar{height:8px;background:#0e1420;border-radius:999px;overflow:hidden;margin-top:8px;border:1px solid var(--border)}
+.bar>i{display:block;height:100%;background:linear-gradient(90deg,var(--accent),var(--ok));width:0%}
+@media(max-width:560px){body{padding:10px}.acc-actions{width:100%;justify-content:flex-end}}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <div class="logo">SK</div>
+      <div>
+        <h1>SKey Pro v3.0</h1>
+        <div class="sub">WebUSB Local Console · Zero-Driver</div>
+      </div>
+    </div>
+    <div class="status-bar">
+      <span id="connPill" class="pill">未連線</span>
+      <span id="clockPill" class="pill hidden">--:--:--</span>
+      <button id="btnSync" class="btn-sm hidden" onclick="syncTime(true)">校時</button>
+      <button id="btnLogout" class="btn-sm btn-danger hidden" onclick="logout()">中斷</button>
+    </div>
+  </header>
+
+  <section id="viewConnect" class="card hero">
+    <h2>透過 USB 直接管理你的 SKey Pro</h2>
+    <p>無須開啟 Wi-Fi、無須安裝驅動。支援 Chrome / Edge（Windows、macOS、Linux、Android）。<br>連線後請輸入裝置 4 碼 PIN（1 / 2 / 3 / A / B / C）即可解鎖管理。</p>
+    <button class="btn-accent" style="padding:12px 26px;font-size:15px" onclick="connectUsb()">連接 SKey USB</button>
+    <div class="err" id="connErr"></div>
+  </section>
+
+  <section id="viewPin" class="card hidden" style="max-width:380px;margin:24px auto">
+    <h2 style="text-align:center;margin:0 0 4px">解鎖裝置</h2>
+    <p style="text-align:center;color:var(--muted);font-size:12px;margin:0 0 10px">可直接按鍵盤 1/2/3/A/B/C、Backspace、Enter</p>
+    <div class="pin-display" id="pinDisp">_ _ _ _</div>
+    <div class="pin-grid">
+      <button class="pin-btn" onclick="pinAdd('1')">1</button>
+      <button class="pin-btn" onclick="pinAdd('2')">2</button>
+      <button class="pin-btn" onclick="pinAdd('3')">3</button>
+      <button class="pin-btn" onclick="pinAdd('A')">A</button>
+      <button class="pin-btn" onclick="pinAdd('B')">B</button>
+      <button class="pin-btn" onclick="pinAdd('C')">C</button>
+    </div>
+    <div class="row" style="justify-content:center">
+      <button onclick="pinDel()" style="min-width:90px">DEL</button>
+      <button class="btn-ok" onclick="submitPin()" style="min-width:110px">解鎖</button>
+    </div>
+    <div class="err" id="pinErr"></div>
+  </section>
+
+  <section id="viewMain" class="hidden">
+    <div class="tabs">
+      <button id="tabAcc" class="tab active" onclick="switchTab('acc')">帳號與 TOTP <span id="accBadge"></span></button>
+      <button id="tabFido" class="tab" onclick="switchTab('fido')">FIDO2 Passkeys <span id="fidoBadge"></span></button>
+    </div>
+
+    <div id="panelAcc" class="card">
+      <div class="toolbar">
+        <input id="searchBox" placeholder="即時搜尋帳號名稱或使用者名稱..." oninput="renderAccounts()">
+        <button class="btn-ok" onclick="openAddModal()">+ 新增帳號</button>
+      </div>
+      <div id="accList" class="acc-list"></div>
+      <div id="accEmpty" class="sub hidden" style="text-align:center;padding:26px">尚無符合條件的帳號</div>
+    </div>
+
+    <div id="panelFido" class="card hidden">
+      <div class="metrics">
+        <div class="metric"><div class="k">ClientPIN 狀態</div><div class="v" id="fidoPinState">—</div></div>
+        <div class="metric"><div class="k">剩餘 PIN 重試</div><div class="v" id="fidoPinRetries">—</div></div>
+        <div class="metric"><div class="k">備份模式</div><div class="v" id="fidoPolicy" style="font-size:16px">—</div></div>
+        <div class="metric">
+          <div class="k">Passkey 容量</div>
+          <div class="v" id="fidoCap">0 / 64</div>
+          <div class="bar"><i id="fidoBar"></i></div>
+        </div>
+      </div>
+      <div id="fidoList" class="acc-list"></div>
+      <div id="fidoEmpty" class="sub" style="text-align:center;padding:20px">尚未註冊任何 Discoverable Passkey</div>
+    </div>
+  </section>
+</div>
+
+<!-- Add / Edit Modal -->
+<div id="modalBg" class="modal-bg" onclick="if(event.target===this)closeModal()">
+  <div class="modal">
+    <h3 id="modalTitle">新增帳號</h3>
+    <input type="hidden" id="mId">
+    <div class="field">
+      <label>標籤名稱（1–32 字元）</label>
+      <input id="mLabel" maxlength="32" placeholder="例如 GitHub / Google">
+    </div>
+    <div class="field">
+      <label>
+        <span>TOTP 密鑰（Base32，選填）</span>
+        <button id="mBtnRevSc" type="button" class="btn-sm hidden" onclick="revealField('sc')">顯示</button>
+      </label>
+      <div id="mRevSc" class="rev-box"></div>
+      <input id="mTotp" maxlength="208" placeholder="留空表示保留原設定或不使用">
+      <label id="mClearScRow" class="chk hidden"><input type="checkbox" id="mClearSc"> 清除既有 TOTP 密鑰</label>
+    </div>
+    <div class="field">
+      <label>帳號 / Username（ASCII，選填）</label>
+      <input id="mUser" maxlength="64" placeholder="user@example.com">
+    </div>
+    <div class="field">
+      <label>
+        <span>密碼（ASCII，選填）</span>
+        <span class="row" style="gap:4px">
+          <button type="button" class="btn-sm" onclick="genPassword()">隨機產生</button>
+          <button id="mBtnRevPw" type="button" class="btn-sm hidden" onclick="revealField('pw')">顯示</button>
+        </span>
+      </label>
+      <div id="mRevPw" class="rev-box"></div>
+      <input id="mPass" type="password" maxlength="64" placeholder="留空表示保留原密碼或不使用">
+      <label id="mClearPwRow" class="chk hidden"><input type="checkbox" id="mClearPw"> 清除既有密碼</label>
+    </div>
+    <div class="row" style="justify-content:flex-end;margin-top:16px">
+      <button onclick="closeModal()">取消</button>
+      <button class="btn-ok" onclick="saveAccount()">儲存</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let device = null, itfNum = -1, epIn = -1, epOut = -1;
+let sessionToken = '', pinArr = [], accounts = [], fidoData = null;
+let readLoopActive = false, pendingResolvers = [], rxBuf = '';
+let devUtc = 0, devTz = 0, clockTimer = null, revTimers = {};
+const td = new TextDecoder(), te = new TextEncoder();
+
+function toast(msg, type=''){
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.className = 'toast show ' + type;
+  clearTimeout(el._t); el._t = setTimeout(()=>{ el.className = 'toast'; }, 2400);
+}
+function pad2(n){ return n < 10 ? '0' + n : '' + n; }
+function fmtTz(m){ const s = m < 0 ? '-' : '+'; const a = Math.abs(m); return `UTC${s}${Math.floor(a/60)}:${pad2(a%60)}`; }
+function startClock(){
+  clearInterval(clockTimer);
+  const pill = document.getElementById('clockPill');
+  pill.classList.remove('hidden');
+  const tick = ()=>{
+    if(!devUtc) return;
+    devUtc++;
+    const d = new Date((devUtc + devTz * 60) * 1000);
+    pill.textContent = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())} ${fmtTz(devTz)}`;
+  };
+  tick();
+  clockTimer = setInterval(tick, 1000);
+}
+
+function showView(id){
+  ['viewConnect','viewPin','viewMain'].forEach(v => document.getElementById(v).classList.toggle('hidden', v !== id));
+}
+function switchTab(t){
+  document.getElementById('tabAcc').classList.toggle('active', t === 'acc');
+  document.getElementById('tabFido').classList.toggle('active', t === 'fido');
+  document.getElementById('panelAcc').classList.toggle('hidden', t !== 'acc');
+  document.getElementById('panelFido').classList.toggle('hidden', t !== 'fido');
+  if(t === 'fido') loadFido();
+}
+
+async function connectUsb(){
+  document.getElementById('connErr').textContent = '';
+  if(!navigator.usb){
+    document.getElementById('connErr').textContent = '此瀏覽器不支援 WebUSB，請使用 Chrome 或 Edge。';
+    return;
+  }
+  try{
+    device = await navigator.usb.requestDevice({ filters: [{ classCode: 0xFF }] });
+    await device.open();
+    if(!device.configuration) await device.selectConfiguration(1);
+    itfNum = -1; epIn = -1; epOut = -1;
+    for(const itf of device.configuration.interfaces){
+      const alt = itf.alternates[0];
+      if(alt && alt.interfaceClass === 0xFF){
+        itfNum = itf.interfaceNumber;
+        for(const ep of alt.endpoints){
+          if(ep.direction === 'in') epIn = ep.endpointNumber;
+          if(ep.direction === 'out') epOut = ep.endpointNumber;
+        }
+        break;
+      }
+    }
+    if(itfNum < 0 || epIn < 0 || epOut < 0) throw new Error('找不到 SKey WebUSB Vendor 介面');
+    await device.claimInterface(itfNum);
+    document.getElementById('connPill').textContent = device.productName || '已連線';
+    document.getElementById('connPill').className = 'pill ok';
+    document.getElementById('btnLogout').classList.remove('hidden');
+    rxBuf = '';
+    readLoopActive = true;
+    startReadLoop();
+    const info = await rpc({ cmd: 'info' });
+    if(info.locked){
+      document.getElementById('pinErr').textContent = info.perm ? '裝置已永久鎖定，請於裝置端使用 Recovery Code。' : `PIN 鎖定中，請等待 ${info.retryAfter || 60} 秒。`;
+    }
+    pinArr = []; updPin();
+    showView('viewPin');
+  }catch(e){
+    document.getElementById('connErr').textContent = e.message || '連線失敗';
+  }
+}
+
+async function startReadLoop(){
+  while(readLoopActive && device && device.opened){
+    try{
+      const res = await device.transferIn(epIn, 64);
+      if(res.data && res.data.byteLength > 0){
+        rxBuf += td.decode(res.data, { stream: true });
+        let idx;
+        while((idx = rxBuf.indexOf('\n')) >= 0){
+          const line = rxBuf.slice(0, idx).trim();
+          rxBuf = rxBuf.slice(idx + 1);
+          if(!line) continue;
+          const resolver = pendingResolvers.shift();
+          if(resolver){
+            try{ resolver.resolve(JSON.parse(line)); }
+            catch(err){ resolver.reject(err); }
+          }
+        }
+      }
+    }catch(e){
+      if(readLoopActive) toast('USB 連線已中斷', 'err');
+      readLoopActive = false;
+      break;
+    }
+  }
+}
+
+async function rpc(payload){
+  if(!device || !device.opened) throw new Error('USB 未連線');
+  if(sessionToken && !payload.tok) payload.tok = sessionToken;
+  const bytes = te.encode(JSON.stringify(payload) + '\n');
+  let timer = 0, entry = null;
+  const p = new Promise((resolve, reject)=>{
+    entry = {
+      resolve: v => { clearTimeout(timer); resolve(v); },
+      reject: e => { clearTimeout(timer); reject(e); }
+    };
+    timer = setTimeout(()=>{
+      const i = pendingResolvers.indexOf(entry);
+      if(i >= 0) pendingResolvers.splice(i, 1);
+      reject(new Error('裝置回應逾時'));
+    }, 5000);
+    pendingResolvers.push(entry);
+  });
+  try{
+    for(let off = 0; off < bytes.length; off += 64){
+      await device.transferOut(epOut, bytes.slice(off, off + 64));
+    }
+  }catch(e){
+    clearTimeout(timer);
+    const i = pendingResolvers.indexOf(entry);
+    if(i >= 0) pendingResolvers.splice(i, 1);
+    throw e;
+  }
+  return p;
+}
+
+function pinAdd(c){ if(pinArr.length < 4){ pinArr.push(c); updPin(); } }
+function pinDel(){ if(pinArr.length > 0){ pinArr.pop(); updPin(); } }
+function updPin(){
+  let d = '';
+  for(let i = 0; i < 4; i++){
+    if(i < pinArr.length - 1) d += '* ';
+    else if(i === pinArr.length - 1) d += pinArr[i] + ' ';
+    else d += '_ ';
+  }
+  document.getElementById('pinDisp').textContent = d.trim();
+}
+document.addEventListener('keydown', e=>{
+  if(document.getElementById('viewPin').classList.contains('hidden')) return;
+  const k = e.key.toUpperCase();
+  if(['1','2','3','A','B','C'].includes(k)) pinAdd(k);
+  else if(e.key === 'Backspace') pinDel();
+  else if(e.key === 'Enter') submitPin();
+});
+
+async function submitPin(){
+  const err = document.getElementById('pinErr');
+  err.textContent = '';
+  if(pinArr.length !== 4){ err.textContent = '請輸入 4 碼 PIN'; return; }
+  try{
+    const res = await rpc({ cmd: 'auth', pin: pinArr.join('') });
+    pinArr = []; updPin();
+    if(res.ok){
+      sessionToken = res.tok;
+      devUtc = res.utc || 0;
+      devTz = res.tz || 0;
+      document.getElementById('btnSync').classList.remove('hidden');
+      startClock();
+      showView('viewMain');
+      toast('已解鎖', 'ok');
+      await loadAccounts();
+      await loadFido();
+      const now = Math.floor(Date.now() / 1000);
+      if(!res.synced || !devUtc || Math.abs(now - devUtc) > 2){
+        await syncTime(false);
+      }
+    }else if(res.perm){
+      err.textContent = '裝置已永久鎖定，請於裝置端使用 Recovery Code。';
+    }else if(res.locked){
+      err.textContent = `錯誤次數過多，已鎖定 ${res.retryAfter || 60} 秒。`;
+    }else{
+      err.textContent = `PIN 錯誤（剩餘 ${res.remain} 次機會）`;
+    }
+  }catch(e){ err.textContent = e.message; }
+}
+
+async function syncTime(manual){
+  const now = new Date();
+  const utc = Math.floor(now.getTime() / 1000);
+  const tz = -now.getTimezoneOffset();
+  try{
+    const r = await rpc({ cmd: 'set_time', t: utc, tz });
+    if(r.ok){
+      devUtc = utc; devTz = tz; startClock();
+      if(manual) toast('時間已同步', 'ok');
+    }else if(manual) toast('校時失敗', 'err');
+  }catch(e){ if(manual) toast(e.message, 'err'); }
+}
+
+async function loadAccounts(){
+  const r = await rpc({ cmd: 'list' });
+  if(!r.ok){ if(r.err === 'auth') return logout(); toast('讀取帳號失敗', 'err'); return; }
+  accounts = r.accounts || [];
+  document.getElementById('accBadge').textContent = `(${accounts.length}/50)`;
+  renderAccounts();
+}
+
+function renderAccounts(){
+  const q = document.getElementById('searchBox').value.trim().toLowerCase();
+  const list = document.getElementById('accList');
+  list.innerHTML = '';
+  const filtered = accounts.filter(a => !q || a.lb.toLowerCase().includes(q) || (a.un || '').toLowerCase().includes(q));
+  document.getElementById('accEmpty').classList.toggle('hidden', filtered.length > 0);
+  filtered.forEach(a=>{
+    const idx = accounts.findIndex(x=>x.id===a.id);
+    const el = document.createElement('div');
+    el.className = 'acc-item';
+    const meta = document.createElement('div'); meta.className = 'acc-meta';
+    const title = document.createElement('div'); title.className = 'acc-title';
+    title.appendChild(document.createTextNode(a.lb));
+    if(a.hasTotp){ const t = document.createElement('span'); t.className = 'tag'; t.textContent = 'TOTP'; title.appendChild(t); }
+    if(a.hasPw){ const t = document.createElement('span'); t.className = 'tag'; t.textContent = 'PW'; title.appendChild(t); }
+    const user = document.createElement('div'); user.className = 'acc-user'; user.textContent = a.un || '(未設定帳號)';
+    meta.append(title, user);
+    const acts = document.createElement('div'); acts.className = 'acc-actions';
+    const bEdit = document.createElement('button'); bEdit.className = 'btn-sm btn-accent'; bEdit.textContent = '編輯';
+    bEdit.onclick = ()=>openEditModal(a);
+    acts.appendChild(bEdit);
+    if(idx > 0){
+      const bUp = document.createElement('button'); bUp.className = 'btn-sm'; bUp.textContent = '↑';
+      bUp.onclick = ()=>moveAcc(a.id, 'up'); acts.appendChild(bUp);
+    }
+    if(idx < accounts.length - 1){
+      const bDn = document.createElement('button'); bDn.className = 'btn-sm'; bDn.textContent = '↓';
+      bDn.onclick = ()=>moveAcc(a.id, 'dn'); acts.appendChild(bDn);
+    }
+    const bDel = document.createElement('button'); bDel.className = 'btn-sm btn-danger'; bDel.textContent = '刪除';
+    bDel.onclick = ()=>delAcc(a); acts.appendChild(bDel);
+    el.append(meta, acts);
+    list.appendChild(el);
+  });
+}
+
+async function moveAcc(id, dir){
+  const r = await rpc({ cmd: 'move', id, dir });
+  if(r.ok){ await loadAccounts(); toast('已更新順序', 'ok'); }
+  else toast('排序失敗', 'err');
+}
+
+async function delAcc(a){
+  if(!confirm(`確定要刪除「${a.lb}」嗎？`)) return;
+  const r = await rpc({ cmd: 'del', id: a.id });
+  if(r.ok){ await loadAccounts(); toast('已刪除', 'ok'); }
+  else toast('刪除失敗', 'err');
+}
+
+async function loadFido(){
+  const r = await rpc({ cmd: 'fido_info' });
+  if(!r.ok) return;
+  fidoData = r;
+  document.getElementById('fidoPinState').textContent = r.pinSet ? '已設定' : '未設定';
+  document.getElementById('fidoPinRetries').textContent = `${r.retries} / 8`;
+  document.getElementById('fidoPolicy').textContent = r.policy === 1 ? 'Exportable Seed' : 'Hardware-Bound';
+  document.getElementById('fidoCap').textContent = `${r.rkCount} / ${r.rkMax}`;
+  document.getElementById('fidoBadge').textContent = `(${r.rkCount})`;
+  document.getElementById('fidoBar').style.width = `${Math.min(100, Math.round(r.rkCount * 100 / Math.max(1, r.rkMax)))}%`;
+  const list = document.getElementById('fidoList'); list.innerHTML = '';
+  const rks = r.rks || [];
+  document.getElementById('fidoEmpty').classList.toggle('hidden', rks.length > 0);
+  rks.forEach(k=>{
+    const el = document.createElement('div'); el.className = 'acc-item';
+    const meta = document.createElement('div'); meta.className = 'acc-meta';
+    const t = document.createElement('div'); t.className = 'acc-title'; t.textContent = k.rpId;
+    const u = document.createElement('div'); u.className = 'acc-user'; u.textContent = k.disp || k.user || '(no user label)';
+    meta.append(t, u); el.appendChild(meta); list.appendChild(el);
+  });
+}
+
+function hideReveal(f){
+  if(revTimers[f]){ clearInterval(revTimers[f]); revTimers[f] = 0; }
+  const box = document.getElementById(f === 'sc' ? 'mRevSc' : 'mRevPw');
+  const btn = document.getElementById(f === 'sc' ? 'mBtnRevSc' : 'mBtnRevPw');
+  box.style.display = 'none'; box.textContent = '';
+  btn.textContent = '顯示';
+}
+function closeModal(){ hideReveal('sc'); hideReveal('pw'); document.getElementById('modalBg').classList.remove('open'); }
+function openAddModal(){
+  hideReveal('sc'); hideReveal('pw');
+  document.getElementById('modalTitle').textContent = '新增帳號';
+  document.getElementById('mId').value = '';
+  document.getElementById('mLabel').value = '';
+  document.getElementById('mTotp').value = '';
+  document.getElementById('mUser').value = '';
+  document.getElementById('mPass').value = '';
+  document.getElementById('mPass').type = 'password';
+  document.getElementById('mClearSc').checked = false;
+  document.getElementById('mClearPw').checked = false;
+  ['mBtnRevSc','mClearScRow','mBtnRevPw','mClearPwRow'].forEach(i=>document.getElementById(i).classList.add('hidden'));
+  document.getElementById('modalBg').classList.add('open');
+}
+function openEditModal(a){
+  hideReveal('sc'); hideReveal('pw');
+  document.getElementById('modalTitle').textContent = '編輯帳號';
+  document.getElementById('mId').value = String(a.id);
+  document.getElementById('mLabel').value = a.lb;
+  document.getElementById('mTotp').value = '';
+  document.getElementById('mUser').value = a.un || '';
+  document.getElementById('mPass').value = '';
+  document.getElementById('mPass').type = 'password';
+  document.getElementById('mClearSc').checked = false;
+  document.getElementById('mClearPw').checked = false;
+  document.getElementById('mBtnRevSc').classList.toggle('hidden', !a.hasTotp);
+  document.getElementById('mClearScRow').classList.toggle('hidden', !a.hasTotp);
+  document.getElementById('mBtnRevPw').classList.toggle('hidden', !a.hasPw);
+  document.getElementById('mClearPwRow').classList.toggle('hidden', !a.hasPw);
+  document.getElementById('modalBg').classList.add('open');
+}
+async function revealField(f){
+  const box = document.getElementById(f === 'sc' ? 'mRevSc' : 'mRevPw');
+  const btn = document.getElementById(f === 'sc' ? 'mBtnRevSc' : 'mBtnRevPw');
+  if(box.style.display === 'block'){ hideReveal(f); return; }
+  const id = Number(document.getElementById('mId').value);
+  btn.disabled = true;
+  try{
+    const r = await rpc({ cmd: 'reveal', id, f });
+    if(!r.ok){ toast('讀取失敗', 'err'); return; }
+    box.innerHTML = '';
+    const span = document.createElement('span'); span.textContent = r.val;
+    const cp = document.createElement('button'); cp.className = 'btn-sm'; cp.style.marginLeft = '8px'; cp.textContent = '複製';
+    cp.onclick = ()=>{ navigator.clipboard.writeText(r.val); toast('已複製到剪貼簿', 'ok'); };
+    box.append(span, cp);
+    box.style.display = 'block';
+    let rem = 15; btn.textContent = `隱藏 (${rem}s)`;
+    revTimers[f] = setInterval(()=>{
+      rem--;
+      if(rem <= 0) hideReveal(f);
+      else btn.textContent = `隱藏 (${rem}s)`;
+    }, 1000);
+  }finally{ btn.disabled = false; }
+}
+function genPassword(){
+  const chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_';
+  const arr = new Uint32Array(16); crypto.getRandomValues(arr);
+  const pw = Array.from(arr, v => chars[v % chars.length]).join('');
+  const el = document.getElementById('mPass'); el.type = 'text'; el.value = pw;
+  toast('已產生 16 碼高強度密碼', 'ok');
+}
+async function saveAccount(){
+  const idStr = document.getElementById('mId').value;
+  const payload = {
+    cmd: idStr ? 'update' : 'add',
+    l: document.getElementById('mLabel').value.trim(),
+    s: document.getElementById('mTotp').value,
+    u: document.getElementById('mUser').value,
+    p: document.getElementById('mPass').value,
+  };
+  if(idStr){
+    payload.id = Number(idStr);
+    if(document.getElementById('mClearSc').checked) payload.clear_s = 1;
+    if(document.getElementById('mClearPw').checked) payload.clear_p = 1;
+  }
+  const r = await rpc(payload);
+  if(r.ok){ closeModal(); await loadAccounts(); toast(idStr ? '已更新帳號' : '已新增帳號', 'ok'); }
+  else toast('儲存失敗：' + (r.err || 'unknown'), 'err');
+}
+async function logout(){
+  try{ if(device && device.opened && sessionToken) await rpc({ cmd: 'logout' }); }catch(_){}
+  readLoopActive = false; sessionToken = ''; clearInterval(clockTimer);
+  while(pendingResolvers.length) pendingResolvers.shift().reject(new Error('已中斷連線'));
+  try{ if(device && device.opened) await device.close(); }catch(_){}
+  device = null;
+  document.getElementById('connPill').textContent = '未連線';
+  document.getElementById('connPill').className = 'pill';
+  ['btnSync','btnLogout','clockPill'].forEach(i=>document.getElementById(i).classList.add('hidden'));
+  showView('viewConnect');
+}
+window.addEventListener('pagehide', ()=>{ hideReveal('sc'); hideReveal('pw'); });
+</script>
+</body>
+</html>

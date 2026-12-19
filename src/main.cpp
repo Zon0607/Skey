@@ -47,6 +47,7 @@
 #include "fido/cbor.h"
 #include "fido/fido_crypto.h"
 #include "fido/ctap2.h"
+#include "skey_webusb.h"
 
 // ============================================================
 // 系統常數
@@ -1056,6 +1057,7 @@ void feedback(int ms, uint32_t color) {
 
 static volatile uint8_t hostHidLeds = 0;
 static volatile bool numLockProbeFailed = false;
+static volatile bool webUsbResetPending = false;
 
 static void usbHidEventCallback(void* arg, esp_event_base_t event_base,
                                 int32_t event_id, void* event_data) {
@@ -1065,6 +1067,9 @@ static void usbHidEventCallback(void* arg, esp_event_base_t event_base,
         event_id == ARDUINO_USB_STOPPED_EVENT) {
       hostHidLeds = 0;
       numLockProbeFailed = false;
+      if (event_id == ARDUINO_USB_STOPPED_EVENT) {
+        webUsbResetPending = true;
+      }
     }
   } else if (event_base == ARDUINO_USB_HID_KEYBOARD_EVENTS) {
     if (event_id == ARDUINO_USB_HID_KEYBOARD_LED_EVENT && event_data) {
@@ -2266,39 +2271,67 @@ bool parseAccountIdArg(int& outIdx) {
 }
 
 String htmlHead(const char* title) {
-  return String("<!DOCTYPE html><html><head>"
+  return String("<!DOCTYPE html><html lang='zh-Hant'><head>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
     "<meta charset='utf-8'><title>") + escHtml(String(title)) + "</title>"
     "<style>"
-    ":root{--bg:#0f0f13;--card:#1a1a22;--border:#2a2a36;--accent:#00e5ff;"
-    "--danger:#ff4444;--ok:#00cc66;--text:#e0e0e0;--sub:#888;}"
-    "body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);"
-    "padding:16px;max-width:500px;margin:auto;}"
-    "h2{color:var(--accent);margin:0 0 4px;}"
+    ":root{--bg:#0b0f17;--card:#131a26;--card2:#192233;--border:#232f45;--accent:#38bdf8;"
+    "--danger:#f43f5e;--ok:#22c55e;--text:#e5edf7;--sub:#8b9bb4;}"
+    "*{box-sizing:border-box;}"
+    "body{font-family:system-ui,-apple-system,sans-serif;background:radial-gradient(circle at top,#132038 0%,var(--bg) 55%);"
+    "color:var(--text);padding:14px;max-width:560px;margin:auto;min-height:100vh;}"
+    "h2{color:var(--accent);margin:0;font-size:20px;letter-spacing:.2px;}"
+    "h3{margin:0 0 8px;font-size:15px;color:var(--text);}"
     "hr{border:none;border-top:1px solid var(--border);margin:14px 0;}"
-    ".card{background:var(--card);border:1px solid var(--border);border-radius:10px;"
-    "padding:14px;margin-bottom:12px;cursor:default;}"
-    "input{width:100%;padding:10px;margin:6px 0;background:#222230;"
-    "border:1px solid var(--border);border-radius:6px;color:var(--text);"
-    "box-sizing:border-box;font-size:15px;}"
-    "button{padding:10px 16px;border:none;border-radius:6px;cursor:pointer;"
-    "font-size:14px;font-weight:600;margin:4px 2px;}"
-    ".btn-ok{background:var(--ok);color:#000;}"
-    ".btn-danger{background:var(--danger);color:#fff;}"
-    ".btn-blue{background:#1e90ff;color:#fff;}"
-    ".btn-full{width:100%;margin:8px 0;}"
+    ".hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px;}"
+    ".pills{display:flex;gap:6px;flex-wrap:wrap;}"
+    ".pill{padding:3px 9px;border-radius:999px;font-size:11px;font-weight:600;"
+    "background:var(--card2);border:1px solid var(--border);color:var(--sub);}"
+    ".pill.ok{color:#86efac;border-color:#166534;background:rgba(34,197,94,.12);}"
+    ".card{background:var(--card);border:1px solid var(--border);border-radius:14px;"
+    "padding:14px;margin-bottom:12px;}"
+    ".acc-card{background:var(--card2);border:1px solid var(--border);border-radius:12px;"
+    "padding:11px 13px;margin-bottom:9px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;}"
+    ".acc-info{min-width:140px;flex:1;}"
+    ".acc-title{font-weight:700;font-size:15px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;}"
+    ".tag{font-size:10px;padding:1px 6px;border-radius:6px;background:rgba(56,189,248,.14);color:var(--accent);}"
+    "input{width:100%;padding:10px 12px;margin:5px 0 8px;background:#0e1420;"
+    "border:1px solid var(--border);border-radius:10px;color:var(--text);font-size:14px;outline:none;}"
+    "input:focus{border-color:var(--accent);box-shadow:0 0 0 2px rgba(56,189,248,.18);}"
+    "button{padding:8px 13px;border:1px solid var(--border);border-radius:10px;cursor:pointer;"
+    "font-size:13px;font-weight:600;margin:2px;background:var(--card2);color:var(--text);transition:transform .08s,opacity .15s;}"
+    "button:active{transform:scale(.97);}"
+    "button:disabled{opacity:.5;cursor:not-allowed;}"
+    ".btn-ok{background:var(--ok);color:#042410;border-color:transparent;}"
+    ".btn-danger{background:var(--danger);color:#fff;border-color:transparent;}"
+    ".btn-blue{background:var(--accent);color:#062032;border-color:transparent;}"
+    ".btn-sm{padding:6px 10px;font-size:12px;border-radius:8px;margin:0;}"
+    ".btn-full{width:100%;margin:8px 0 2px;padding:11px;}"
     ".sub{color:var(--sub);font-size:12px;}"
-    ".pin-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;"
-    "max-width:260px;margin:12px auto;}"
-    ".pin-btn{height:56px;font-size:22px;font-weight:700;"
-    "background:var(--card);color:var(--accent);"
-    "border:2px solid var(--accent);border-radius:10px;cursor:pointer;}"
-    ".pin-display{font-size:28px;letter-spacing:10px;text-align:center;"
-    "padding:10px;color:var(--accent);min-height:48px;}"
-    ".msg-error{color:var(--danger);font-size:13px;margin:6px 0;min-height:18px;}"
-    ".chk-row{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--sub);margin:2px 0 10px;}"
+    ".row{display:flex;gap:6px;align-items:center;flex-wrap:wrap;}"
+    ".between{display:flex;justify-content:space-between;align-items:center;gap:8px;}"
+    ".pin-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;max-width:260px;margin:12px auto;}"
+    ".pin-btn{height:56px;font-size:22px;font-weight:800;background:#0e1420;color:var(--accent);"
+    "border:2px solid rgba(56,189,248,.5);border-radius:12px;margin:0;}"
+    ".pin-display{font-size:28px;letter-spacing:12px;text-align:center;font-family:ui-monospace,monospace;"
+    "padding:10px;color:var(--accent);background:#0e1420;border:1px solid var(--border);border-radius:12px;min-height:50px;}"
+    ".msg-error{color:#fda4af;font-size:13px;margin:6px 0;min-height:18px;text-align:center;}"
+    ".chk-row{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--sub);margin:0 0 10px;}"
     ".chk-row input{width:auto;margin:0;}"
-    "</style></head><body>";
+    ".rev-box{display:none;margin:4px 0 8px;padding:8px 10px;background:#090d14;"
+    "border:1px dashed var(--accent);border-radius:8px;font-family:ui-monospace,monospace;word-break:break-all;font-size:13px;}"
+    "summary{cursor:pointer;font-weight:700;color:var(--accent);padding:4px 0;}"
+    "#toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%) translateY(18px);"
+    "background:#172235;border:1px solid var(--border);color:var(--text);padding:9px 16px;"
+    "border-radius:999px;font-size:13px;font-weight:600;opacity:0;pointer-events:none;"
+    "transition:opacity .2s,transform .2s;z-index:50;box-shadow:0 8px 24px rgba(0,0,0,.45);}"
+    "#toast.show{opacity:1;transform:translateX(-50%) translateY(0);}"
+    "</style>"
+    "<script>"
+    "function sToast(m,c){var t=document.getElementById('toast');if(!t)return;"
+    "t.textContent=m;t.style.borderColor=c||'#232f45';t.className='show';"
+    "clearTimeout(t._t);t._t=setTimeout(function(){t.className='';},2400);}"
+    "</script></head><body><div id='toast'></div>";
 }
 
 String pinInputWidget(const String& inputId, const String& displayId,
@@ -2310,11 +2343,11 @@ String pinInputWidget(const String& inputId, const String& displayId,
     h += String("<button type='button' class='pin-btn' onclick=\"pinAdd_")
       + inputId + "('" + btns[i] + "')\">" + btns[i] + "</button>";
   }
-  h += "</div><div style='text-align:center'>";
-  h += "<button type='button' class='btn-blue' style='width:80px;' "
+  h += "</div><div class='row' style='justify-content:center'>";
+  h += "<button type='button' style='min-width:86px;' "
        "onclick=\"pinDel_" + inputId + "()\">DEL</button>";
   if (!submitFn.isEmpty()) {
-    h += " <button type='button' class='btn-ok' style='width:80px;' "
+    h += "<button type='button' class='btn-ok' style='min-width:100px;' "
          "onclick=\"" + submitFn + "\">OK</button>";
   }
   h += "</div><input type='hidden' id='" + inputId + "' name='" + inputId + "'>";
@@ -2332,6 +2365,13 @@ String pinInputWidget(const String& inputId, const String& displayId,
        "else d+='_ ';}"
        "document.getElementById('" + displayId + "').innerText=d.trim();"
        "document.getElementById('" + inputId + "').value=arr.join('');}";
+  if (!submitFn.isEmpty()) {
+    h += "document.addEventListener('keydown',function(e){"
+         "var k=e.key.toUpperCase();"
+         "if(k==='1'||k==='2'||k==='3'||k==='A'||k==='B'||k==='C')pinAdd_" + inputId + "(k);"
+         "else if(e.key==='Backspace')pinDel_" + inputId + "();"
+         "else if(e.key==='Enter')" + submitFn + ";});";
+  }
   h += "</script>";
   return h;
 }
@@ -2344,9 +2384,10 @@ void handleWebRoot() {
     server.send(302, "text/plain", "");
     return;
   }
-  String h = htmlHead("SKey Login");
-  h += "<h2>&#128273; SKey Pro</h2>"
-       "<p class='sub'>Enter device PIN</p><hr><div class='card'>";
+  String h = htmlHead("SKey Pro Login");
+  h += "<div class='card' style='max-width:360px;margin:28px auto;'>"
+       "<h2 style='text-align:center'>&#128273; SKey Pro v3.0</h2>"
+       "<p class='sub' style='text-align:center;margin:4px 0 12px'>輸入裝置 PIN（支援鍵盤 1/2/3/A/B/C）</p>";
   if (pinLocked) {
     h += "<div class='msg-error'>Device permanently locked. Use Recovery Code on device.</div>";
   } else {
@@ -2437,9 +2478,15 @@ void handleWebManage() {
     return;
   }
 
-  String h = htmlHead("SKey Manage");
+  String h = htmlHead("SKey Pro Manage");
   String csrf = getCsrfToken();
-  h += "<h2>&#128273; SKey Pro</h2><hr>";
+  size_t rkCur = g_fidoStore.residentKeyCount();
+  size_t rkMax = g_fidoStore.maxResidentKeys();
+
+  h += "<div class='hdr'><h2>&#128273; SKey Pro</h2><div class='pills'>"
+       "<span class='pill'>" + String(accounts.size()) + "/" + String(MAX_ACCOUNTS) + " Acct</span>"
+       "<span class='pill ok'>FIDO " + String(rkCur) + "/" + String(rkMax) + "</span>"
+       "</div></div>";
 
   String errCode = server.arg("err");
   if (errCode == "totp")       h += "<div class='msg-error'>Invalid TOTP secret (use Base32 A-Z, 2-7).</div>";
@@ -2467,12 +2514,13 @@ void handleWebManage() {
   snprintf(tzBuf, sizeof(tzBuf), "UTC%c%d:%02d", tzSign, absTz / 60, absTz % 60);
 
   bool shownSynced = (devUtc > 0) && cfg.timeSyncedUtc;
-  h += "<div class='card' style='display:flex;justify-content:space-between;align-items:center;gap:8px;'>"
-       "<div><div class='sub'>Device Time (<span id='devTz'>" + String(tzBuf) + "</span>)</div>"
-       "<div><span id='devTime'>" + devTimeStr + "</span>"
-       "<span id='devSyncBadge' style='color:var(--danger);font-size:12px;" +
-       String(shownSynced ? "display:none;" : "") + "'> (Unsynced)</span></div></div>"
-       "<button type='button' id='syncBtn' class='btn-blue' onclick='syncTime(true)'>Sync Time</button>"
+  h += "<div class='card between'>"
+       "<div><div class='sub'>裝置時間（<span id='devTz'>" + String(tzBuf) + "</span>）</div>"
+       "<div style='font-weight:700;font-family:ui-monospace,monospace'>"
+       "<span id='devTime'>" + devTimeStr + "</span>"
+       "<span id='devSyncBadge' style='color:#fda4af;font-size:11px;font-family:system-ui;" +
+       String(shownSynced ? "display:none;" : "") + "'> (未校時)</span></div></div>"
+       "<button type='button' id='syncBtn' class='btn-blue btn-sm' onclick='syncTime(true)'>立即校時</button>"
        "</div>";
 
   h += "<script>"
@@ -2482,29 +2530,25 @@ void handleWebManage() {
        "var DEV_SYNCED=" + String(shownSynced ? "true" : "false") + ";"
        "function _pad2(n){return n<10?'0'+n:''+n;}"
        "function _fmtTz(m){var s=m<0?'-':'+';var a=Math.abs(m);return 'UTC'+s+Math.floor(a/60)+':'+_pad2(a%60);}"
+       "function _renderClk(){if(!DEV_UTC)return;var d=new Date((DEV_UTC+DEV_TZ*60)*1000);"
+       "document.getElementById('devTime').innerText=d.getUTCFullYear()+'-'+_pad2(d.getUTCMonth()+1)+'-'+_pad2(d.getUTCDate())+' '+_pad2(d.getUTCHours())+':'+_pad2(d.getUTCMinutes())+':'+_pad2(d.getUTCSeconds());}"
+       "setInterval(function(){if(DEV_UTC){DEV_UTC++;_renderClk();}},1000);"
        "function syncTime(manual){"
-       "  var now=new Date();"
-       "  var utcTs=Math.floor(now.getTime()/1000);"
-       "  var tzMin=-now.getTimezoneOffset();"
+       "  var now=new Date();var utcTs=Math.floor(now.getTime()/1000);var tzMin=-now.getTimezoneOffset();"
        "  fetch('/set_time',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},"
        "    body:'t='+utcTs+'&tz='+tzMin+'&_csrf='+encodeURIComponent(CSRF)})"
        "  .then(function(r){"
-       "    if(r.ok){"
-       "      DEV_UTC=utcTs;DEV_TZ=tzMin;DEV_SYNCED=true;"
+       "    if(r.ok){DEV_UTC=utcTs;DEV_TZ=tzMin;DEV_SYNCED=true;"
        "      document.getElementById('devTz').innerText=_fmtTz(tzMin);"
-       "      document.getElementById('devTime').innerText=now.getFullYear()+'-'+_pad2(now.getMonth()+1)+'-'+_pad2(now.getDate())+' '+_pad2(now.getHours())+':'+_pad2(now.getMinutes())+':'+_pad2(now.getSeconds());"
-       "      document.getElementById('devSyncBadge').style.display='none';"
-       "      if(manual){var btn=document.getElementById('syncBtn');btn.innerText='Synced!';setTimeout(function(){btn.innerText='Sync Time';},1500);}"
-       "    }else if(manual){alert('Time sync failed');}})"
-       "  .catch(function(){if(manual)alert('Time sync error');});}"
-       "(function(){"
-       "  var now=new Date();"
-       "  var utcTs=Math.floor(now.getTime()/1000);"
-       "  var tzMin=-now.getTimezoneOffset();"
-       "  if(!DEV_SYNCED||DEV_UTC===0||Math.abs(utcTs-DEV_UTC)>2||tzMin!==DEV_TZ){syncTime(false);}"
-       "})();"
+       "      _renderClk();document.getElementById('devSyncBadge').style.display='none';"
+       "      if(manual)sToast('時間已同步','#166534');}"
+       "    else if(manual)sToast('校時失敗','#9f1239');})"
+       "  .catch(function(){if(manual)sToast('連線錯誤','#9f1239');});}"
+       "(function(){var n=new Date();var u=Math.floor(n.getTime()/1000);var tz=-n.getTimezoneOffset();"
+       "if(!DEV_SYNCED||DEV_UTC===0||Math.abs(u-DEV_UTC)>2||tz!==DEV_TZ){syncTime(false);}})();"
        "</script>";
 
+  h += "<div class='card'><input id='qBox' placeholder='即時搜尋帳號名稱或使用者...' oninput='filterAcc()' style='margin:0 0 10px;'>";
   h += "<div id='accList'>";
   for (int i = 0; i < (int)accounts.size(); i++) {
     String decLb = decrypt(accounts[i].lb);
@@ -2514,52 +2558,64 @@ void handleWebManage() {
     zeroString(decLb);
     zeroString(decUn);
     String idStr = String(accounts[i].id);
-    h += "<div class='card' id='acc" + idStr + "'>";
-    h += "<b>" + lb + "</b> <span class='sub'>" + un + "</span>";
-    h += "<div style='margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;'>";
-    h += "<a href='/edit?id=" + idStr + "'><button type='button' class='btn-blue'>Edit</button></a>";
-    if (i > 0) {
-      h += "<button type='button' onclick=\"moveAcc(" + idStr + ",'up')\" "
-           "style='background:#555;color:#fff;'>&#8593;</button>";
-    }
-    if (i < (int)accounts.size() - 1) {
-      h += "<button type='button' onclick=\"moveAcc(" + idStr + ",'dn')\" "
-           "style='background:#555;color:#fff;'>&#8595;</button>";
-    }
-    h += "<form action='/del' method='POST' style='display:inline;margin:0;'>"
+    String searchKey = lb + " " + un;
+    searchKey.toLowerCase();
+    h += "<div class='acc-card' id='acc" + idStr + "' data-id='" + idStr + "' data-q='" + searchKey + "'>";
+    h += "<div class='acc-info'><div class='acc-title'>" + lb;
+    if (!accounts[i].sc.isEmpty()) h += "<span class='tag'>TOTP</span>";
+    if (!accounts[i].pw.isEmpty()) h += "<span class='tag'>PW</span>";
+    h += "</div><div class='sub'>" + (un.isEmpty() ? String("(未設定帳號)") : un) + "</div></div>";
+    h += "<div class='row'>"
+         "<a href='/edit?id=" + idStr + "'><button type='button' class='btn-blue btn-sm'>編輯</button></a>"
+         "<button type='button' class='btn-sm' onclick=\"moveAcc(" + idStr + ",'up')\">&#8593;</button>"
+         "<button type='button' class='btn-sm' onclick=\"moveAcc(" + idStr + ",'dn')\">&#8595;</button>"
+         "<form action='/del' method='POST' style='display:inline;margin:0;'>"
          "<input type='hidden' name='_csrf' value='" + csrf + "'>"
          "<input type='hidden' name='id' value='" + idStr + "'>"
-         "<button type='submit' class='btn-danger' onclick=\"return confirm('Delete?')\">Del</button>"
-         "</form>";
-    h += "</div></div>";
+         "<button type='submit' class='btn-danger btn-sm' onclick=\"return confirm('確定刪除？')\">刪除</button>"
+         "</form></div></div>";
   }
-  h += "</div>";
+  h += "</div></div>";
 
   h += "<script>"
+       "function filterAcc(){var q=(document.getElementById('qBox').value||'').trim().toLowerCase();"
+       "var cards=document.querySelectorAll('#accList .acc-card');"
+       "for(var i=0;i<cards.length;i++){var dq=cards[i].getAttribute('data-q')||'';"
+       "cards[i].style.display=(!q||dq.indexOf(q)>=0)?'flex':'none';}}"
        "function moveAcc(id,dir){"
        "  fetch('/'+(dir==='up'?'moveup':'movedown'),{method:'POST',"
        "    headers:{'Content-Type':'application/x-www-form-urlencoded'},"
        "    body:'id='+id+'&_csrf='+encodeURIComponent(CSRF)})"
-       "  .then(function(r){if(r.ok)location.reload();});}"
+       "  .then(function(r){if(!r.ok)return;"
+       "    var el=document.getElementById('acc'+id);if(!el)return;"
+       "    if(dir==='up'&&el.previousElementSibling){el.parentNode.insertBefore(el,el.previousElementSibling);}"
+       "    else if(dir==='dn'&&el.nextElementSibling){el.parentNode.insertBefore(el.nextElementSibling,el);}"
+       "    sToast('已更新排序','#166534');});}"
+       "function genPw(id){var cs='abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_';"
+       "var a=new Uint32Array(16);(window.crypto&&crypto.getRandomValues)?crypto.getRandomValues(a):a.forEach(function(_,i){a[i]=Math.floor(Math.random()*1e9);});"
+       "var s='';for(var i=0;i<16;i++)s+=cs[a[i]%cs.length];"
+       "var el=document.getElementById(id);el.type='text';el.value=s;sToast('已產生 16 碼強密碼','#166534');}"
        "</script>";
 
   if ((int)accounts.size() < MAX_ACCOUNTS) {
-    h += "<hr><h3>Add Account</h3><div class='card'>"
-         "<form action='/add' method='POST'>"
+    h += "<div class='card'><details><summary>+ 新增帳號</summary>"
+         "<form action='/add' method='POST' style='margin-top:10px;'>"
          "<input type='hidden' name='_csrf' value='" + csrf + "'>"
-         "Label: <input name='l' required maxlength='32'>"
-         "TOTP: <input name='s' maxlength='208' placeholder='Base32 secret (optional)'>"
-         "Username: <input name='u' maxlength='64'>"
-         "Password: <input name='p' type='password' maxlength='64'>"
-         "<button type='submit' class='btn-ok btn-full'>&#10003; Save</button>"
-         "</form></div>";
+         "<div class='sub'>標籤名稱</div><input name='l' required maxlength='32' placeholder='例如 GitHub / Google'>"
+         "<div class='sub'>TOTP 密鑰（Base32，選填）</div><input name='s' maxlength='208' placeholder='Base32 secret (A-Z, 2-7)'>"
+         "<div class='sub'>帳號 / Username（ASCII）</div><input name='u' maxlength='64' placeholder='user@example.com'>"
+         "<div class='between'><span class='sub'>密碼（ASCII）</span>"
+         "<button type='button' class='btn-sm' onclick=\"genPw('addPw')\">隨機產生</button></div>"
+         "<input id='addPw' name='p' type='password' maxlength='64' placeholder='密碼'>"
+         "<button type='submit' class='btn-ok btn-full'>&#10003; 儲存帳號</button>"
+         "</form></details></div>";
   }
 
-  h += "<hr><div style='display:flex;gap:8px;flex-wrap:wrap;'>"
-       "<a href='/changepin'><button type='button' class='btn-blue'>Change PIN</button></a>"
+  h += "<div class='row' style='justify-content:space-between;margin-top:10px;'>"
+       "<a href='/changepin'><button type='button' class='btn-blue'>變更 PIN</button></a>"
        "<form action='/logout' method='POST' style='display:inline;margin:0;'>"
        "<input type='hidden' name='_csrf' value='" + csrf + "'>"
-       "<button type='submit' style='background:#444;color:#fff;'>Logout</button>"
+       "<button type='submit'>登出</button>"
        "</form></div></body></html>";
   server.send(200, "text/html; charset=utf-8", h);
 }
@@ -2679,72 +2735,68 @@ void handleWebEdit() {
   zeroString(decLb);
   zeroString(decUn);
 
-  String h = htmlHead("Edit Account");
-  h += "<h2>Edit Account</h2><div class='card'>"
-       "<form action='/update' method='POST'>"
+  String h = htmlHead("編輯帳號");
+  h += "<div class='hdr'><h2>編輯帳號</h2><a href='/manage'><button type='button' class='btn-sm'>&#8592; 返回</button></a></div>"
+       "<div class='card'><form action='/update' method='POST'>"
        "<input type='hidden' name='_csrf' value='" + csrf + "'>"
        "<input type='hidden' name='id' value='" + String(a.id) + "'>"
-       "Label: <input name='l' value='" + escLb + "' required maxlength='32'>"
-       "<div style='display:flex;justify-content:space-between;align-items:center;'>"
-       "<span>TOTP (" + String(hasTotp ? "configured" : "not set") + "):</span>";
+       "<div class='sub'>標籤名稱</div><input name='l' value='" + escLb + "' required maxlength='32'>"
+       "<div class='between'><span class='sub'>TOTP（" + String(hasTotp ? "已設定" : "未設定") + "）</span>";
   if (hasTotp) {
-    h += "<button type='button' id='btn_sc' onclick=\"toggleReveal('sc')\" "
-         "style='padding:4px 10px;font-size:12px;background:#333;color:#fff;margin:0;'>Show</button>";
+    h += "<button type='button' id='btn_sc' class='btn-sm' onclick=\"toggleReveal('sc')\">顯示</button>";
   }
   h += "</div>";
-  if (hasTotp) {
-    h += "<div id='rev_sc' style='display:none;margin:4px 0 8px;padding:8px;background:#14141d;"
-         "border:1px solid var(--border);border-radius:6px;font-family:monospace;"
-         "word-break:break-all;font-size:13px;'></div>";
-  }
-  h += "<input name='s' value='' maxlength='208' placeholder='Leave blank to keep current'>"
-       "<label class='chk-row'><input type='checkbox' name='clear_s' value='1'> Clear TOTP secret</label>"
-       "Username: <input name='u' value='" + escUn + "' maxlength='64'>"
-       "<div style='display:flex;justify-content:space-between;align-items:center;'>"
-       "<span>Password (" + String(hasPass ? "configured" : "not set") + "):</span>";
+  if (hasTotp) h += "<div id='rev_sc' class='rev-box'></div>";
+  h += "<input name='s' value='' maxlength='208' placeholder='留空保留目前密鑰'>"
+       "<label class='chk-row'><input type='checkbox' name='clear_s' value='1'> 清除既有 TOTP 密鑰</label>"
+       "<div class='sub'>帳號 / Username</div><input name='u' value='" + escUn + "' maxlength='64'>"
+       "<div class='between'><span class='sub'>密碼（" + String(hasPass ? "已設定" : "未設定") + "）</span>"
+       "<span class='row' style='gap:4px'>"
+       "<button type='button' class='btn-sm' onclick=\"genPw('editPw')\">隨機產生</button>";
   if (hasPass) {
-    h += "<button type='button' id='btn_pw' onclick=\"toggleReveal('pw')\" "
-         "style='padding:4px 10px;font-size:12px;background:#333;color:#fff;margin:0;'>Show</button>";
+    h += "<button type='button' id='btn_pw' class='btn-sm' onclick=\"toggleReveal('pw')\">顯示</button>";
   }
-  h += "</div>";
-  if (hasPass) {
-    h += "<div id='rev_pw' style='display:none;margin:4px 0 8px;padding:8px;background:#14141d;"
-         "border:1px solid var(--border);border-radius:6px;font-family:monospace;"
-         "word-break:break-all;font-size:13px;'></div>";
-  }
-  h += "<input name='p' type='password' value='' maxlength='64' placeholder='Leave blank to keep current'>"
-       "<label class='chk-row'><input type='checkbox' name='clear_p' value='1'> Clear password</label>"
-       "<button type='submit' class='btn-ok btn-full'>Update</button>"
-       "</form></div><a href='/manage'>&#8592; Back</a>";
+  h += "</span></div>";
+  if (hasPass) h += "<div id='rev_pw' class='rev-box'></div>";
+  h += "<input id='editPw' name='p' type='password' value='' maxlength='64' placeholder='留空保留目前密碼'>"
+       "<label class='chk-row'><input type='checkbox' name='clear_p' value='1'> 清除既有密碼</label>"
+       "<button type='submit' class='btn-ok btn-full'>&#10003; 儲存變更</button>"
+       "</form></div>"
+       "<script>"
+       "function genPw(id){var cs='abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_';"
+       "var a=new Uint32Array(16);(window.crypto&&crypto.getRandomValues)?crypto.getRandomValues(a):a.forEach(function(_,i){a[i]=Math.floor(Math.random()*1e9);});"
+       "var s='';for(var i=0;i<16;i++)s+=cs[a[i]%cs.length];"
+       "var el=document.getElementById(id);el.type='text';el.value=s;sToast('已產生 16 碼強密碼','#166534');}";
   if (hasTotp || hasPass) {
-    h += "<script>"
-         "var _revTimers={};"
+    h += "var _revTimers={};"
          "function hideReveal(f){"
-         "  if(_revTimers[f]){clearTimeout(_revTimers[f]);_revTimers[f]=0;}"
+         "  if(_revTimers[f]){clearInterval(_revTimers[f]);_revTimers[f]=0;}"
          "  var b=document.getElementById('rev_'+f);var btn=document.getElementById('btn_'+f);"
          "  if(b){b.textContent='';b.style.display='none';}"
-         "  if(btn){btn.textContent='Show';btn.disabled=false;}}"
+         "  if(btn){btn.textContent='顯示';btn.disabled=false;}}"
          "function toggleReveal(f){"
          "  var b=document.getElementById('rev_'+f);var btn=document.getElementById('btn_'+f);"
          "  if(!b||!btn)return;"
-         "  if(b.style.display!=='none'){hideReveal(f);return;}"
+         "  if(b.style.display==='block'){hideReveal(f);return;}"
          "  btn.disabled=true;btn.textContent='...';"
          "  fetch('/reveal',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},"
          "    body:'id=" + String(a.id) + "&f='+encodeURIComponent(f)+'&_csrf=" + csrf + "'})"
          "  .then(function(r){if(r.status===403){location.href='/';return null;}return r.json();})"
          "  .then(function(d){"
-         "    btn.disabled=false;"
-         "    if(!d)return;"
+         "    btn.disabled=false;if(!d)return;"
          "    if(d.ok){"
-         "      b.textContent=d.val;b.style.display='block';btn.textContent='Hide';"
-         "      if(_revTimers[f])clearTimeout(_revTimers[f]);"
-         "      _revTimers[f]=setTimeout(function(){hideReveal(f);},15000);"
-         "    }else{btn.textContent='Show';alert('Failed to load value');}})"
-         "  .catch(function(){btn.disabled=false;btn.textContent='Show';alert('Failed to load value');});}"
-         "window.addEventListener('pagehide',function(){hideReveal('pw');hideReveal('sc');});"
-         "</script>";
+         "      b.innerHTML='';var sp=document.createElement('span');sp.textContent=d.val;"
+         "      var cp=document.createElement('button');cp.type='button';cp.className='btn-sm';cp.style.marginLeft='8px';cp.textContent='複製';"
+         "      cp.onclick=function(){if(navigator.clipboard)navigator.clipboard.writeText(d.val);sToast('已複製','#166534');};"
+         "      b.appendChild(sp);b.appendChild(cp);b.style.display='block';"
+         "      var rem=15;btn.textContent='隱藏('+rem+'s)';"
+         "      if(_revTimers[f])clearInterval(_revTimers[f]);"
+         "      _revTimers[f]=setInterval(function(){rem--;if(rem<=0)hideReveal(f);else btn.textContent='隱藏('+rem+'s)';},1000);"
+         "    }else{btn.textContent='顯示';sToast('讀取失敗','#9f1239');}})"
+         "  .catch(function(){btn.disabled=false;btn.textContent='顯示';sToast('讀取錯誤','#9f1239');});}"
+         "window.addEventListener('pagehide',function(){hideReveal('pw');hideReveal('sc');});";
   }
-  h += "</body></html>";
+  h += "</script></body></html>";
   server.send(200, "text/html; charset=utf-8", h);
 }
 
@@ -3215,6 +3267,377 @@ void stopWebServer() {
   skey::secureZero(wifiPassword, sizeof(wifiPassword));
 }
 
+// ============================================================
+// 12B. WebUSB PC 管理 RPC（NDJSON，與 Wi-Fi AP 共用 PIN 鎖定與 Vault 驗證）
+// ============================================================
+static char          webUsbToken[33]  = {0};
+static bool          webUsbSessValid  = false;
+static unsigned long webUsbSessExpiry = 0;
+
+static void invalidateWebUsbSession() {
+  webUsbSessValid = false;
+  webUsbSessExpiry = 0;
+  skey::secureZero(webUsbToken, sizeof(webUsbToken));
+}
+
+static bool checkWebUsbSession(const char* tok) {
+  if (!webUsbSessValid || !tok) return false;
+  if (!skey::isTimeActive((uint32_t)webUsbSessExpiry, (uint32_t)millis())) {
+    invalidateWebUsbSession();
+    return false;
+  }
+  size_t expectedLen = strlen(webUsbToken);
+  if (expectedLen == 0) return false;
+  bool ok = skey::ctEqualBytes(tok, strlen(tok), webUsbToken, expectedLen);
+  if (ok) webUsbSessExpiry = nonZeroMs(millis() + WEB_SESSION_MS);
+  return ok;
+}
+
+static void sendWebUsbJson(JsonDocument& doc) {
+  String out;
+  ScopedStringWipe wipeOut{out};
+  serializeJson(doc, out);
+  skeyWebUsbSendLine(out.c_str(), out.length());
+}
+
+static int findAccountIdxById(uint32_t id) {
+  if (id == 0) return -1;
+  for (size_t i = 0; i < accounts.size(); ++i) {
+    if (accounts[i].id == id) return (int)i;
+  }
+  return -1;
+}
+
+static void handleWebUsbLoop() {
+  if (webUsbResetPending) {
+    webUsbResetPending = false;
+    invalidateWebUsbSession();
+  }
+  if (!skeyWebUsbIsMounted()) return;
+
+  static char reqLine[1536];
+  if (!skeyWebUsbPollLine(reqLine, sizeof(reqLine))) return;
+
+  JsonDocument req;
+  DeserializationError err = deserializeJson(req, reqLine);
+  skey::secureZero(reqLine, sizeof(reqLine));
+  if (err != DeserializationError::Ok || !req.is<JsonObject>()) {
+    JsonDocument resp;
+    resp["ok"] = false; resp["err"] = "json";
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  const char* cmd = req["cmd"] | "";
+  const char* tok = req["tok"] | "";
+  recordActivity();
+
+  if (strcmp(cmd, "info") == 0) {
+    JsonDocument resp;
+    resp["ok"] = true;
+    resp["fw"] = "3.0.0-m3";
+    resp["usbMode"] = cfg.usbMode;
+    resp["perm"] = pinLocked;
+    uint32_t retryAfter = remainingLockSeconds(pinLockUntil, millis());
+    resp["locked"] = pinLocked || (retryAfter > 0);
+    resp["retryAfter"] = retryAfter;
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (!cfg.isInitialized || rcWipePending) {
+    invalidateWebUsbSession();
+    JsonDocument resp;
+    resp["ok"] = false;
+    resp["err"] = !cfg.isInitialized ? "init" : "wipe";
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "auth") == 0) {
+    JsonDocument resp;
+    unsigned long now = millis();
+    if (pinLocked) {
+      invalidateWebUsbSession();
+      resp["ok"] = false; resp["locked"] = true; resp["perm"] = true;
+      resp["retryAfter"] = 0; resp["remain"] = 0;
+      sendWebUsbJson(resp);
+      return;
+    }
+    uint32_t activeRetry = remainingLockSeconds(pinLockUntil, now);
+    if (activeRetry > 0) {
+      resp["ok"] = false; resp["locked"] = true; resp["perm"] = false;
+      resp["retryAfter"] = activeRetry;
+      resp["remain"] = max(0, MAX_PIN_FAIL_PERM - pinFailCount);
+      sendWebUsbJson(resp);
+      return;
+    }
+    String pin = req["pin"] | "";
+    ScopedStringWipe wipePin{pin};
+    pin.toUpperCase();
+    if (verifyPinString(pin)) {
+      notePinSuccess();
+      const char* chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+      for (int i = 0; i < 32; ++i) webUsbToken[i] = chars[skey::randomIndex(36, espRngWrap)];
+      webUsbToken[32] = '\0';
+      webUsbSessValid = true;
+      webUsbSessExpiry = nonZeroMs(millis() + WEB_SESSION_MS);
+      resp["ok"] = true;
+      resp["tok"] = webUsbToken;
+      resp["utc"] = rtcEpochNow();
+      resp["tz"] = (int)cfg.timezoneOffsetMinutes;
+      resp["synced"] = cfg.timeSyncedUtc;
+      feedback(60, 0x00FF00);
+    } else {
+      notePinFailure();
+      uint32_t retryAfter = remainingLockSeconds(pinLockUntil, millis());
+      bool lockedNow = pinLocked || (retryAfter > 0);
+      if (lockedNow) invalidateWebUsbSession();
+      resp["ok"] = false;
+      resp["locked"] = lockedNow;
+      resp["perm"] = pinLocked;
+      resp["retryAfter"] = retryAfter;
+      resp["remain"] = max(0, MAX_PIN_FAIL_PERM - pinFailCount);
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "logout") == 0) {
+    if (checkWebUsbSession(tok)) invalidateWebUsbSession();
+    JsonDocument resp; resp["ok"] = true;
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (!checkWebUsbSession(tok)) {
+    JsonDocument resp; resp["ok"] = false; resp["err"] = "auth";
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "set_time") == 0) {
+    uint32_t utcTs = req["t"] | (uint32_t)0;
+    long tzOff = req["tz"] | 0L;
+    JsonDocument resp;
+    if (utcTs < 1600000001UL || utcTs > 4102444799UL || tzOff < -720 || tzOff > 840) {
+      resp["ok"] = false; resp["err"] = "time";
+    } else if (!setRtcUtcEpoch(utcTs)) {
+      resp["ok"] = false; resp["err"] = "rtc";
+    } else {
+      cfg.timeSyncedUtc = true;
+      cfg.timezoneOffsetMinutes = (int16_t)tzOff;
+      saveConfig();
+      markOledDirty();
+      resp["ok"] = true;
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "list") == 0) {
+    JsonDocument resp;
+    resp["ok"] = true;
+    JsonArray arr = resp["accounts"].to<JsonArray>();
+    for (const auto& a : accounts) {
+      String lb = decrypt(a.lb);
+      String un = decrypt(a.un);
+      JsonObject o = arr.add<JsonObject>();
+      o["id"] = a.id;
+      o["lb"] = lb;
+      o["un"] = un;
+      o["hasTotp"] = !a.sc.isEmpty();
+      o["hasPw"] = !a.pw.isEmpty();
+      zeroString(lb);
+      zeroString(un);
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "reveal") == 0) {
+    int idx = findAccountIdxById(req["id"] | (uint32_t)0);
+    String field = req["f"] | "";
+    JsonDocument resp;
+    if (idx < 0 || (field != "pw" && field != "sc")) {
+      resp["ok"] = false; resp["err"] = "arg";
+    } else {
+      String val = (field == "pw") ? decrypt(accounts[idx].pw) : decrypt(accounts[idx].sc);
+      ScopedStringWipe wipeVal{val};
+      resp["ok"] = true;
+      resp["val"] = val;
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "add") == 0) {
+    JsonDocument resp;
+    if ((int)accounts.size() >= MAX_ACCOUNTS) {
+      resp["ok"] = false; resp["err"] = "full";
+      sendWebUsbJson(resp); return;
+    }
+    String label = req["l"] | "";
+    String user = req["u"] | "";
+    String pass = req["p"] | "";
+    String rawSec = req["s"] | "";
+    ScopedStringWipe wu{user}, wp{pass}, ws{rawSec};
+    label.trim();
+    if (!skey::validateLabelUtf8(std::string(label.c_str()), 32, 96)) {
+      resp["ok"] = false; resp["err"] = "label";
+    } else if (user.length() > 64 || pass.length() > 64) {
+      resp["ok"] = false; resp["err"] = "len";
+    } else if ((!user.isEmpty() && !skey::isPrintableAscii(std::string(user.c_str()))) ||
+               (!pass.isEmpty() && !skey::isPrintableAscii(std::string(pass.c_str())))) {
+      resp["ok"] = false; resp["err"] = "ascii";
+    } else if (!skey::isValidTotpSecretStr(std::string(rawSec.c_str()))) {
+      resp["ok"] = false; resp["err"] = "totp";
+    } else {
+      std::string normSec = skey::normalizeTotpSecretStr(std::string(rawSec.c_str()));
+      skey::ScopedStdStringWipe wn{normSec};
+      Account a;
+      a.id = allocateAccountId();
+      a.lb = encrypt(label);
+      a.un = user.isEmpty() ? "" : encrypt(user);
+      a.pw = pass.isEmpty() ? "" : encrypt(pass);
+      a.sc = normSec.empty() ? "" : encrypt(String(normSec.c_str()));
+      accounts.push_back(a);
+      bool ok = false;
+      { ScopedFsLock lock; ok = saveAccounts(); }
+      if (!ok) {
+        accounts.pop_back();
+        resp["ok"] = false; resp["err"] = "save";
+      } else {
+        markOledDirty();
+        resp["ok"] = true; resp["id"] = a.id;
+      }
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "update") == 0) {
+    JsonDocument resp;
+    int idx = findAccountIdxById(req["id"] | (uint32_t)0);
+    if (idx < 0) { resp["ok"] = false; resp["err"] = "idx"; sendWebUsbJson(resp); return; }
+    String label = req["l"] | "";
+    String user = req["u"] | "";
+    String pass = req["p"] | "";
+    String rawSec = req["s"] | "";
+    ScopedStringWipe wu{user}, wp{pass}, ws{rawSec};
+    label.trim();
+    bool clearS = (req["clear_s"] | 0) == 1;
+    bool clearP = (req["clear_p"] | 0) == 1;
+    if (!skey::validateLabelUtf8(std::string(label.c_str()), 32, 96)) {
+      resp["ok"] = false; resp["err"] = "label";
+    } else if (user.length() > 64 || pass.length() > 64) {
+      resp["ok"] = false; resp["err"] = "len";
+    } else if ((!user.isEmpty() && !skey::isPrintableAscii(std::string(user.c_str()))) ||
+               (!pass.isEmpty() && !skey::isPrintableAscii(std::string(pass.c_str())))) {
+      resp["ok"] = false; resp["err"] = "ascii";
+    } else if (!clearS && !skey::isValidTotpSecretStr(std::string(rawSec.c_str()))) {
+      resp["ok"] = false; resp["err"] = "totp";
+    } else {
+      Account backup = accounts[idx];
+      accounts[idx].lb = encrypt(label);
+      accounts[idx].un = user.isEmpty() ? "" : encrypt(user);
+      if (clearP) accounts[idx].pw = "";
+      else if (!pass.isEmpty()) accounts[idx].pw = encrypt(pass);
+      if (clearS) {
+        accounts[idx].sc = "";
+      } else if (!skey::isOnlyIgnorableTotpSpace(std::string(rawSec.c_str()))) {
+        std::string normSec = skey::normalizeTotpSecretStr(std::string(rawSec.c_str()));
+        skey::ScopedStdStringWipe wn{normSec};
+        if (!normSec.empty()) accounts[idx].sc = encrypt(String(normSec.c_str()));
+      }
+      bool ok = false;
+      { ScopedFsLock lock; ok = saveAccounts(); }
+      if (!ok) {
+        accounts[idx] = backup;
+        resp["ok"] = false; resp["err"] = "save";
+      } else {
+        markOledDirty();
+        resp["ok"] = true;
+      }
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "del") == 0) {
+    JsonDocument resp;
+    int idx = findAccountIdxById(req["id"] | (uint32_t)0);
+    if (idx < 0) { resp["ok"] = false; resp["err"] = "idx"; sendWebUsbJson(resp); return; }
+    Account removed = accounts[idx];
+    int prevIdx = currentAccIdx;
+    accounts.erase(accounts.begin() + idx);
+    if (currentAccIdx >= (int)accounts.size()) currentAccIdx = max(0, (int)accounts.size() - 1);
+    bool ok = false;
+    { ScopedFsLock lock; ok = saveAccounts(); }
+    if (!ok) {
+      accounts.insert(accounts.begin() + idx, removed);
+      currentAccIdx = prevIdx;
+      resp["ok"] = false; resp["err"] = "save";
+    } else {
+      markOledDirty();
+      resp["ok"] = true;
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "move") == 0) {
+    JsonDocument resp;
+    int idx = findAccountIdxById(req["id"] | (uint32_t)0);
+    String dir = req["dir"] | "";
+    if (idx < 0 || (dir != "up" && dir != "dn")) {
+      resp["ok"] = false; resp["err"] = "arg";
+    } else {
+      int target = (dir == "up") ? idx - 1 : idx + 1;
+      if (target >= 0 && target < (int)accounts.size()) {
+        std::swap(accounts[idx], accounts[target]);
+        bool ok = false;
+        { ScopedFsLock lock; ok = saveAccounts(); }
+        if (!ok) {
+          std::swap(accounts[idx], accounts[target]);
+          resp["ok"] = false; resp["err"] = "save";
+        } else {
+          markOledDirty();
+          resp["ok"] = true;
+        }
+      } else {
+        resp["ok"] = true;
+      }
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "fido_info") == 0) {
+    JsonDocument resp;
+    resp["ok"] = true;
+    resp["pinSet"] = g_fidoStore.hasPin();
+    resp["retries"] = g_fidoStore.getPinRetries();
+    resp["policy"] = static_cast<uint8_t>(g_fidoStore.getBackupPolicy());
+    resp["rkCount"] = g_fidoStore.residentKeyCount();
+    resp["rkMax"] = g_fidoStore.maxResidentKeys();
+    std::vector<FidoRkMeta> metas;
+    g_fidoStore.listResidentKeyMeta(metas);
+    JsonArray arr = resp["rks"].to<JsonArray>();
+    for (const auto& m : metas) {
+      JsonObject o = arr.add<JsonObject>();
+      o["rpId"] = m.rpId;
+      o["user"] = m.userName;
+      o["disp"] = m.userDisplayName;
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  JsonDocument resp; resp["ok"] = false; resp["err"] = "cmd";
+  sendWebUsbJson(resp);
+}
+
 void performFactoryWipe() {
   if (webServerRunning) stopWebServer();
   if (!LittleFS.format()) showFatalError("FS wipe failed");
@@ -3270,7 +3693,8 @@ void setup() {
   loadAccounts();
   initWebServerRoutes();
 
-  USB.productName("SKey Pro"); USB.manufacturerName("SKey"); USB.usbPower(100);
+  USB.productName("SKey Pro"); USB.manufacturerName("SKey");
+  USB.usbPower(100); USB.usbVersion(0x0210); USB.webUSB(false);
   USB.onEvent(usbHidEventCallback);
   if (cfg.usbMode == USB_MODE_HYBRID) {
     pHid = new USBHID();
@@ -3278,6 +3702,9 @@ void setup() {
     pKeyboard->onEvent(usbHidEventCallback);
     pKeyboard->begin();
   }
+  // 介面順序由 esp32-hal-tinyusb.c 枚舉決定：HID(IF0) -> VENDOR(IF1/0) -> CUSTOM(FIDO)
+  uint8_t webUsbItf = (cfg.usbMode == USB_MODE_HYBRID) ? 1 : 0;
+  if (!skeyWebUsbInit(webUsbItf)) showFatalError("WebUSB init fail");
   if (!skeyFidoUsbInit()) showFatalError("FIDO USB init fail");
   USB.begin();
   if (xTaskCreate(fidoTaskMain, "fido", 12288, nullptr, 3, nullptr) != pdPASS) {
@@ -3300,6 +3727,7 @@ void setup() {
 // 14. Loop
 // ============================================================
 void loop() {
+  handleWebUsbLoop();
   if (g_fidoWinkPending) {
     g_fidoWinkPending = false;
     recordActivity();
