@@ -1271,6 +1271,8 @@ struct FidoRkMeta {
 };
 
 static skey::fido::MbedTlsFidoCrypto g_fidoCrypto(fillEspRandom);
+static bool                           g_cryptoPostPassed = false;
+static uint8_t                        g_cryptoPostCode   = 0;
 
 class Esp32FidoStore : public skey::fido::IFidoStore {
 public:
@@ -3593,7 +3595,8 @@ static void handleWebUsbLoop() {
   if (strcmp(cmd, "info") == 0) {
     JsonDocument resp;
     resp["ok"] = true;
-    resp["fw"] = "3.0.0-m3";
+    resp["fw"] = "3.0.0-m4";
+    resp["postOk"] = g_cryptoPostPassed;
     resp["usbMode"] = cfg.usbMode;
     resp["perm"] = pinLocked;
     uint32_t retryAfter = remainingLockSeconds(pinLockUntil, millis());
@@ -4286,6 +4289,15 @@ void setup() {
   if (!LittleFS.begin(true)) showFatalError("LittleFS failed");
   g_fsMutex = xSemaphoreCreateMutex();
   if (!g_fsMutex) showFatalError("FS mutex failed");
+
+  auto postRc = skey::fido::runCryptoSelfTest(g_fidoCrypto);
+  g_cryptoPostCode = static_cast<uint8_t>(postRc);
+  if (postRc != skey::fido::CryptoPostError::OK) {
+    char postErr[32];
+    snprintf(postErr, sizeof(postErr), "Crypto POST #%u", static_cast<unsigned>(g_cryptoPostCode));
+    showFatalError(postErr);
+  }
+  g_cryptoPostPassed = true;
 
   initDeviceKey();
   loadConfig();

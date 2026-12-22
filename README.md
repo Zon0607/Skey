@@ -63,6 +63,18 @@ SKey 是一款完全離線的硬體密碼管理裝置，以 ESP32-S3 為核心�
   sudo cp udev/99-skey-fido.rules /etc/udev/rules.d/
   sudo udevadm control --reload-rules && sudo udevadm trigger
   ```
+- **開機密碼學自檢（POST / KAT）**：開機載入主金鑰前自動以 Known-Answer Test 驗證 TRNG、SHA-256、HMAC-SHA256、AES-256-GCM（含竄改拒收）、P-256 公鑰／ECDH／ECDSA 簽章與驗簽，異常即 Fail-Closed 停機；通過狀態透過 WebUSB `info` 回報 `postOk: true`。
+- **PC 一鍵健檢與產測腳本（[scripts/skey_check.py](scripts/skey_check.py)）**：
+  ```bash
+  # 預設唯讀健檢（日常機安全：只測 USB 3 介面、CTAPHID、GetInfo、ClientPIN 唯讀指令、WebUSB info/postOk）
+  python3 scripts/skey_check.py
+
+  # 空機／測試機完整驗證（新增並自動刪除臨時測試帳號、DS3231 校時、.skeybak 加解密往返）
+  python3 scripts/skey_check.py --full --pin 1234
+
+  # 無硬體離線自測腳本本身
+  python3 scripts/skey_check.py --selftest
+  ```
 - **新版 Wi-Fi AP 後台 UI**：深色玻璃擬態主題、即時搜尋、無刷新 DOM 排序、摺疊新增表單、15 秒倒數顯示與全站 Toast 提示。
 
 ---

@@ -951,6 +951,71 @@ static void testCtap2M4(bool dumpVectors) {
   }
 }
 
+static void testCryptoSelfTest() {
+  MbedTlsFidoCrypto crypto(testRandom);
+  assert(runCryptoSelfTest(crypto) == CryptoPostError::OK);
+
+  struct FaultCrypto : IFidoCrypto {
+    IFidoCrypto& base;
+    int fault = 0; // 1=RNG, 2=SHA256, 3=GCM tamper, 4=ECDSA tamper
+    FaultCrypto(IFidoCrypto& b, int f) : base(b), fault(f) {}
+    bool randomBytes(uint8_t* out, size_t len) override {
+      if (fault == 1) { memset(out, 0, len); return true; }
+      return base.randomBytes(out, len);
+    }
+    bool sha256(const uint8_t* d, size_t l, uint8_t o[32]) override {
+      bool ok = base.sha256(d, l, o);
+      if (ok && fault == 2) o[0] ^= 0x01;
+      return ok;
+    }
+    bool hkdfSha256(const uint8_t* i, size_t il, const uint8_t* info, size_t infol, uint8_t* o, size_t ol) override {
+      return base.hkdfSha256(i, il, info, infol, o, ol);
+    }
+    bool hmacSha256(const uint8_t* k, size_t kl, const uint8_t* d, size_t dl, uint8_t o[32]) override {
+      return base.hmacSha256(k, kl, d, dl, o);
+    }
+    bool aes256CbcEncryptNoPad(const uint8_t k[32], const uint8_t iv[16], const uint8_t* p, size_t l, uint8_t* c) override {
+      return base.aes256CbcEncryptNoPad(k, iv, p, l, c);
+    }
+    bool aes256CbcDecryptNoPad(const uint8_t k[32], const uint8_t iv[16], const uint8_t* c, size_t l, uint8_t* p) override {
+      return base.aes256CbcDecryptNoPad(k, iv, c, l, p);
+    }
+    bool aes256GcmEncrypt(const uint8_t k[32], const uint8_t iv[12], const uint8_t* a, size_t al,
+                          const uint8_t* p, size_t pl, uint8_t* c, uint8_t t[16]) override {
+      return base.aes256GcmEncrypt(k, iv, a, al, p, pl, c, t);
+    }
+    bool aes256GcmDecrypt(const uint8_t k[32], const uint8_t iv[12], const uint8_t* a, size_t al,
+                          const uint8_t* c, size_t cl, const uint8_t t[16], uint8_t* p) override {
+      if (fault == 3) { (void)base.aes256GcmDecrypt(k, iv, a, al, c, cl, t, p); return true; }
+      return base.aes256GcmDecrypt(k, iv, a, al, c, cl, t, p);
+    }
+    bool p256GenerateKeyPair(uint8_t priv[32], uint8_t x[32], uint8_t y[32]) override {
+      return base.p256GenerateKeyPair(priv, x, y);
+    }
+    bool p256PublicFromPrivate(const uint8_t priv[32], uint8_t x[32], uint8_t y[32]) override {
+      return base.p256PublicFromPrivate(priv, x, y);
+    }
+    bool p256EcdsaSignDer(const uint8_t priv[32], const uint8_t h[32], uint8_t* s, size_t ms, size_t& os) override {
+      return base.p256EcdsaSignDer(priv, h, s, ms, os);
+    }
+    bool p256EcdsaVerifyDer(const uint8_t x[32], const uint8_t y[32], const uint8_t h[32],
+                            const uint8_t* s, size_t sl) override {
+      if (fault == 4) return true;
+      return base.p256EcdsaVerifyDer(x, y, h, s, sl);
+    }
+    bool p256EcdhSharedSecret(const uint8_t priv[32], const uint8_t px[32], const uint8_t py[32], uint8_t sx[32]) override {
+      return base.p256EcdhSharedSecret(priv, px, py, sx);
+    }
+  };
+
+  FaultCrypto fRng(crypto, 1), fSha(crypto, 2), fGcm(crypto, 3), fEcdsa(crypto, 4);
+  assert(runCryptoSelfTest(fRng) == CryptoPostError::RNG);
+  assert(runCryptoSelfTest(fSha) == CryptoPostError::SHA256);
+  assert(runCryptoSelfTest(fGcm) == CryptoPostError::AES_GCM);
+  assert(runCryptoSelfTest(fEcdsa) == CryptoPostError::P256_ECDSA);
+  printf("[PASS] Crypto POST KAT & fault-injection checks (RNG/SHA256/HMAC/GCM/P256/ECDH/ECDSA)\n");
+}
+
 int main(int argc, char** argv) {
   bool dumpVectors = (argc > 1 && strcmp(argv[1], "--dump-vectors") == 0);
   if (dumpVectors) {
@@ -960,6 +1025,7 @@ int main(int argc, char** argv) {
   }
   testCborCodec();
   testCrypto();
+  testCryptoSelfTest();
   testCtap2M2AndM3(false);
   testCtap2M4(false);
   printf("ALL FIDO CTAP2 UNIT TESTS PASSED!\n");
