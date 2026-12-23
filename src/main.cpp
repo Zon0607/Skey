@@ -4310,6 +4310,12 @@ void setup() {
   loadAccounts();
   initWebServerRoutes();
 
+  // 避開 Espressif USB-Serial/JTAG 保留 PID (0x1001，Windows libwdi JTAG 驅動會劫持 MI_02)
+  // 並區分 Hybrid / FIDO-Only PID，避免 Windows usbflags 快取錯用 MS OS 2.0 bFirstInterface
+  static constexpr uint16_t USB_PID_HYBRID    = 0x40A1;
+  static constexpr uint16_t USB_PID_FIDO_ONLY = 0x40A2;
+  USB.PID(cfg.usbMode == USB_MODE_FIDO_ONLY ? USB_PID_FIDO_ONLY : USB_PID_HYBRID);
+  USB.firmwareVersion(0x0300);
   USB.productName("SKey Pro"); USB.manufacturerName("SKey");
   USB.usbPower(100); USB.usbVersion(0x0210); USB.webUSB(false);
   USB.onEvent(usbHidEventCallback);

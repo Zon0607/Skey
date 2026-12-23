@@ -47,7 +47,7 @@ PIN_CMD_GET_KEY_AGREEMENT = 0x02
 
 PING_SIZES = [0, 1, 57, 58, 1000, 2048]
 DEFAULT_VIDS = {0x303A}
-DEFAULT_PIDS = {0x1001, 0x0002}
+DEFAULT_PIDS = {0x40A1, 0x40A2, 0x1001, 0x0002}
 
 QA_LABEL = "__SKEY_QA_TEST__"
 QA_USER = "qa@skey.local"
@@ -389,6 +389,16 @@ def _validate_client_pin_readonly(res: Results, cbor_call) -> None:
     res.ok("ClientPIN getKeyAgreement OK (valid canonical COSE P-256 key)")
 
 
+def _is_windows_non_admin() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        return ctypes.windll.shell32.IsUserAnAdmin() == 0
+    except Exception:
+        return False
+
+
 def check_fido_hid(res: Results) -> None:
     backend = None
     try:
@@ -409,7 +419,10 @@ def check_fido_hid(res: Results) -> None:
             if info.get("usage_page") == FIDO_USAGE_PAGE and info.get("usage") == FIDO_USAGE
         ]
         if not candidates:
-            res.fail("No FIDO2 CTAPHID (0xF1D0) interface found via hidapi")
+            if _is_windows_non_admin():
+                res.skip("CTAPHID / CTAP2 raw HID (0xF1D0) requires Administrator privileges on Windows 10/11; re-run in an elevated terminal")
+            else:
+                res.fail("No FIDO2 CTAPHID (0xF1D0) interface found via hidapi")
             return
         chosen = next((c for c in candidates if "SKey" in (c.get("product_string") or "")), candidates[0])
         dev = hid.device()
@@ -471,7 +484,10 @@ def check_fido_hid(res: Results) -> None:
         from fido2.hid import CtapHidDevice
         devs = list(CtapHidDevice.list_devices())
         if not devs:
-            res.fail("No FIDO2 CTAPHID (0xF1D0) device found via python-fido2")
+            if _is_windows_non_admin():
+                res.skip("CTAPHID / CTAP2 raw HID (0xF1D0) requires Administrator privileges on Windows 10/11; re-run in an elevated terminal")
+            else:
+                res.fail("No FIDO2 CTAPHID (0xF1D0) device found via python-fido2")
             return
         dev = next((d for d in devs if d.descriptor.product_name and "SKey" in d.descriptor.product_name), devs[0])
         try:
