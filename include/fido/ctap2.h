@@ -2062,7 +2062,7 @@ private:
         if (!pr.readUint(pk)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
         if (pk == 2) {
           if (!parseCredDescriptorMap(pr, credId)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
-        } else if (pk == 6) {
+        } else if (pk == 3) {
           hasUser = true;
           size_t um = 0;
           if (!pr.readMapHeader(um)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);

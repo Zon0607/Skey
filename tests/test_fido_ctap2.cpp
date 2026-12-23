@@ -923,7 +923,7 @@ static void testCtap2M4(bool dumpVectors) {
   uw.writeUint(2); uw.writeMapHeader(2);
     uw.writeText("id"); uw.writeBytes(cred2.data(), cred2.size());
     uw.writeText("type"); uw.writeText("public-key");
-  uw.writeUint(6); uw.writeMapHeader(3);
+  uw.writeUint(3); uw.writeMapHeader(3);
     uw.writeText("id"); uw.writeBytes(u2, sizeof(u2));
     uw.writeText("name"); uw.writeText("bob2@webauthn.io");
     uw.writeText("displayName"); uw.writeText("Bob Updated");
