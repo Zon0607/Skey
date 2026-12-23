@@ -697,14 +697,15 @@ private:
     w.writeUint(3);
     w.writeBytes(kSkeyAaguid, sizeof(kSkeyAaguid));
 
-    // 4: options（Canonical 順序："rk" len 2, "up" len 2, "plat" len 4, "credMgmt" len 8, "clientPin" len 9）
+    // 4: options（Canonical 順序："rk" len 2, "up" len 2, "plat" len 4, "credMgmt" len 8, "clientPin" len 9, "pinUvAuthToken" len 14）
     w.writeUint(4);
-    w.writeMapHeader(5);
-    w.writeText("rk");        w.writeBool(true);
-    w.writeText("up");        w.writeBool(true);
-    w.writeText("plat");      w.writeBool(false);
-    w.writeText("credMgmt");  w.writeBool(true);
-    w.writeText("clientPin"); w.writeBool(store_.hasPin());
+    w.writeMapHeader(6);
+    w.writeText("rk");             w.writeBool(true);
+    w.writeText("up");             w.writeBool(true);
+    w.writeText("plat");           w.writeBool(false);
+    w.writeText("credMgmt");       w.writeBool(true);
+    w.writeText("clientPin");      w.writeBool(store_.hasPin());
+    w.writeText("pinUvAuthToken"); w.writeBool(true);
 
     // 5: maxMsgSize
     w.writeUint(5);
