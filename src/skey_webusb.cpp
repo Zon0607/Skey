@@ -10,6 +10,7 @@
 #include <string.h>
 #include "USBVendor.h"
 #include "esp32-hal-tinyusb.h"
+#include "tusb.h"
 
 static constexpr uint8_t  VENDOR_REQUEST_WEBUSB    = 1;
 static constexpr uint8_t  VENDOR_REQUEST_MICROSOFT = 2;
@@ -152,6 +153,7 @@ static bool writeChunkWithTimeout(const uint8_t* data, size_t len, uint32_t time
       if (!s_vendor->mounted() || (unsigned long)(millis() - start) >= timeoutMs) {
         return false;
       }
+      tud_vendor_write_flush();
       delay(1);
     }
   }
@@ -162,7 +164,9 @@ bool skeyWebUsbSendLine(const char* jsonStr, size_t len) {
   if (!jsonStr || !skeyWebUsbIsMounted()) return false;
   if (!writeChunkWithTimeout(reinterpret_cast<const uint8_t*>(jsonStr), len, 500)) return false;
   const uint8_t nl = '\n';
-  return writeChunkWithTimeout(&nl, 1, 200);
+  if (!writeChunkWithTimeout(&nl, 1, 200)) return false;
+  tud_vendor_write_flush();
+  return true;
 }
 
 #else
