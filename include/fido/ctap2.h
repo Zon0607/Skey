@@ -334,7 +334,8 @@ private:
 
   // GetNextAssertion queue (stores credIds only — no private keys kept in RAM)
   uint8_t          pendingRpIdHash_[32] = {0};
-  uint8_t          pendingCredIds_[FIDO_MAX_PENDING_GA][FIDO_RK_CRED_ID_LEN] = {{0}};
+  uint8_t          pendingCredIds_[FIDO_MAX_PENDING_GA][STATELESS_CRED_ID_LEN] = {{0}};
+  uint8_t          pendingCredLens_[FIDO_MAX_PENDING_GA] = {0};
   size_t           pendingCount_   = 0;
   size_t           pendingIdx_     = 0;
   uint8_t          pendingCdh_[32] = {0};
@@ -387,6 +388,7 @@ private:
   void clearPendingAssertions() {
     skey::secureZero(pendingRpIdHash_, sizeof(pendingRpIdHash_));
     skey::secureZero(pendingCredIds_, sizeof(pendingCredIds_));
+    skey::secureZero(pendingCredLens_, sizeof(pendingCredLens_));
     pendingCount_ = 0;
     pendingIdx_ = 0;
     pendingFlags_ = 0;
@@ -1631,6 +1633,7 @@ private:
     // 候選憑證收集（單一 slot 掃描，避免在 16KB fidoTask stack 上配置 64 筆 ResidentKeyRecord）
     ResidentKeyRecord firstMatch;
     uint8_t extraCredIds[FIDO_MAX_PENDING_GA][FIDO_RK_CRED_ID_LEN];
+    uint8_t extraAllowIdx[FIDO_MAX_PENDING_GA] = {0};
     size_t extraCount = 0;
     size_t matchCount = 0;
     bool isStatelessMatch = false;
@@ -1640,15 +1643,32 @@ private:
     if (hasAllowList) {
       uint8_t wrapKey[32] = {0};
       bool haveWrap = deriveWrapKey(wrapKey);
-      for (size_t i = 0; i < allowCount && matchCount == 0; ++i) {
+      auto isAlreadyMatched = [&](const uint8_t* cid, size_t len) -> bool {
+        if (matchCount == 0) return false;
+        const uint8_t* firstPtr = isStatelessMatch ? statelessCred.ptr : firstMatch.credId;
+        size_t firstLen = isStatelessMatch ? statelessCred.len : FIDO_RK_CRED_ID_LEN;
+        if (len == firstLen && memcmp(cid, firstPtr, len) == 0) return true;
+        for (size_t k = 0; k < extraCount; ++k) {
+          const Span& prev = allowList[extraAllowIdx[k]];
+          if (len == prev.len && memcmp(cid, prev.ptr, len) == 0) return true;
+        }
+        return false;
+      };
+      for (size_t i = 0; i < allowCount; ++i) {
+        if (isAlreadyMatched(allowList[i].ptr, allowList[i].len)) continue;
         ResidentKeyRecord rk;
         if (store_.findResidentKeyByCredId(rpIdHash, allowList[i].ptr, allowList[i].len, rk)) {
           if (rk.credProtect >= 3 && !uvVerified) { rk.wipeSecrets(); continue; }
-          matchedHasHmac = rk.hmacSecret;
-          firstMatch = rk;
-          matchCount = 1;
+          if (matchCount == 0) {
+            matchedHasHmac = rk.hmacSecret;
+            firstMatch = rk;
+            matchCount = 1;
+          } else if (extraCount < FIDO_MAX_PENDING_GA) {
+            extraAllowIdx[extraCount++] = static_cast<uint8_t>(i);
+            ++matchCount;
+          }
           rk.wipeSecrets();
-          break;
+          continue;
         }
         if (haveWrap) {
           uint8_t priv[32] = {0}, prot = 1;
@@ -1656,14 +1676,18 @@ private:
           if (unwrapStatelessCred(wrapKey, rpIdHash, allowList[i].ptr, allowList[i].len,
                                   priv, prot, slHmac)) {
             if (prot >= 3 && !uvVerified) { skey::secureZero(priv, sizeof(priv)); continue; }
-            memcpy(firstMatch.rpIdHash, rpIdHash, 32);
-            memcpy(firstMatch.privKey, priv, 32);
+            if (matchCount == 0) {
+              memcpy(firstMatch.rpIdHash, rpIdHash, 32);
+              memcpy(firstMatch.privKey, priv, 32);
+              statelessCred = allowList[i];
+              isStatelessMatch = true;
+              matchedHasHmac = slHmac;
+              matchCount = 1;
+            } else if (extraCount < FIDO_MAX_PENDING_GA) {
+              extraAllowIdx[extraCount++] = static_cast<uint8_t>(i);
+              ++matchCount;
+            }
             skey::secureZero(priv, sizeof(priv));
-            statelessCred = allowList[i];
-            isStatelessMatch = true;
-            matchedHasHmac = slHmac;
-            matchCount = 1;
-            break;
           }
         }
       }
@@ -1784,7 +1808,16 @@ private:
       pendingSignCnt_ = signCount;
       pendingExpiry_ = nowMs + NEXT_ASSERT_TTL_MS;
       for (size_t i = 0; i < extraCount; ++i) {
-        memcpy(pendingCredIds_[pendingCount_++], extraCredIds[i], FIDO_RK_CRED_ID_LEN);
+        if (hasAllowList) {
+          const Span& s = allowList[extraAllowIdx[i]];
+          if (s.len <= STATELESS_CRED_ID_LEN) {
+            memcpy(pendingCredIds_[pendingCount_], s.ptr, s.len);
+            pendingCredLens_[pendingCount_++] = static_cast<uint8_t>(s.len);
+          }
+        } else {
+          memcpy(pendingCredIds_[pendingCount_], extraCredIds[i], FIDO_RK_CRED_ID_LEN);
+          pendingCredLens_[pendingCount_++] = static_cast<uint8_t>(FIDO_RK_CRED_ID_LEN);
+        }
       }
     }
     skey::secureZero(extraCredIds, sizeof(extraCredIds));
@@ -1801,20 +1834,50 @@ private:
       clearPendingAssertions();
       return writeStatus(resp, outRespLen, CTAP2_ERR_NOT_ALLOWED);
     }
+    size_t idx = pendingIdx_++;
+    const uint8_t* cidPtr = pendingCredIds_[idx];
+    size_t cidLen = pendingCredLens_[idx];
+    bool ok = false;
+    bool uvFlag = ((pendingFlags_ & 0x04U) != 0);
+    bool includeUser = ((pendingFlags_ & 0x05U) != 0);
+
     ResidentKeyRecord rk;
-    if (!store_.findResidentKeyByCredId(pendingRpIdHash_, pendingCredIds_[pendingIdx_++],
-                                        FIDO_RK_CRED_ID_LEN, rk)) {
+    if (cidLen == FIDO_RK_CRED_ID_LEN &&
+        store_.findResidentKeyByCredId(pendingRpIdHash_, cidPtr, cidLen, rk)) {
+      ok = encodeAssertionResponse(
+          resp, maxResp, outRespLen,
+          rk.rpIdHash, rk.credId, FIDO_RK_CRED_ID_LEN,
+          rk.privKey, pendingCdh_,
+          pendingFlags_, pendingSignCnt_,
+          includeUser, rk.userId, rk.userIdLen, rk.userName, rk.userDisplayName,
+          1);
+      rk.wipeSecrets();
+    } else if (cidLen == STATELESS_CRED_ID_LEN) {
+      uint8_t wrapKey[32] = {0}, priv[32] = {0}, prot = 1;
+      bool slHmac = false;
+      bool unwrapped = deriveWrapKey(wrapKey) &&
+                       unwrapStatelessCred(wrapKey, pendingRpIdHash_, cidPtr, cidLen,
+                                           priv, prot, slHmac) &&
+                       (prot < 3 || uvFlag);
+      skey::secureZero(wrapKey, sizeof(wrapKey));
+      if (!unwrapped) {
+        skey::secureZero(priv, sizeof(priv));
+        clearPendingAssertions();
+        return writeStatus(resp, outRespLen, CTAP2_ERR_NO_CREDENTIALS);
+      }
+      ok = encodeAssertionResponse(
+          resp, maxResp, outRespLen,
+          pendingRpIdHash_, cidPtr, cidLen,
+          priv, pendingCdh_,
+          pendingFlags_, pendingSignCnt_,
+          false, nullptr, 0, nullptr, nullptr,
+          1);
+      skey::secureZero(priv, sizeof(priv));
+    } else {
       clearPendingAssertions();
       return writeStatus(resp, outRespLen, CTAP2_ERR_NO_CREDENTIALS);
     }
-    bool ok = encodeAssertionResponse(
-        resp, maxResp, outRespLen,
-        rk.rpIdHash, rk.credId, FIDO_RK_CRED_ID_LEN,
-        rk.privKey, pendingCdh_,
-        pendingFlags_, pendingSignCnt_,
-        true, rk.userId, rk.userIdLen, rk.userName, rk.userDisplayName,
-        1);
-    rk.wipeSecrets();
+
     if (pendingIdx_ >= pendingCount_) {
       clearPendingAssertions();
     }

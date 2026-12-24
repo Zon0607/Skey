@@ -1811,6 +1811,17 @@ public:
             LittleFS.rename(bakPath, path);
           }
         }
+      } else {
+        // NVS msecret 已原子切換為新 seed：冪等補齊剩餘 NVS 欄位（bkpol/signcnt/清舊 PIN）
+        Preferences prefs;
+        if (prefs.begin("skey_fido", false)) {
+          prefs.putUChar("bkpol", 1U);
+          prefs.putUInt("signcnt", 0U);
+          if (prefs.isKey("pinSet"))  prefs.remove("pinSet");
+          if (prefs.isKey("pinHash")) prefs.remove("pinHash");
+          if (prefs.isKey("pinRet"))  prefs.remove("pinRet");
+          prefs.end();
+        }
       }
     }
     clearBackupDirLocked();
@@ -1946,22 +1957,31 @@ public:
       ++movedNew;
     }
 
-    // 3. 所有新 RK 就定位後才更新 NVS；若失敗則完整回滾 RK 與 NVS
+    // 3. 所有新 RK 就定位後才原子覆寫 msecret（絕不先 prefs.clear()，避免斷電遺失舊 seed）
     Preferences prefs;
     bool prefOk = prefs.begin("skey_fido", false);
     if (prefOk) {
-      prefOk = prefs.clear() &&
-               (prefs.putBytes("msecret", seed, 32) == 32) &&
-               (prefs.putUChar("bkpol", 1U) == 1U) &&
-               (prefs.putUInt("signcnt", 0U) == sizeof(uint32_t));
+      prefOk = (prefs.putBytes("msecret", seed, 32) == 32);
+      if (prefOk) {
+        prefOk = (prefs.putUChar("bkpol", 1U) == 1U) &&
+                 (prefs.putUInt("signcnt", 0U) == sizeof(uint32_t));
+        if (prefOk && prefs.isKey("pinSet"))  prefOk = prefs.remove("pinSet");
+        if (prefOk && prefs.isKey("pinHash")) prefOk = prefs.remove("pinHash");
+        if (prefOk && prefs.isKey("pinRet"))  prefOk = prefs.remove("pinRet");
+      }
       if (!prefOk) {
-        prefs.clear();
         if (oldHasSeed) prefs.putBytes("msecret", oldSeed, 32);
+        else if (prefs.isKey("msecret")) prefs.remove("msecret");
         if (oldHasBkPol) prefs.putUChar("bkpol", oldBkPol);
+        else if (prefs.isKey("bkpol")) prefs.remove("bkpol");
         if (oldHasSignCnt) prefs.putUInt("signcnt", oldSignCnt);
+        else if (prefs.isKey("signcnt")) prefs.remove("signcnt");
         if (oldHasPinSet) prefs.putBool("pinSet", oldPinSet);
+        else if (prefs.isKey("pinSet")) prefs.remove("pinSet");
         if (oldHasPinHash) prefs.putBytes("pinHash", oldPinHash, 32);
+        else if (prefs.isKey("pinHash")) prefs.remove("pinHash");
         if (oldHasPinRet) prefs.putUChar("pinRet", oldPinRet);
+        else if (prefs.isKey("pinRet")) prefs.remove("pinRet");
       }
       prefs.end();
     }

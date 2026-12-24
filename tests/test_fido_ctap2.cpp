@@ -1410,7 +1410,72 @@ static void testSecurityHardening() {
     assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
   }
 
-  printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window, lock/perms/proto/excludeList, fail-closed retries, >8 discoverable RKs)\n");
+  // 14. Multi-match allowList (2 RKs + 1 stateless + 1 duplicate + 1 foreign ID) returns all 3 unique creds
+  {
+    auto makeOne = [&](const char* rpId, const uint8_t uid[4], const char* uname, bool rk, uint8_t flags, uint32_t ts) {
+      auto mp = pin.mac(crypto, pin.token, regCdh, 32);
+      auto req = buildMakeCredReq(rpId, regCdh, uid, 4, uname, rk,
+                                  nullptr, 0, &mp, 2, 1, -7, false, true);
+      assert(engine.handleCbor(1, req.data(), req.size(), resp, sizeof(resp), respLen, ts));
+      return extractCredIdFromMakeResp(resp, respLen, flags);
+    };
+    const uint8_t uA[4] = {0x61, 0, 0, 1}, uB[4] = {0x61, 0, 0, 2}, uC[4] = {0x61, 0, 0, 3};
+    auto idRk1 = makeOne("allow.example.com", uA, "a@allow.example.com", true, 0xC5, 12900);
+    auto idSl  = makeOne("allow.example.com", uB, "b@allow.example.com", false, 0xC5, 12901);
+    auto idRk2 = makeOne("allow.example.com", uC, "c@allow.example.com", true, 0xC5, 12902);
+    uint8_t foreign[16] = {0xFE, 0xED};
+
+    uint8_t ab[512];
+    CborWriter aw(ab, sizeof(ab));
+    aw.writeMapHeader(3);
+    aw.writeUint(1); aw.writeText("allow.example.com");
+    aw.writeUint(2); aw.writeBytes(gaCdh, 32);
+    aw.writeUint(3); aw.writeArrayHeader(5);
+      aw.writeMapHeader(2); aw.writeText("id"); aw.writeBytes(idRk1.data(), idRk1.size()); aw.writeText("type"); aw.writeText("public-key");
+      aw.writeMapHeader(2); aw.writeText("id"); aw.writeBytes(foreign, sizeof(foreign)); aw.writeText("type"); aw.writeText("public-key");
+      aw.writeMapHeader(2); aw.writeText("id"); aw.writeBytes(idSl.data(), idSl.size()); aw.writeText("type"); aw.writeText("public-key");
+      aw.writeMapHeader(2); aw.writeText("id"); aw.writeBytes(idRk1.data(), idRk1.size()); aw.writeText("type"); aw.writeText("public-key"); // duplicate
+      aw.writeMapHeader(2); aw.writeText("id"); aw.writeBytes(idRk2.data(), idRk2.size()); aw.writeText("type"); aw.writeText("public-key");
+    std::vector<uint8_t> gaReq = {CTAP2_CMD_GET_ASSERTION};
+    gaReq.insert(gaReq.end(), ab, ab + aw.length());
+
+    auto parseAssertCred = [&](const uint8_t* rbuf, size_t rlen, bool expectCount3) -> std::vector<uint8_t> {
+      assert(rbuf[0] == CTAP2_OK);
+      CborReader r(rbuf + 1, rlen - 1);
+      size_t m = 0; assert(r.readMapHeader(m));
+      std::vector<uint8_t> cid;
+      uint64_t nc = 1;
+      for (size_t i = 0; i < m; ++i) {
+        uint64_t k = 0; assert(r.readUint(k));
+        if (k == 1) {
+          size_t cm = 0; assert(r.readMapHeader(cm));
+          for (size_t j = 0; j < cm; ++j) {
+            const char* tk = nullptr; size_t tkl = 0; assert(r.readText(tk, tkl));
+            if (tkl == 2 && memcmp(tk, "id", 2) == 0) {
+              const uint8_t* p = nullptr; size_t l = 0; assert(r.readBytes(p, l));
+              cid.assign(p, p + l);
+            } else assert(r.skipValue());
+          }
+        } else if (k == 5) assert(r.readUint(nc));
+        else assert(r.skipValue());
+      }
+      if (expectCount3) assert(nc == 3);
+      return cid;
+    };
+
+    assert(engine.handleCbor(1, gaReq.data(), gaReq.size(), resp, sizeof(resp), respLen, 12910));
+    auto c1 = parseAssertCred(resp, respLen, true);
+    uint8_t nextReq[1] = {CTAP2_CMD_GET_NEXT_ASSERTION};
+    assert(engine.handleCbor(1, nextReq, 1, resp, sizeof(resp), respLen, 12911));
+    auto c2 = parseAssertCred(resp, respLen, false);
+    assert(engine.handleCbor(1, nextReq, 1, resp, sizeof(resp), respLen, 12912));
+    auto c3 = parseAssertCred(resp, respLen, false);
+    assert(c1 == idRk1 && c2 == idSl && c3 == idRk2);
+    assert(engine.handleCbor(1, nextReq, 1, resp, sizeof(resp), respLen, 12913));
+    assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
+  }
+
+  printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window, lock/perms/proto/excludeList, fail-closed retries, >8 discoverable RKs, multi-match allowList)\n");
 }
 
 int main(int argc, char** argv) {
