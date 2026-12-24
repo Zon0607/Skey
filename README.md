@@ -4,7 +4,7 @@
 
 **離線硬體密碼管理器 ・ Offline Hardware Password Manager**
 
-[![Version](https://img.shields.io/badge/version-3.0.0--beta-blue.svg)](https://github.com/Zon0607/Skey)
+[![Version](https://img.shields.io/badge/version-3.0.0--Secure-blue.svg)](https://github.com/Zon0607/Skey)
 [![Platform](https://img.shields.io/badge/platform-ESP32--S3-green.svg)](https://www.espressif.com/)
 [![License](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 [![PlatformIO](https://img.shields.io/badge/built%20with-PlatformIO-purple.svg)](https://platformio.org/)
@@ -40,8 +40,6 @@ SKey 是一款完全離線的硬體密碼管理裝置，以 ESP32-S3 為核心�
 
 ### v3.0 新功能總覽（FIDO2 / WebUSB / 新版 Web UI）
 
-> 分支：`feat/v3.0-fido2`（與 `v2.0.6-Secure` 獨立並行開發）。
-
 - **USB 雙模式（System Menu → `USB Mode`）**：
   - **`Hybrid (KBD+FIDO)`（預設）**：單一 USB 同時暴露 **HID 鍵盤**、**WebUSB 管理介面**與 **FIDO2 CTAPHID**（3 介面），插上即可直接註冊／登入 Passkey、自動打帳密／TOTP 及開啟 WebUSB 管理。
   - **`FIDO-Only`**：僅暴露 **WebUSB + FIDO2**（2 介面），供少數對 3 介面複合裝置較挑剔的行動端（iOS / 部分 Android OTG）作為備援。
@@ -51,7 +49,9 @@ SKey 是一款完全離線的硬體密碼管理裝置，以 ESP32-S3 為核心�
   - **加密 Resident Keys（Passkeys，最多 64 筆）**：支援 `credProtect` (1–3) 與 **`hmac-secret`** 擴充（磁碟／密碼庫硬體解鎖）。
   - **`CredentialManagement (0x0A)`**：支援 Chrome / Edge / OS 原生管理頁面列舉 RP、檢視／更新／刪除憑證。
   - **`FIDO Backup` 雙策略**（僅 RK 為空時可切換）：預設 `Hardware-Bound`（不可匯出、單調遞增 `signCount`）或 `Exportable Seed`（允許加密備份還原、固定 `signCount = 0`）。
+  - **OLED `Passkeys` 列表與自動鑰匙圖示**：System Menu → `Passkeys` 可檢視已收錄 Passkey 與對應 Vault 帳號，主畫面 TOTP/帳密自動偵測並顯示鑰匙圖示。
 - **WebUSB 免驅 PC 管理頁（[web/skey-web.html](web/skey-web.html)）**：
+  - 線上管理頁：[https://zon0607.github.io/Skey/](https://zon0607.github.io/Skey/)（純靜態零外部依賴，亦可透過 System Menu → `USB Notify` 開關插拔通知，預設開啟）。
   - 單檔離線零 CDN，支援鍵盤／觸控 PIN 解鎖、自動 UTC 校時、即時搜尋與排序、16 碼密碼產生、15 秒倒數明文顯示＋複製、單筆刪除 Passkey、透過 USB 修改裝置 PIN，以及 **端對端加密備份／還原（`.skeybak`，PBKDF2-SHA256 200,000 次 + AES-256-GCM）**。
   - WebUSB 需在安全環境（`https://` 或 `localhost`）開啟，本機啟動範例：
     ```bash
@@ -75,7 +75,7 @@ SKey 是一款完全離線的硬體密碼管理裝置，以 ESP32-S3 為核心�
   # 無硬體離線自測腳本本身
   python3 scripts/skey_check.py --selftest
   ```
-- **新版 Wi-Fi AP 後台 UI**：深色玻璃擬態主題、即時搜尋、無刷新 DOM 排序、摺疊新增表單、15 秒倒數顯示與全站 Toast 提示。
+- **新版 Wi-Fi AP 後台與兩頁式 OLED**：深色玻璃擬態主題、即時搜尋、無刷新 DOM 排序、摺疊新增表單、15 秒倒數顯示與全站 Toast 提示；裝置 AP 畫面採兩頁式（第 1 頁完整留白 QR Code、第 2 頁 SSID／密碼，`K1/K2` 翻頁），並提供 `AP Pass` 模式切換（預設每次隨機 8 碼，或固定綁定密碼＋登入時須在裝置按 `K3` 確認）。
 
 ---
 
