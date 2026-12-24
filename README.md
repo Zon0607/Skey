@@ -6,7 +6,7 @@
 
 [![Version](https://img.shields.io/badge/version-3.0.0--beta-blue.svg)](https://github.com/Zon0607/Skey)
 [![Platform](https://img.shields.io/badge/platform-ESP32--S3-green.svg)](https://www.espressif.com/)
-[![License](https://img.shields.io/badge/license-MIT-orange.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 [![PlatformIO](https://img.shields.io/badge/built%20with-PlatformIO-purple.svg)](https://platformio.org/)
 
 </div>
@@ -340,7 +340,7 @@ pio device monitor --baud 921600
 
 ### License
 
-MIT License © 2026 Zon0607
+GNU General Public License v3.0 (GPL-3.0) © 2026 Zon0607 — 詳見 [LICENSE](LICENSE)
 
 ---
 
@@ -644,4 +644,4 @@ Enter Main UI
 
 ### License
 
-MIT License © 2026 Zon0607
+GNU General Public License v3.0 (GPL-3.0) © 2026 Zon0607 — see [LICENSE](LICENSE)
