@@ -50,7 +50,8 @@ static constexpr uint8_t CTAP2_ERR_PIN_NOT_SET           = 0x35;
 static constexpr uint8_t CTAP2_ERR_PIN_REQUIRED          = 0x36;
 static constexpr uint8_t CTAP2_ERR_PIN_POLICY_VIOLATION  = 0x37;
 static constexpr uint8_t CTAP2_ERR_PIN_TOKEN_EXPIRED     = 0x38;
-static constexpr uint8_t CTAP2_ERR_REQUEST_TOO_LARGE     = 0x39;
+static constexpr uint8_t CTAP2_ERR_REQUEST_TOO_LARGE       = 0x39;
+static constexpr uint8_t CTAP2_ERR_UNAUTHORIZED_PERMISSION = 0x40;
 static constexpr uint8_t CTAP2_ERR_OTHER                 = 0x7F;
 
 // ClientPIN subcommands
@@ -90,7 +91,7 @@ static constexpr uint8_t STATELESS_CRED_VER    = 0x01;
 static constexpr size_t  STATELESS_PT_LEN      = 36;
 static constexpr size_t  STATELESS_CRED_ID_LEN = 1 + 12 + STATELESS_PT_LEN + 16; // 65
 
-static constexpr size_t   FIDO_MAX_CRED_LIST   = 32;
+static constexpr size_t   FIDO_MAX_CRED_LIST   = 64;
 static constexpr size_t   FIDO_MAX_RP_ID_LEN   = 255;
 static constexpr size_t   FIDO_MAX_USER_ID_LEN = 64;
 static constexpr size_t   FIDO_RK_CRED_ID_LEN  = 32;
@@ -220,6 +221,9 @@ public:
     if (cmd != CTAP2_CMD_CRED_MGMT) {
       clearCredMgmtState();
     }
+    if (locked_ && cmd != CTAP2_CMD_GET_INFO && cmd != CTAP2_CMD_CLIENT_PIN) {
+      return writeStatus(resp, outRespLen, CTAP2_ERR_NOT_ALLOWED);
+    }
 
     switch (cmd) {
       case CTAP2_CMD_GET_INFO:
@@ -270,6 +274,16 @@ public:
     clearCredMgmtState();
   }
 
+  // 鎖定狀態（未初始化或裝置鎖定／待清除時僅允許 GetInfo 與唯讀 ClientPIN）
+  void setLocked(bool locked) {
+    locked_ = locked;
+    if (locked) {
+      clearPinToken();
+      clearPendingAssertions();
+      clearCredMgmtState();
+    }
+  }
+
   // 模擬重插 USB / 斷電後清除 RAM 狀態
   void onPowerCycle() {
     pinPowerCycleRetries_ = PIN_PWR_MAX_RETRIES;
@@ -318,6 +332,7 @@ private:
   uint8_t ecdhPubY_[32] = {0};
 
   // ClientPIN session state (RAM only)
+  bool     locked_               = false;
   bool     resetWindowClosed_    = false;
   uint8_t  pinPowerCycleRetries_ = PIN_PWR_MAX_RETRIES;
   bool     pinTokenValid_        = false;
@@ -556,6 +571,7 @@ private:
   uint8_t verifyPinUvToken(uint8_t proto, const uint8_t* param, size_t paramLen,
                            const uint8_t* clientDataHash, uint8_t neededPerm,
                            const uint8_t rpIdHash[32], uint32_t nowMs) {
+    if (proto != 1 && proto != 2) return CTAP2_ERR_PIN_AUTH_INVALID;
     if (!pinTokenValid_) return CTAP2_ERR_PIN_TOKEN_EXPIRED;
     if (static_cast<int32_t>(pinTokenExpiryMs_ - nowMs) <= 0) {
       clearPinToken();
@@ -660,6 +676,10 @@ private:
         credId + 1 + 12, STATELESS_PT_LEN,
         credId + 1 + 12 + STATELESS_PT_LEN, pt);
     if (ok) {
+      if (pt[33] < 1 || pt[33] > 3) {
+        skey::secureZero(pt, sizeof(pt));
+        return false;
+      }
       memcpy(outPrivKey, pt, 32);
       outHmacSecret = (pt[32] & 0x01U) != 0;
       outCredProtect = pt[33];
@@ -690,7 +710,9 @@ private:
           if (!r.skipValue()) return false;
         }
       }
-      if (isPublicKey && idSpan.ptr && idSpan.len > 0 && outCount < maxItems) {
+      if (isPublicKey && idSpan.ptr &&
+          (idSpan.len == FIDO_RK_CRED_ID_LEN || idSpan.len == STATELESS_CRED_ID_LEN) &&
+          outCount < maxItems) {
         outList[outCount++] = idSpan;
       }
     }
@@ -804,6 +826,7 @@ private:
     const uint8_t* pinHashEnc = nullptr;     size_t pinHashEncLen = 0;
     bool hasPerms = false;
     uint64_t perms = 0;
+    bool hasRpId = false;
     const char* rpIdPtr = nullptr; size_t rpIdLen = 0;
 
     for (size_t i = 0; i < mLen; ++i) {
@@ -827,6 +850,7 @@ private:
           break;
         case 10:
           if (!r.readText(rpIdPtr, rpIdLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+          hasRpId = true;
           break;
         default:
           if (!r.skipValue()) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
@@ -861,6 +885,7 @@ private:
       return true;
     }
 
+    if (locked_) return writeStatus(resp, outRespLen, CTAP2_ERR_NOT_ALLOWED);
     if (proto != 1 && proto != 2) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_PARAMETER);
     if (!hasPeerKey) return writeStatus(resp, outRespLen, CTAP2_ERR_MISSING_PARAMETER);
 
@@ -980,9 +1005,19 @@ private:
       if (retries == 0) { shared.wipe(); return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_BLOCKED); }
       if (pinPowerCycleRetries_ == 0) { shared.wipe(); return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_AUTH_BLOCKED); }
       if (!pinHashEnc) { shared.wipe(); return writeStatus(resp, outRespLen, CTAP2_ERR_MISSING_PARAMETER); }
-      if (subCmd == PIN_CMD_GET_TOKEN_WITH_PERMS && (!hasPerms || perms == 0)) {
-        shared.wipe();
-        return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_PARAMETER);
+      if (subCmd == PIN_CMD_GET_TOKEN_WITH_PERMS) {
+        if (!hasPerms || perms == 0) {
+          shared.wipe();
+          return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_PARAMETER);
+        }
+        if ((perms & ~static_cast<uint64_t>(PERM_MC | PERM_GA | PERM_CM)) != 0) {
+          shared.wipe();
+          return writeStatus(resp, outRespLen, CTAP2_ERR_UNAUTHORIZED_PERMISSION);
+        }
+        if (hasRpId && (rpIdLen == 0 || rpIdLen > FIDO_MAX_RP_ID_LEN)) {
+          shared.wipe();
+          return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_PARAMETER);
+        }
       }
 
       // 先扣減重試次數（fail-closed）
@@ -1018,8 +1053,12 @@ private:
                            ? static_cast<uint8_t>(PERM_MC | PERM_GA)
                            : static_cast<uint8_t>(perms & 0xFFU);
       pinTokenExpiryMs_ = nowMs + PIN_TOKEN_TTL_MS;
-      if (subCmd == PIN_CMD_GET_TOKEN_WITH_PERMS && rpIdPtr && rpIdLen > 0) {
-        crypto_.sha256(reinterpret_cast<const uint8_t*>(rpIdPtr), rpIdLen, pinTokenRpHash_);
+      if (subCmd == PIN_CMD_GET_TOKEN_WITH_PERMS && hasRpId) {
+        if (!crypto_.sha256(reinterpret_cast<const uint8_t*>(rpIdPtr), rpIdLen, pinTokenRpHash_)) {
+          clearPinToken();
+          shared.wipe();
+          return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+        }
         pinTokenHasRp_ = true;
       }
 
@@ -1781,6 +1820,7 @@ private:
                              uint32_t nowMs) {
     if (!store_.hasPin()) return CTAP2_ERR_PIN_NOT_SET;
     if (!pinParam) return CTAP2_ERR_PIN_REQUIRED;
+    if (pinProto != 1 && pinProto != 2) return CTAP2_ERR_PIN_AUTH_INVALID;
     if (!pinTokenValid_) return CTAP2_ERR_PIN_TOKEN_EXPIRED;
     if (static_cast<int32_t>(pinTokenExpiryMs_ - nowMs) <= 0) {
       clearPinToken();

@@ -347,7 +347,7 @@ async function connectUsb(){
     return;
   }
   try{
-    device = await navigator.usb.requestDevice({ filters: [{ classCode: 0xFF }] });
+    device = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x303A, classCode: 0xFF }] });
     await device.open();
     if(!device.configuration) await device.selectConfiguration(1);
     itfNum = -1; epIn = -1; epOut = -1;
@@ -387,6 +387,14 @@ async function startReadLoop(){
       const res = await device.transferIn(epIn, 64);
       if(res.data && res.data.byteLength > 0){
         rxBuf += td.decode(res.data, { stream: true });
+        if(rxBuf.length > 65536){
+          rxBuf = '';
+          readLoopActive = false;
+          while(pendingResolvers.length) pendingResolvers.shift().reject(new Error('裝置回傳資料異常，已中斷連線'));
+          toast('裝置回傳資料異常，已中斷連線', 'err', 4000);
+          try{ if(device && device.opened) await device.close(); }catch(_){}
+          break;
+        }
         let idx;
         while((idx = rxBuf.indexOf('\n')) >= 0){
           const line = rxBuf.slice(0, idx).trim();
@@ -604,8 +612,11 @@ async function loadFido(){
 async function delFidoRk(k){
   if(!confirm(`確定要刪除「${k.rpId}」的 Passkey（${k.disp || k.user || 'unknown'}）嗎？`)) return;
   try{
-    const r = await rpc({ cmd: 'fido_del', credId: k.credId });
+    toast('請在 SKey 裝置上按 K3 確認刪除 Passkey...', 'ok', 10000);
+    const r = await rpc({ cmd: 'fido_del', credId: k.credId }, 35000);
     if(r.ok){ await loadFido(); toast('已刪除 Passkey', 'ok'); }
+    else if(r.err === 'denied') toast('已在裝置端取消或逾時，未刪除 Passkey', 'err');
+    else if(r.err === 'busy') toast('裝置忙碌中，請先返回瀏覽主畫面後再試', 'err');
     else toast('刪除失敗：' + (r.err || 'unknown'), 'err');
   }catch(e){ toast(e.message, 'err'); }
 }
@@ -674,8 +685,15 @@ async function revealField(f){
 }
 function genPassword(){
   const chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_';
-  const arr = new Uint32Array(16); crypto.getRandomValues(arr);
-  const pw = Array.from(arr, v => chars[v % chars.length]).join('');
+  const lim = 0x100000000 - (0x100000000 % chars.length);
+  let pw = '';
+  const arr = new Uint32Array(16);
+  while(pw.length < 16){
+    crypto.getRandomValues(arr);
+    for(let i = 0; i < arr.length && pw.length < 16; i++){
+      if(arr[i] < lim) pw += chars[arr[i] % chars.length];
+    }
+  }
   const el = document.getElementById('mPass'); el.type = 'text'; el.value = pw;
   toast('已產生 16 碼高強度密碼', 'ok');
 }
@@ -806,18 +824,25 @@ async function encryptBackupEnvelope(payloadObj, password){
   };
 }
 async function decryptBackupEnvelope(env, password){
-  if(!env || env.format !== 'skey-backup-v3' || !env.salt || !env.iv || !env.ct){
+  if(!env || env.format !== 'skey-backup-v3' || env.kdf !== 'PBKDF2-SHA256' || !env.salt || !env.iv || !env.ct){
     throw new Error('不是有效的 SKey v3 備份檔');
   }
   const salt = b64ToBytes(env.salt);
   const iv = b64ToBytes(env.iv);
   const ct = b64ToBytes(env.ct);
-  const iters = Number(env.iters) || 200000;
-  if(iters < 10000 || iters > 2000000) throw new Error('備份檔 KDF 參數異常');
+  if(salt.length !== 16 || iv.length !== 12 || ct.length <= 16){
+    throw new Error('備份檔密文格式無效');
+  }
+  const iters = env.iters;
+  if(!Number.isInteger(iters) || iters < 10000 || iters > 2000000) throw new Error('備份檔 KDF 參數異常');
   const aad = te.encode('SKeyBackup-v3');
   const key = await deriveBackupKey(password, salt, iters, ['decrypt']);
-  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, ct);
-  return JSON.parse(td.decode(pt));
+  const ptBytes = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, ct));
+  try{
+    return JSON.parse(td.decode(ptBytes));
+  }finally{
+    ptBytes.fill(0);
+  }
 }
 
 async function exportBackup(){
@@ -897,11 +922,16 @@ async function previewBackup(){
   try{
     const env = JSON.parse(await file.text());
     const data = await decryptBackupEnvelope(env, pw);
-    if(!data || data.format !== 'skey-backup-v3' || !Array.isArray(data.accounts)){
+    if(!data || data.format !== 'skey-backup-v3' || !Array.isArray(data.accounts) || data.accounts.length > 50 ||
+       !data.accounts.every(x => x && typeof x === 'object' && !Array.isArray(x))){
       throw new Error('備份內容格式無效');
     }
+    const hasFido = !!(data.fido && typeof data.fido.msecret === 'string' && Array.isArray(data.fido.rks));
+    if(data.fido && (!hasFido || data.fido.rks.length > 64 ||
+       !data.fido.rks.every(x => x && typeof x === 'object' && !Array.isArray(x)))){
+      throw new Error('備份 FIDO2 資料格式無效');
+    }
     parsedBackup = data;
-    const hasFido = !!(data.fido && data.fido.msecret && Array.isArray(data.fido.rks));
     document.getElementById('impSummary').textContent =
       `解密成功（${data.createdAt || '未知時間'}）：帳號 ${data.accounts.length} 筆` +
       (hasFido ? `，FIDO2 Passkeys ${data.fido.rks.length} 筆（含 Seed）` : '（不含 FIDO2 資料）');
@@ -926,6 +956,7 @@ async function applyBackup(){
   const pin = document.getElementById('impPin').value.trim().toUpperCase();
   if(!isValidPinChars(pin)){ err.textContent = '請輸入裝置目前的 4 碼 PIN（1/2/3/A/B/C）'; return; }
   if(!confirm('還原將覆寫所選的裝置資料，確定要繼續嗎？')) return;
+  let restoreStarted = false;
   try{
     const beginPayload = { cmd: 'backup_restore_begin', pin, restoreAccounts: doAcc, restoreFido: doFido };
     if(doFido) beginPayload.msecret = parsedBackup.fido.msecret;
@@ -937,6 +968,7 @@ async function applyBackup(){
       if(br.err === 'pin') throw new Error(`PIN 錯誤（剩餘 ${br.remain} 次機會）`);
       throw new Error('初始化還原失敗：' + (br.err || 'unknown'));
     }
+    restoreStarted = true;
     if(doAcc){
       for(let i = 0; i < parsedBackup.accounts.length; i++){
         const a = parsedBackup.accounts[i];
@@ -947,14 +979,24 @@ async function applyBackup(){
     if(doFido){
       for(let i = 0; i < parsedBackup.fido.rks.length; i++){
         const rk = parsedBackup.fido.rks[i];
-        const r = await rpc({ cmd: 'backup_put_rk', ...rk });
+        const r = await rpc({
+          cmd: 'backup_put_rk',
+          rpId: rk.rpId || '',
+          userName: rk.userName || '',
+          userDisp: rk.userDisp || '',
+          credProtect: Number(rk.credProtect) || 1,
+          hmac: !!rk.hmac,
+          rpIdHash: rk.rpIdHash || '',
+          credId: rk.credId || '',
+          privKey: rk.privKey || '',
+          userId: rk.userId || ''
+        });
         if(!r.ok) throw new Error('寫入第 ' + (i + 1) + ' 筆 Passkey 失敗：' + (r.err || 'unknown'));
       }
     }
-    if(doFido){
-      toast('請在 SKey 裝置上按 K3 確認還原 FIDO2...', 'ok', 10000);
-    }
-    const cr = await rpc({ cmd: 'backup_restore_commit' }, doFido ? 35000 : 5000);
+    toast('請在 SKey 裝置上按 K3 確認還原...', 'ok', 10000);
+    const cr = await rpc({ cmd: 'backup_restore_commit' }, 35000);
+    restoreStarted = false;
     if(!cr.ok){
       if(cr.err === 'denied') throw new Error('已在裝置端取消或逾時，未寫入還原資料');
       if(cr.err === 'busy') throw new Error('裝置忙碌中，請先返回瀏覽主畫面後再試');
@@ -966,10 +1008,14 @@ async function applyBackup(){
     await loadAccounts();
     await loadFido();
     toast('備份還原完成', 'ok');
-  }catch(e){ err.textContent = e.message || '還原失敗'; }
+  }catch(e){
+    if(restoreStarted){ try{ await rpc({ cmd: 'backup_restore_abort' }); }catch(_){} }
+    err.textContent = e.message || '還原失敗';
+  }
 }
 
 window.addEventListener('pagehide', ()=>{ hideReveal('sc'); hideReveal('pw'); });
+document.addEventListener('visibilitychange', ()=>{ if(document.hidden){ hideReveal('sc'); hideReveal('pw'); } });
 if(!navigator.usb){
   document.getElementById('connErr').textContent = NO_WEBUSB_MSG;
 }

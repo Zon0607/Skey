@@ -1204,7 +1204,88 @@ static void testSecurityHardening() {
   assert(engine.handleCbor(1, resetReq, 1, resp, sizeof(resp), respLen, 500));
   assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
 
-  printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window)\n");
+  // 8. Invalid pinProto returns PIN_AUTH_INVALID even when no pinToken is active
+  auto badMc = buildMakeCredReq("example.com", regCdh, u1, 4, "alice@example.com", false,
+                              nullptr, 0, &mcPin, 99);
+  assert(engine.handleCbor(1, badMc.data(), badMc.size(), resp, sizeof(resp), respLen, 12200));
+  assert(resp[0] == CTAP2_ERR_PIN_AUTH_INVALID);
+  auto badGa = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                    false, true, &gaPin, 99);
+  assert(engine.handleCbor(1, badGa.data(), badGa.size(), resp, sizeof(resp), respLen, 12210));
+  assert(resp[0] == CTAP2_ERR_PIN_AUTH_INVALID);
+  {
+    uint8_t cb[64];
+    CborWriter cw(cb, sizeof(cb));
+    cw.writeMapHeader(3);
+    cw.writeUint(1); cw.writeUint(CM_CMD_GET_CREDS_METADATA);
+    cw.writeUint(3); cw.writeUint(99);
+    cw.writeUint(4); cw.writeBytes(mcPin.data(), mcPin.size());
+    std::vector<uint8_t> cmReq = {CTAP2_CMD_CRED_MGMT};
+    cmReq.insert(cmReq.end(), cb, cb + cw.length());
+    assert(engine.handleCbor(1, cmReq.data(), cmReq.size(), resp, sizeof(resp), respLen, 12220));
+    assert(resp[0] == CTAP2_ERR_PIN_AUTH_INVALID);
+  }
+
+  // 9. getPinUvAuthTokenUsingPinWithPermissions validates perms and empty permissionsRpId without spending retries
+  uint8_t retriesBefore = store.retries;
+  assert(pin.getToken(crypto, engine, "246810", 0x100, nullptr, 12300) == CTAP2_ERR_UNAUTHORIZED_PERMISSION);
+  assert(pin.getToken(crypto, engine, "246810", PERM_ACFG, nullptr, 12310) == CTAP2_ERR_UNAUTHORIZED_PERMISSION);
+  assert(pin.getToken(crypto, engine, "246810", PERM_GA, "", 12320) == CTAP2_ERR_INVALID_PARAMETER);
+  assert(store.retries == retriesBefore);
+
+  // 10. excludeList padded with 40 dummy 1B IDs still catches real 32B RK
+  pin.negotiate(crypto, engine, 2);
+  assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_GA | PERM_CM, nullptr, 12400) == CTAP2_OK);
+  {
+    auto padPin = pin.mac(crypto, pin.token, regCdh, 32);
+    uint8_t eb[1024];
+    CborWriter ew(eb, sizeof(eb));
+    ew.writeMapHeader(6);
+    ew.writeUint(1); ew.writeBytes(regCdh, 32);
+    ew.writeUint(2); ew.writeMapHeader(1); ew.writeText("id"); ew.writeText("example.com");
+    ew.writeUint(3); ew.writeMapHeader(2); ew.writeText("id"); ew.writeBytes(u1, 4); ew.writeText("name"); ew.writeText("alice@example.com");
+    ew.writeUint(4); ew.writeArrayHeader(1); ew.writeMapHeader(2); ew.writeText("alg"); ew.writeInt(-7); ew.writeText("type"); ew.writeText("public-key");
+    ew.writeUint(5); ew.writeArrayHeader(41);
+    uint8_t dummy[1] = {0xAA};
+    for (int i = 0; i < 40; ++i) {
+      ew.writeMapHeader(2); ew.writeText("id"); ew.writeBytes(dummy, 1); ew.writeText("type"); ew.writeText("public-key");
+    }
+    ew.writeMapHeader(2); ew.writeText("id"); ew.writeBytes(rkCred.data(), rkCred.size()); ew.writeText("type"); ew.writeText("public-key");
+    ew.writeUint(8); ew.writeBytes(padPin.data(), padPin.size());
+    std::vector<uint8_t> mcPad = {CTAP2_CMD_MAKE_CREDENTIAL};
+    mcPad.insert(mcPad.end(), eb, eb + ew.length());
+    assert(engine.handleCbor(1, mcPad.data(), mcPad.size(), resp, sizeof(resp), respLen, 12410));
+    assert(resp[0] == CTAP2_ERR_CREDENTIAL_EXCLUDED);
+  }
+
+  // 11. setLocked(true) allows only GetInfo & read-only ClientPIN, wipes pinToken, then unlocks cleanly
+  engine.setLocked(true);
+  uint8_t giReq[1] = {CTAP2_CMD_GET_INFO};
+  assert(engine.handleCbor(1, giReq, 1, resp, sizeof(resp), respLen, 12500) && resp[0] == CTAP2_OK);
+  {
+    uint8_t rb[16];
+    CborWriter rw(rb, sizeof(rb));
+    rw.writeMapHeader(2); rw.writeUint(1); rw.writeUint(2); rw.writeUint(2); rw.writeUint(PIN_CMD_GET_RETRIES);
+    std::vector<uint8_t> gr = {CTAP2_CMD_CLIENT_PIN}; gr.insert(gr.end(), rb, rb + rw.length());
+    assert(engine.handleCbor(1, gr.data(), gr.size(), resp, sizeof(resp), respLen, 12510) && resp[0] == CTAP2_OK);
+  }
+  assert(getDevPubX().size() == 32);
+  assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 12520) == CTAP2_ERR_NOT_ALLOWED);
+  auto lockedSilent = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(), true, false);
+  assert(engine.handleCbor(1, lockedSilent.data(), lockedSilent.size(), resp, sizeof(resp), respLen, 12530));
+  assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
+  auto lockedCm = buildCredMgmtReq(CM_CMD_GET_CREDS_METADATA, {}, pin, crypto);
+  assert(engine.handleCbor(1, lockedCm.data(), lockedCm.size(), resp, sizeof(resp), respLen, 12540));
+  assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
+  assert(engine.handleCbor(1, resetReq, 1, resp, sizeof(resp), respLen, 500));
+  assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
+  engine.setLocked(false);
+  auto postUnlockStale = buildCredMgmtReq(CM_CMD_GET_CREDS_METADATA, {}, pin, crypto);
+  assert(engine.handleCbor(1, postUnlockStale.data(), postUnlockStale.size(), resp, sizeof(resp), respLen, 12550));
+  assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
+  assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 12560) == CTAP2_OK);
+
+  printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window, lock/perms/proto/excludeList)\n");
 }
 
 int main(int argc, char** argv) {
