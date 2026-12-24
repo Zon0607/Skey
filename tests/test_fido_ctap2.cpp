@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Zon0607
+
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Zon0607
 """SKey Pro v3.0 — PC-side USB / FIDO2 / WebUSB Diagnostic & QA Script.
 
 Usage:

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Zon0607
 """SKey Pro v3.0 M0 — CTAPHID USB Dual-HID PoC Verification Script.
 
 Discovers SKey Pro's FIDO2 CTAPHID interface (Usage Page 0xF1D0, Usage 0x01)

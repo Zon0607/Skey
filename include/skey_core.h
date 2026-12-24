@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Zon0607
+
 #ifndef SKEY_CORE_H
 #define SKEY_CORE_H
 
