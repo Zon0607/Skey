@@ -775,10 +775,10 @@ async function logout(){
   ['impPreview'].forEach(i=>{
     const el = document.getElementById(i); if(el) el.classList.add('hidden');
   });
-  ['searchBox','cpOld','cpNew','cpConf','expPin','expPw','expPw2','impPw','impPin','impFile','mLabel','mTotp','mUser','mPass'].forEach(i=>{
+  ['searchBox','cpOld','cpNew','cpConf','expPin','expPw','expPw2','impPw','impPin','impFile','mLabel','mTotp','mUser','mPass','apCustomPw'].forEach(i=>{
     const el = document.getElementById(i); if(el) el.value = '';
   });
-  ['pinErr','cpErr','expErr','impErr'].forEach(i=>{
+  ['pinErr','cpErr','expErr','impErr','apPwErr'].forEach(i=>{
     const el = document.getElementById(i); if(el) el.textContent = '';
   });
   document.getElementById('connPill').textContent = '未連線';

@@ -30,6 +30,8 @@ struct MockStore : IFidoStore {
   bool pinSet = false;
   uint8_t pinHash[32] = {0};
   uint8_t retries = PIN_MAX_RETRIES;
+  size_t maxRk = 8;
+  bool failSetPinRetries = false;
   std::vector<ResidentKeyRecord> rks;
 
   MockStore() {
@@ -59,12 +61,13 @@ struct MockStore : IFidoStore {
   }
   uint8_t getPinRetries() const override { return retries; }
   bool setPinRetries(uint8_t r) override {
+    if (failSetPinRetries) return false;
     retries = r;
     return true;
   }
 
   size_t residentKeyCount() const override { return rks.size(); }
-  size_t maxResidentKeys() const override { return 8; }
+  size_t maxResidentKeys() const override { return maxRk; }
   bool putResidentKey(const ResidentKeyRecord& rec) override {
     for (auto& existing : rks) {
       if (memcmp(existing.rpIdHash, rec.rpIdHash, 32) == 0 &&
@@ -1312,7 +1315,102 @@ static void testSecurityHardening() {
   assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
   assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 12560) == CTAP2_OK);
 
-  printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window, lock/perms/proto/excludeList)\n");
+  // 12. Fail closed when setPinRetries fails on both getPinToken and changePin
+  {
+    pin.negotiate(crypto, engine, 2);
+    store.failSetPinRetries = true;
+    uint8_t prevRetries = store.retries;
+    assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 12600) == CTAP2_ERR_OTHER);
+    assert(pin.changePin(crypto, engine, "246810", "135790", 12610) == CTAP2_ERR_OTHER);
+    assert(store.retries == prevRetries);
+    store.failSetPinRetries = false;
+    pin.negotiate(crypto, engine, 2);
+    assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_GA, nullptr, 12620) == CTAP2_OK);
+  }
+
+  // 13. Discoverable GetAssertion/GetNextAssertion returns all matching RKs (>8) with valid signatures
+  {
+    store.maxRk = 64;
+    for (int i = 0; i < 10; ++i) {
+      uint8_t uid[4] = {0x50, 0x00, 0x00, static_cast<uint8_t>(i)};
+      char uname[32];
+      snprintf(uname, sizeof(uname), "user%d@many.example.com", i);
+      auto mp = pin.mac(crypto, pin.token, regCdh, 32);
+      auto req = buildMakeCredReq("many.example.com", regCdh, uid, 4, uname, true,
+                                  nullptr, 0, &mp, 2, 1, -7, false, true);
+      assert(engine.handleCbor(1, req.data(), req.size(), resp, sizeof(resp), respLen, 12700 + i));
+      assert(resp[0] == CTAP2_OK);
+    }
+
+    auto verifyAndGetCredId = [&](const uint8_t* rbuf, size_t rlen, bool expectCount10) -> std::vector<uint8_t> {
+      assert(rbuf[0] == CTAP2_OK);
+      CborReader r(rbuf + 1, rlen - 1);
+      size_t m = 0; assert(r.readMapHeader(m));
+      std::vector<uint8_t> credId, authData, sig;
+      uint64_t numCreds = 1;
+      for (size_t i = 0; i < m; ++i) {
+        uint64_t k = 0; assert(r.readUint(k));
+        if (k == 1) {
+          size_t cm = 0; assert(r.readMapHeader(cm));
+          for (size_t j = 0; j < cm; ++j) {
+            const char* tk = nullptr; size_t tkl = 0; assert(r.readText(tk, tkl));
+            if (tkl == 2 && memcmp(tk, "id", 2) == 0) {
+              const uint8_t* p = nullptr; size_t l = 0; assert(r.readBytes(p, l));
+              credId.assign(p, p + l);
+            } else {
+              assert(r.skipValue());
+            }
+          }
+        } else if (k == 2) {
+          const uint8_t* p = nullptr; size_t l = 0; assert(r.readBytes(p, l));
+          authData.assign(p, p + l);
+        } else if (k == 3) {
+          const uint8_t* p = nullptr; size_t l = 0; assert(r.readBytes(p, l));
+          sig.assign(p, p + l);
+        } else if (k == 5) {
+          assert(r.readUint(numCreds));
+        } else {
+          assert(r.skipValue());
+        }
+      }
+      if (expectCount10) assert(numCreds == 10);
+      assert(credId.size() == FIDO_RK_CRED_ID_LEN);
+      // Verify ES256 signature against matching RK in store
+      bool matched = false;
+      for (const auto& rk : store.rks) {
+        if (memcmp(rk.credId, credId.data(), FIDO_RK_CRED_ID_LEN) == 0) {
+          uint8_t px[32], py[32], digest[32];
+          std::vector<uint8_t> signedData = authData;
+          signedData.insert(signedData.end(), gaCdh, gaCdh + 32);
+          assert(crypto.p256PublicFromPrivate(rk.privKey, px, py));
+          assert(crypto.sha256(signedData.data(), signedData.size(), digest));
+          assert(crypto.p256EcdsaVerifyDer(px, py, digest, sig.data(), sig.size()));
+          matched = true;
+          break;
+        }
+      }
+      assert(matched);
+      return credId;
+    };
+
+    std::vector<std::vector<uint8_t>> seen;
+    auto gaMany = buildGetAssertionReq("many.example.com", gaCdh, nullptr, 0, false, true);
+    assert(engine.handleCbor(1, gaMany.data(), gaMany.size(), resp, sizeof(resp), respLen, 12800));
+    seen.push_back(verifyAndGetCredId(resp, respLen, true));
+
+    uint8_t nextReq[1] = {CTAP2_CMD_GET_NEXT_ASSERTION};
+    for (int i = 1; i < 10; ++i) {
+      assert(engine.handleCbor(1, nextReq, 1, resp, sizeof(resp), respLen, 12800 + i));
+      auto cid = verifyAndGetCredId(resp, respLen, false);
+      for (const auto& prev : seen) assert(prev != cid);
+      seen.push_back(cid);
+    }
+    assert(seen.size() == 10);
+    assert(engine.handleCbor(1, nextReq, 1, resp, sizeof(resp), respLen, 12820));
+    assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
+  }
+
+  printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window, lock/perms/proto/excludeList, fail-closed retries, >8 discoverable RKs)\n");
 }
 
 int main(int argc, char** argv) {

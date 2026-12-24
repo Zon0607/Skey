@@ -1764,42 +1764,223 @@ public:
     return ok;
   }
 
+  void recoverInterruptedRestore() {
+    ScopedFsLock lock;
+    static constexpr const char* kPendingPath = "/fido/rk_bak/.pending";
+    if (!LittleFS.exists(kPendingPath)) return;
+
+    uint8_t pendingHash[32] = {0};
+    uint8_t phase = 0;
+    bool hasPendingHash = false;
+    File pf = LittleFS.open(kPendingPath, "r");
+    if (pf && pf.read(pendingHash, 32) == 32) {
+      hasPendingHash = true;
+      uint8_t p = 0;
+      if (pf.read(&p, 1) == 1) phase = p;
+    }
+    if (pf) pf.close();
+
+    if (hasPendingHash) {
+      uint8_t curSeed[32] = {0};
+      uint8_t curHash[32] = {0};
+      Preferences prefs;
+      if (prefs.begin("skey_fido", true) && prefs.getBytes("msecret", curSeed, 32) == 32) {
+        g_fidoCrypto.sha256(curSeed, 32, curHash);
+      }
+      prefs.end();
+      skey::secureZero(curSeed, sizeof(curSeed));
+
+      // 若 NVS 仍為舊 seed，代表還原在 NVS 提交前中斷，將舊 RK 復原回 /fido/rk
+      if (memcmp(curHash, pendingHash, 32) == 0) {
+        if (!LittleFS.exists("/fido")) LittleFS.mkdir("/fido");
+        if (!LittleFS.exists("/fido/rk")) LittleFS.mkdir("/fido/rk");
+        char path[24], bakPath[28];
+        if (phase == 1U) {
+          // Phase 1：所有舊 RK 皆已移入 /fido/rk_bak，先清空可能寫入一半的新檔再還原
+          for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+            slotPath(i, path, sizeof(path));
+            if (LittleFS.exists(path)) LittleFS.remove(path);
+          }
+        }
+        if (LittleFS.exists("/fido/rk/tmp.enc")) LittleFS.remove("/fido/rk/tmp.enc");
+        for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+          bakSlotPath(i, bakPath, sizeof(bakPath));
+          slotPath(i, path, sizeof(path));
+          if (LittleFS.exists(bakPath)) {
+            if (LittleFS.exists(path)) LittleFS.remove(path);
+            LittleFS.rename(bakPath, path);
+          }
+        }
+      }
+    }
+    clearBackupDirLocked();
+    clearImportDirLocked();
+    invalidateRkCacheLocked();
+  }
+
   bool commitRestoreFido(const uint8_t seed[32], size_t stagedCount) {
     if (!seed || stagedCount > MAX_RK_SLOTS) return false;
     ScopedFsLock lock;
+    static constexpr const char* kPendingPath = "/fido/rk_bak/.pending";
     if (!LittleFS.exists("/fido")) LittleFS.mkdir("/fido");
     if (!LittleFS.exists("/fido/rk")) LittleFS.mkdir("/fido/rk");
+    if (!LittleFS.exists("/fido/rk_bak")) LittleFS.mkdir("/fido/rk_bak");
 
-    Preferences prefs;
-    if (!prefs.begin("skey_fido", false)) return false;
-    bool prefOk = prefs.clear() &&
-                  (prefs.putBytes("msecret", seed, 32) == 32) &&
-                  (prefs.putUChar("bkpol", 1U) == 1U) &&
-                  (prefs.putUInt("signcnt", 0U) == sizeof(uint32_t));
-    prefs.end();
-    if (!prefOk) {
+    char path[24], impPath[28], bakPath[28];
+    // 先確認所有 staged 檔案皆存在，避免破壞現有資料
+    for (size_t i = 0; i < stagedCount; ++i) {
+      impSlotPath(i, impPath, sizeof(impPath));
+      if (!LittleFS.exists(impPath)) {
+        clearImportDirLocked();
+        return false;
+      }
+    }
+
+    // 備份目前 NVS 狀態（供失敗回滾）
+    uint8_t oldSeed[32] = {0}, oldPinHash[32] = {0};
+    bool oldHasSeed = false, oldHasBkPol = false, oldHasSignCnt = false;
+    bool oldHasPinSet = false, oldPinSet = false, oldHasPinHash = false, oldHasPinRet = false;
+    uint8_t oldBkPol = 0, oldPinRet = 0;
+    uint32_t oldSignCnt = 0;
+    {
+      Preferences prefs;
+      if (prefs.begin("skey_fido", true)) {
+        oldHasSeed = (prefs.getBytes("msecret", oldSeed, 32) == 32);
+        if (prefs.isKey("bkpol")) { oldBkPol = prefs.getUChar("bkpol", 0); oldHasBkPol = true; }
+        if (prefs.isKey("signcnt")) { oldSignCnt = prefs.getUInt("signcnt", 0); oldHasSignCnt = true; }
+        if (prefs.isKey("pinSet")) { oldPinSet = prefs.getBool("pinSet", false); oldHasPinSet = true; }
+        oldHasPinHash = (prefs.getBytes("pinHash", oldPinHash, 32) == 32);
+        if (prefs.isKey("pinRet")) { oldPinRet = prefs.getUChar("pinRet", 0); oldHasPinRet = true; }
+        prefs.end();
+      }
+    }
+
+    auto wipeOld = [&]() {
+      skey::secureZero(oldSeed, sizeof(oldSeed));
+      skey::secureZero(oldPinHash, sizeof(oldPinHash));
+    };
+
+    clearBackupDirLocked();
+    uint8_t pendingHash[32] = {0};
+    if (oldHasSeed) {
+      if (!g_fidoCrypto.sha256(oldSeed, 32, pendingHash)) {
+        wipeOld();
+        clearImportDirLocked();
+        return false;
+      }
+    }
+    auto writePendingMarker = [&](uint8_t phaseByte) -> bool {
+      File pf = LittleFS.open(kPendingPath, "w");
+      bool ok = pf && (pf.write(pendingHash, 32) == 32) && (pf.write(&phaseByte, 1) == 1);
+      if (pf) pf.close();
+      return ok;
+    };
+    if (!writePendingMarker(0U)) {
+      if (LittleFS.exists(kPendingPath)) LittleFS.remove(kPendingPath);
+      wipeOld();
       clearImportDirLocked();
       return false;
     }
 
-    char path[24], impPath[28];
+    // 1. 將舊 /fido/rk/*.enc 移至 /fido/rk_bak/*.enc
+    bool movedToBak[MAX_RK_SLOTS] = {false};
     for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
       slotPath(i, path, sizeof(path));
-      if (LittleFS.exists(path)) LittleFS.remove(path);
+      bakSlotPath(i, bakPath, sizeof(bakPath));
+      if (!LittleFS.exists(path)) continue;
+      if (!LittleFS.rename(path, bakPath)) {
+        for (size_t j = 0; j < i; ++j) {
+          if (movedToBak[j]) {
+            bakSlotPath(j, bakPath, sizeof(bakPath));
+            slotPath(j, path, sizeof(path));
+            LittleFS.rename(bakPath, path);
+          }
+        }
+        clearBackupDirLocked();
+        clearImportDirLocked();
+        wipeOld();
+        invalidateRkCacheLocked();
+        return false;
+      }
+      movedToBak[i] = true;
     }
     if (LittleFS.exists("/fido/rk/tmp.enc")) LittleFS.remove("/fido/rk/tmp.enc");
 
-    bool ok = true;
+    auto rollbackRk = [&](size_t newCount) {
+      for (size_t j = 0; j < newCount; ++j) {
+        slotPath(j, path, sizeof(path));
+        if (LittleFS.exists(path)) LittleFS.remove(path);
+      }
+      for (size_t j = 0; j < MAX_RK_SLOTS; ++j) {
+        if (movedToBak[j]) {
+          bakSlotPath(j, bakPath, sizeof(bakPath));
+          slotPath(j, path, sizeof(path));
+          LittleFS.rename(bakPath, path);
+        }
+      }
+    };
+
+    // 標記所有舊 RK 已備份完成（Phase 1）
+    if (!writePendingMarker(1U)) {
+      rollbackRk(0);
+      clearBackupDirLocked();
+      clearImportDirLocked();
+      wipeOld();
+      invalidateRkCacheLocked();
+      return false;
+    }
+
+    // 2. 將新 staged /fido/rk_imp/*.enc 移至 /fido/rk/*.enc
+    size_t movedNew = 0;
     for (size_t i = 0; i < stagedCount; ++i) {
       impSlotPath(i, impPath, sizeof(impPath));
       slotPath(i, path, sizeof(path));
-      if (!LittleFS.exists(impPath) || !LittleFS.rename(impPath, path)) {
-        ok = false;
+      if (!LittleFS.rename(impPath, path)) {
+        rollbackRk(movedNew);
+        clearBackupDirLocked();
+        clearImportDirLocked();
+        wipeOld();
+        invalidateRkCacheLocked();
+        return false;
       }
+      ++movedNew;
     }
+
+    // 3. 所有新 RK 就定位後才更新 NVS；若失敗則完整回滾 RK 與 NVS
+    Preferences prefs;
+    bool prefOk = prefs.begin("skey_fido", false);
+    if (prefOk) {
+      prefOk = prefs.clear() &&
+               (prefs.putBytes("msecret", seed, 32) == 32) &&
+               (prefs.putUChar("bkpol", 1U) == 1U) &&
+               (prefs.putUInt("signcnt", 0U) == sizeof(uint32_t));
+      if (!prefOk) {
+        prefs.clear();
+        if (oldHasSeed) prefs.putBytes("msecret", oldSeed, 32);
+        if (oldHasBkPol) prefs.putUChar("bkpol", oldBkPol);
+        if (oldHasSignCnt) prefs.putUInt("signcnt", oldSignCnt);
+        if (oldHasPinSet) prefs.putBool("pinSet", oldPinSet);
+        if (oldHasPinHash) prefs.putBytes("pinHash", oldPinHash, 32);
+        if (oldHasPinRet) prefs.putUChar("pinRet", oldPinRet);
+      }
+      prefs.end();
+    }
+    if (!prefOk) {
+      rollbackRk(movedNew);
+      clearBackupDirLocked();
+      clearImportDirLocked();
+      wipeOld();
+      invalidateRkCacheLocked();
+      return false;
+    }
+
+    // 4. 先移除 .pending 標記再清除備份與暫存目錄
+    if (LittleFS.exists(kPendingPath)) LittleFS.remove(kPendingPath);
+    clearBackupDirLocked();
     clearImportDirLocked();
+    wipeOld();
     invalidateRkCacheLocked();
-    return ok;
+    return true;
   }
 
   void abortRestoreFido() {
@@ -1816,6 +1997,7 @@ public:
     }
     if (LittleFS.exists("/fido/rk/tmp.enc")) LittleFS.remove("/fido/rk/tmp.enc");
     clearImportDirLocked();
+    clearBackupDirLocked();
     invalidateRkCacheLocked();
     Preferences prefs;
     if (!prefs.begin("skey_fido", false)) return false;
@@ -1839,6 +2021,10 @@ private:
     snprintf(buf, bufLen, "/fido/rk_imp/%02u.enc", static_cast<unsigned>(slot));
   }
 
+  static void bakSlotPath(size_t slot, char* buf, size_t bufLen) {
+    snprintf(buf, bufLen, "/fido/rk_bak/%02u.enc", static_cast<unsigned>(slot));
+  }
+
   void clearImportDirLocked() {
     char impPath[28];
     for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
@@ -1846,6 +2032,15 @@ private:
       if (LittleFS.exists(impPath)) LittleFS.remove(impPath);
     }
     if (LittleFS.exists("/fido/rk_imp/tmp.enc")) LittleFS.remove("/fido/rk_imp/tmp.enc");
+  }
+
+  void clearBackupDirLocked() {
+    char bakPath[28];
+    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+      bakSlotPath(i, bakPath, sizeof(bakPath));
+      if (LittleFS.exists(bakPath)) LittleFS.remove(bakPath);
+    }
+    if (LittleFS.exists("/fido/rk_bak/.pending")) LittleFS.remove("/fido/rk_bak/.pending");
   }
 
   bool getMasterSecretLocked(uint8_t out[32]) {
@@ -5145,6 +5340,7 @@ void setup() {
     showFatalError(postErr);
   }
   g_cryptoPostPassed = true;
+  g_fidoStore.recoverInterruptedRestore();
 
   initDeviceKey();
   loadConfig();
