@@ -1480,6 +1480,7 @@ private:
     bool optUp = true, optUv = false;
     const uint8_t* pinParam = nullptr;       size_t pinParamLen = 0;
     uint64_t pinProto = 0;
+    bool hasAllowList = false;
     Span allowList[FIDO_MAX_CRED_LIST];
     size_t allowCount = 0;
 
@@ -1502,6 +1503,7 @@ private:
           if (!r.readBytes(clientDataHash, clientDataHashLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
           break;
         case 3:
+          hasAllowList = true;
           if (!parseDescriptorList(r, allowList, FIDO_MAX_CRED_LIST, allowCount)) {
             return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
           }
@@ -1575,13 +1577,8 @@ private:
     if (rpIdLen == 0 || rpIdLen > FIDO_MAX_RP_ID_LEN || clientDataHashLen != 32) {
       return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_LENGTH);
     }
-    if (!optUp) {
-      if (optUv || pinParam != nullptr || hasHmacSecretReq) {
-        return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_OPTION);
-      }
-      if (allowCount == 0) {
-        return writeStatus(resp, outRespLen, CTAP2_ERR_NO_CREDENTIALS);
-      }
+    if (!optUp && (optUv || hasHmacSecretReq)) {
+      return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_OPTION);
     }
 
     uint8_t rpIdHash[32] = {0};
@@ -1599,6 +1596,12 @@ private:
     } else if (optUv) {
       return writeStatus(resp, outRespLen,
                          store_.hasPin() ? CTAP2_ERR_PIN_REQUIRED : CTAP2_ERR_PIN_NOT_SET);
+    }
+    if (!optUp && !uvVerified && !hasAllowList) {
+      return writeStatus(resp, outRespLen, CTAP2_ERR_NO_CREDENTIALS);
+    }
+    if (hasAllowList && allowCount == 0) {
+      return writeStatus(resp, outRespLen, CTAP2_ERR_NO_CREDENTIALS);
     }
 
     // 驗證並解密 hmac-secret 輸入鹽值
@@ -1635,7 +1638,7 @@ private:
     bool matchedHasHmac = false;
     Span statelessCred;
 
-    if (allowCount > 0) {
+    if (hasAllowList) {
       uint8_t wrapKey[32] = {0};
       bool haveWrap = deriveWrapKey(wrapKey);
       for (size_t i = 0; i < allowCount && matchCount == 0; ++i) {
@@ -1714,7 +1717,7 @@ private:
     }
 
     uint8_t flags = static_cast<uint8_t>((optUp ? 0x01U : 0x00U) | (uvVerified ? 0x04U : 0x00U));
-    bool includeUser = (!isStatelessMatch && optUp);
+    bool includeUser = (!isStatelessMatch && (optUp || uvVerified));
     const uint8_t* outCredId = isStatelessMatch ? statelessCred.ptr : matches[0].credId;
     size_t outCredIdLen = isStatelessMatch ? statelessCred.len : FIDO_RK_CRED_ID_LEN;
 

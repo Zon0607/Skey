@@ -525,6 +525,16 @@ int main(int argc, char** argv) {
   testDs3231Parser();
   testVaultCryptoAndMigration();
   testLockoutParsingCookieEscape();
+
+  // matchesPasskeyAccount checks
+  assert(skey::matchesPasskeyAccount("Google", "alice@gmail.com", "accounts.google.com", "alice@gmail.com", "Alice"));
+  assert(skey::matchesPasskeyAccount("Google", "alice", "google.com", "alice@gmail.com", "Alice"));
+  assert(skey::matchesPasskeyAccount("WebAuthn", "", "webauthn.io", "skey-test", "skey-test"));
+  assert(!skey::matchesPasskeyAccount("Google", "bob@gmail.com", "accounts.google.com", "alice@gmail.com", "Alice"));
+  assert(!skey::matchesPasskeyAccount("GitHub", "alice@gmail.com", "accounts.google.com", "alice@gmail.com", "Alice"));
+  assert(!skey::matchesPasskeyAccount("My Account", "", "accounts.google.com", "alice@gmail.com", "Alice"));
+  printf("[PASS] Passkey auto-match helper\n");
+
   printf("ALL C++ UNIT TESTS PASSED!\n");
   return 0;
 }

@@ -205,6 +205,20 @@ input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(56,189,248,.16)
 
     <div id="panelSettings" class="hidden">
       <div class="card">
+        <h3 style="margin:0 0 8px">Wi-Fi AP 密碼模式</h3>
+        <div class="sub" style="margin-bottom:10px">目前模式：<b id="apModeBadge">—</b>。固定模式下，登入 Wi-Fi AP 管理頁須同時通過 PIN 與裝置端 K3 確認。</div>
+        <div class="row" style="flex-wrap:wrap;margin-bottom:8px">
+          <label class="chk" style="margin-right:12px"><input type="radio" name="apModeOpt" id="apModeRand" value="rand"> 每次隨機 8 碼（預設）</label>
+          <label class="chk"><input type="radio" name="apModeOpt" id="apModeFix" value="fix"> 固定綁定密碼</label>
+        </div>
+        <div class="row" style="flex-wrap:wrap">
+          <input id="apCustomPw" type="password" maxlength="20" placeholder="自訂 8–20 碼 ASCII（留空自動產生 8 碼）" style="flex:1;min-width:200px">
+          <button class="btn-accent" onclick="saveApPw()">儲存 AP 設定</button>
+        </div>
+        <div class="err" id="apPwErr" style="text-align:left"></div>
+      </div>
+
+      <div class="card">
         <h3 style="margin:0 0 10px">修改裝置 PIN</h3>
         <div class="sub" style="margin-bottom:10px">僅接受 4 碼字元（<code>1 / 2 / 3 / A / B / C</code>）。修改後將同步登出既有 Wi-Fi AP 工作階段。</div>
         <div class="metrics" style="margin-bottom:10px">
@@ -371,6 +385,7 @@ async function connectUsb(){
     readLoopActive = true;
     startReadLoop();
     const info = await rpc({ cmd: 'info' });
+    updateApModeUi(!!info.apFixed);
     if(info.locked){
       document.getElementById('pinErr').textContent = info.perm ? '裝置已永久鎖定，請於裝置端使用 Recovery Code。' : `PIN 鎖定中，請等待 ${info.retryAfter || 60} 秒。`;
     }
@@ -682,6 +697,35 @@ async function revealField(f){
       else btn.textContent = `隱藏 (${rem}s)`;
     }, 1000);
   }finally{ btn.disabled = false; }
+}
+function updateApModeUi(isFixed){
+  const b = document.getElementById('apModeBadge');
+  if(b) b.textContent = isFixed ? '固定綁定（需裝置 K3 確認）' : '每次隨機 8 碼';
+  const rRand = document.getElementById('apModeRand');
+  const rFix = document.getElementById('apModeFix');
+  if(rRand && rFix){ rRand.checked = !isFixed; rFix.checked = isFixed; }
+}
+async function saveApPw(){
+  const err = document.getElementById('apPwErr');
+  err.textContent = '';
+  const fixed = document.getElementById('apModeFix').checked;
+  const pw = document.getElementById('apCustomPw').value;
+  if(fixed && pw.length > 0 && (pw.length < 8 || pw.length > 20)){
+    err.textContent = '固定密碼需為 8–20 碼可列印 ASCII（或留空自動產生）';
+    return;
+  }
+  try{
+    const r = await rpc(fixed ? { cmd: 'set_ap_pw', fixed: true, pw } : { cmd: 'set_ap_pw', fixed: false });
+    document.getElementById('apCustomPw').value = '';
+    if(r.ok){
+      updateApModeUi(!!r.apFixed);
+      toast('已更新 Wi-Fi AP 密碼設定（下次開啟 AP 生效）', 'ok');
+    }else if(r.err === 'pw'){
+      err.textContent = '密碼需為 8–20 碼可列印 ASCII（QR 轉義後 ≤25 字元）';
+    }else{
+      err.textContent = '儲存失敗：' + (r.err || 'unknown');
+    }
+  }catch(e){ err.textContent = e.message || '設定失敗'; }
 }
 function genPassword(){
   const chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_';

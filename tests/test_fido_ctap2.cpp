@@ -1117,12 +1117,39 @@ static void testSecurityHardening() {
     assert(resp[0] == CTAP2_ERR_INVALID_OPTION);
   }
 
-  // 2. up=false rejects pinParam
+  // 2. up=false with valid pinParam succeeds (UP=0, UV=1, signCount=0, includes user) for allowList & discoverable
   auto gaPin = pin.mac(crypto, pin.token, gaCdh, 32);
-  auto gaUpFalsePin = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
-                                           true, false, &gaPin, 2);
-  assert(engine.handleCbor(1, gaUpFalsePin.data(), gaUpFalsePin.size(), resp, sizeof(resp), respLen, 910));
-  assert(resp[0] == CTAP2_ERR_INVALID_OPTION);
+  auto checkPinSilentOk = [&](const std::vector<uint8_t>& req) {
+    assert(engine.handleCbor(1, req.data(), req.size(), resp, sizeof(resp), respLen, 910));
+    assert(resp[0] == CTAP2_OK);
+    CborReader r(resp + 1, respLen - 1);
+    size_t m = 0; assert(r.readMapHeader(m) && m == 4);
+    bool sawUser = false, sawAuth = false;
+    for (size_t i = 0; i < m; ++i) {
+      uint64_t k = 0; assert(r.readUint(k));
+      if (k == 2) {
+        const uint8_t* ad = nullptr; size_t adLen = 0;
+        assert(r.readBytes(ad, adLen) && adLen == 37);
+        assert(ad[32] == 0x04); // UP=0, UV=1
+        assert(ad[33] == 0 && ad[34] == 0 && ad[35] == 0 && ad[36] == 0);
+        sawAuth = true;
+      } else if (k == 4) {
+        sawUser = true;
+        assert(r.skipValue());
+      } else {
+        assert(r.skipValue());
+      }
+    }
+    assert(sawUser && sawAuth);
+  };
+  checkPinSilentOk(buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(), true, false, &gaPin, 2));
+  checkPinSilentOk(buildGetAssertionReq("example.com", gaCdh, nullptr, 0, true, false, &gaPin, 2));
+
+  // 2b. explicit allowList with only a 16-byte foreign ID returns NO_CREDENTIALS (no fallback to RK)
+  uint8_t foreignId[16] = {0xDE, 0xAD};
+  auto gaForeign = buildGetAssertionReq("example.com", gaCdh, foreignId, sizeof(foreignId), true, false, &gaPin, 2);
+  assert(engine.handleCbor(1, gaForeign.data(), gaForeign.size(), resp, sizeof(resp), respLen, 915));
+  assert(resp[0] == CTAP2_ERR_NO_CREDENTIALS);
 
   // 3. up=false rejects uv=true
   {

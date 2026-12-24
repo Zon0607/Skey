@@ -133,6 +133,7 @@ enum SystemMode {
   MODE_PIN_LOCKED,
   MODE_RC_WIPE,
   MODE_FIDO_PROMPT,
+  MODE_PASSKEY_LIST,
 };
 
 enum FillMode {
@@ -163,6 +164,8 @@ struct SystemConfig {
   bool    timeSyncedUtc;         // 校時旗標；RTC 掉電時重置為 false
   uint8_t usbMode;               // 0 = Hybrid (KBD+FIDO), 1 = FIDO-Only
   bool    webUsbNotify;          // true = 回報 WebUSB Landing Page 通知（預設開）
+  bool    apFixedMode;           // false = 每次隨機 AP 密碼, true = 固定綁定 AP 密碼
+  char    apFixedPwEnc[192];     // 加密儲存的固定 Wi-Fi AP 密碼
 };
 
 // ============================================================
@@ -190,7 +193,7 @@ uint8_t      deviceMasterKey[32] = {0};
 uint8_t      aesKey[32]          = {0};
 uint8_t      hmacKey[32]         = {0};
 bool         vaultV3Only         = false;
-char         wifiPassword[9]     = {0};
+char         wifiPassword[33]    = {0};
 SystemConfig cfg;
 
 // PIN 輸入
@@ -245,7 +248,8 @@ const int FILL_MENU_COUNT = 4;
 int     sysMenuSel       = 0;
 bool    sysMenuEditing   = false;
 uint8_t sysEditBackupVal = 0;
-const int SYS_MENU_COUNT = 8;
+int     passkeySel       = 0;
+const int SYS_MENU_COUNT = 10;
 
 // 填入完成提示
 unsigned long fillDoneTime  = 0;
@@ -264,7 +268,7 @@ static bool   s_rcShown      = false;
 unsigned long lastActivityMs       = 0;
 unsigned long lastWebActivityMs    = 0;
 bool          oledAsleep           = false;
-bool          oledDirty            = true;
+volatile bool oledDirty            = true;
 unsigned long webConnectedTime     = 0;
 uint32_t      lastBrowseDrawnEpoch = 0;
 unsigned long lastBrowseRtcRetryMs = 0;
@@ -274,6 +278,8 @@ uint32_t      lastDrawnLockRem     = 0;
 int           lastDrawnWipeRem     = -2;
 int           lastDrawnPinSec      = -1;
 bool          lastDrawnCharVis     = false;
+static uint8_t configPage          = 0;
+static int    lastDrawnConfigPage  = -1;
 bool          pendingRecoveryReset = false;
 
 // RTC 抗毛刺快取
@@ -864,6 +870,8 @@ bool saveConfig() {
   doc["tSync"]   = cfg.timeSyncedUtc;
   doc["usbMode"] = cfg.usbMode;
   doc["wusbNotify"] = cfg.webUsbNotify;
+  doc["apFixed"] = cfg.apFixedMode;
+  doc["apPwEnc"] = String(cfg.apFixedPwEnc);
   return writeJsonAtomic("/config.json", "/config.tmp", doc);
 }
 
@@ -881,6 +889,8 @@ void loadConfig() {
   cfg.timeSyncedUtc = false;
   cfg.usbMode = USB_MODE_HYBRID;
   cfg.webUsbNotify = true;
+  cfg.apFixedMode = false;
+  memset(cfg.apFixedPwEnc, 0, sizeof(cfg.apFixedPwEnc));
 
   if (!LittleFS.exists("/config.json")) return;
   File f = LittleFS.open("/config.json", "r");
@@ -923,6 +933,10 @@ void loadConfig() {
   cfg.timeSyncedUtc = doc["tSync"] | false;
   cfg.usbMode = (um == (int)USB_MODE_FIDO_ONLY) ? (uint8_t)USB_MODE_FIDO_ONLY : (uint8_t)USB_MODE_HYBRID;
   cfg.webUsbNotify = doc["wusbNotify"] | true;
+  cfg.apFixedMode = doc["apFixed"] | false;
+  String apEnc = doc["apPwEnc"] | "";
+  strncpy(cfg.apFixedPwEnc, apEnc.c_str(), sizeof(cfg.apFixedPwEnc) - 1);
+  cfg.apFixedPwEnc[sizeof(cfg.apFixedPwEnc) - 1] = '\0';
 
   if (cfg.isInitialized && pin.length() == PIN_LEN && salt.isEmpty()) {
     if (!commitNewPin(pin.c_str(), false)) showFatalError("PIN upgrade fail");
@@ -941,6 +955,61 @@ void generateWifiPassword() {
     wifiPassword[i] = chars[skey::randomIndex(len, espRngWrap)];
   }
   wifiPassword[8] = '\0';
+}
+
+static String escapeWifiQr(const char* in) {
+  String out;
+  if (!in) return out;
+  for (size_t i = 0; in[i] != '\0'; ++i) {
+    char c = in[i];
+    if (c == '\\' || c == ';' || c == ',' || c == '"' || c == ':') out += '\\';
+    out += c;
+  }
+  return out;
+}
+
+static bool validateApWifiPassword(const String& pw) {
+  if (pw.length() < 8 || pw.length() > 20) return false;
+  if (!skey::isPrintableAscii(std::string(pw.c_str()))) return false;
+  // QR Version 3-L (53B) 扣除 "WIFI:S:SKey-Admin;T:WPA;P:" + ";;" 後最多容納 25B 轉義後密碼
+  String esc = escapeWifiQr(pw.c_str());
+  return esc.length() <= 25;
+}
+
+static bool setFixedWifiPassword(const String& plainPw) {
+  if (!validateApWifiPassword(plainPw)) return false;
+  String enc = encrypt(plainPw);
+  if (enc.isEmpty() || enc.length() >= sizeof(cfg.apFixedPwEnc)) return false;
+  bool prevMode = cfg.apFixedMode;
+  char prevEnc[sizeof(cfg.apFixedPwEnc)];
+  memcpy(prevEnc, cfg.apFixedPwEnc, sizeof(prevEnc));
+  cfg.apFixedMode = true;
+  strncpy(cfg.apFixedPwEnc, enc.c_str(), sizeof(cfg.apFixedPwEnc) - 1);
+  cfg.apFixedPwEnc[sizeof(cfg.apFixedPwEnc) - 1] = '\0';
+  if (!saveConfig()) {
+    cfg.apFixedMode = prevMode;
+    memcpy(cfg.apFixedPwEnc, prevEnc, sizeof(cfg.apFixedPwEnc));
+    skey::secureZero(prevEnc, sizeof(prevEnc));
+    return false;
+  }
+  skey::secureZero(prevEnc, sizeof(prevEnc));
+  return true;
+}
+
+static bool clearFixedWifiPassword() {
+  bool prevMode = cfg.apFixedMode;
+  char prevEnc[sizeof(cfg.apFixedPwEnc)];
+  memcpy(prevEnc, cfg.apFixedPwEnc, sizeof(prevEnc));
+  cfg.apFixedMode = false;
+  skey::secureZero(cfg.apFixedPwEnc, sizeof(cfg.apFixedPwEnc));
+  if (!saveConfig()) {
+    cfg.apFixedMode = prevMode;
+    memcpy(cfg.apFixedPwEnc, prevEnc, sizeof(cfg.apFixedPwEnc));
+    skey::secureZero(prevEnc, sizeof(prevEnc));
+    return false;
+  }
+  skey::secureZero(prevEnc, sizeof(prevEnc));
+  return true;
 }
 
 String generateRecoveryCode() {
@@ -1487,6 +1556,7 @@ public:
     }
 
     bool ok = writeSlotLocked(static_cast<uint8_t>(targetSlot), rkKey, rec);
+    if (ok) invalidateRkCacheLocked();
     skey::secureZero(rkKey, sizeof(rkKey));
     return ok;
   }
@@ -1598,6 +1668,7 @@ public:
         tmp.wipeSecrets();
         if (match) {
           deleted = LittleFS.remove(path);
+          if (deleted) invalidateRkCacheLocked();
           break;
         }
       }
@@ -1632,6 +1703,7 @@ public:
           memset(tmp.userDisplayName, 0, sizeof(tmp.userDisplayName));
           if (userDisp) strncpy(tmp.userDisplayName, userDisp, sizeof(tmp.userDisplayName) - 1);
           updated = writeSlotLocked(static_cast<uint8_t>(i), rkKey, tmp);
+          if (updated) invalidateRkCacheLocked();
           tmp.wipeSecrets();
           break;
         }
@@ -1643,28 +1715,27 @@ public:
   }
 
   void listResidentKeyMeta(std::vector<FidoRkMeta>& outMeta) {
-    outMeta.clear();
     ScopedFsLock lock;
-    uint8_t rkKey[32] = {0};
-    if (!deriveRkKeyLocked(rkKey)) return;
+    ensureRkMetaCacheLocked();
+    outMeta = cachedRkMeta_;
+  }
 
-    skey::fido::ResidentKeyRecord tmp;
-    char path[24];
-    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
-      slotPath(i, path, sizeof(path));
-      if (!LittleFS.exists(path)) continue;
-      if (readSlotLocked(static_cast<uint8_t>(i), rkKey, tmp)) {
-        FidoRkMeta m = {};
-        memcpy(m.credId, tmp.credId, 32);
-        m.hmacSecret = tmp.hmacSecret;
-        strncpy(m.rpId, tmp.rpId, sizeof(m.rpId) - 1);
-        strncpy(m.userName, tmp.userName, sizeof(m.userName) - 1);
-        strncpy(m.userDisplayName, tmp.userDisplayName, sizeof(m.userDisplayName) - 1);
-        outMeta.push_back(m);
-        tmp.wipeSecrets();
+  void copyCachedResidentKeyMeta(std::vector<FidoRkMeta>& outMeta) {
+    ScopedFsLock lock;
+    ensureRkMetaCacheLocked();
+    outMeta = cachedRkMeta_;
+  }
+
+  bool hasMatchingPasskey(const char* accLabel, const char* accUser) {
+    if (!accLabel || accLabel[0] == '\0') return false;
+    ScopedFsLock lock;
+    ensureRkMetaCacheLocked();
+    for (const auto& m : cachedRkMeta_) {
+      if (skey::matchesPasskeyAccount(accLabel, accUser, m.rpId, m.userName, m.userDisplayName)) {
+        return true;
       }
     }
-    skey::secureZero(rkKey, sizeof(rkKey));
+    return false;
   }
 
   bool stageRestoreFidoBegin() {
@@ -1727,6 +1798,7 @@ public:
       }
     }
     clearImportDirLocked();
+    invalidateRkCacheLocked();
     return ok;
   }
 
@@ -1744,6 +1816,7 @@ public:
     }
     if (LittleFS.exists("/fido/rk/tmp.enc")) LittleFS.remove("/fido/rk/tmp.enc");
     clearImportDirLocked();
+    invalidateRkCacheLocked();
     Preferences prefs;
     if (!prefs.begin("skey_fido", false)) return false;
     bool cleared = prefs.clear();
@@ -1801,13 +1874,56 @@ private:
                     : skey::fido::BackupPolicy::HARDWARE_BOUND;
   }
 
+  mutable int8_t cachedRkCount_ = -1;
+  mutable bool cachedRkMetaValid_ = false;
+  mutable std::vector<FidoRkMeta> cachedRkMeta_;
+
+  void invalidateRkCacheLocked() {
+    cachedRkCount_ = -1;
+    cachedRkMetaValid_ = false;
+    cachedRkMeta_.clear();
+    oledDirty = true;
+  }
+
+  void ensureRkMetaCacheLocked() {
+    if (cachedRkMetaValid_) return;
+    cachedRkMeta_.clear();
+    uint8_t rkKey[32] = {0};
+    if (!deriveRkKeyLocked(rkKey)) {
+      cachedRkCount_ = 0;
+      cachedRkMetaValid_ = true;
+      return;
+    }
+    skey::fido::ResidentKeyRecord tmp;
+    char path[24];
+    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+      slotPath(i, path, sizeof(path));
+      if (!LittleFS.exists(path)) continue;
+      if (readSlotLocked(static_cast<uint8_t>(i), rkKey, tmp)) {
+        FidoRkMeta m = {};
+        memcpy(m.credId, tmp.credId, 32);
+        m.hmacSecret = tmp.hmacSecret;
+        strncpy(m.rpId, tmp.rpId, sizeof(m.rpId) - 1);
+        strncpy(m.userName, tmp.userName, sizeof(m.userName) - 1);
+        strncpy(m.userDisplayName, tmp.userDisplayName, sizeof(m.userDisplayName) - 1);
+        cachedRkMeta_.push_back(m);
+        tmp.wipeSecrets();
+      }
+    }
+    skey::secureZero(rkKey, sizeof(rkKey));
+    cachedRkCount_ = static_cast<int8_t>(cachedRkMeta_.size());
+    cachedRkMetaValid_ = true;
+  }
+
   size_t residentKeyCountLocked() const {
+    if (cachedRkCount_ >= 0) return static_cast<size_t>(cachedRkCount_);
     size_t cnt = 0;
     char path[24];
     for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
       slotPath(i, path, sizeof(path));
       if (LittleFS.exists(path)) ++cnt;
     }
+    cachedRkCount_ = static_cast<int8_t>(cnt);
     return cnt;
   }
 
@@ -2064,15 +2180,30 @@ ButtonEvt getButton() {
   if (!k1 && !k2 && !k3 && !k4) return {KEY_VAL_NONE};
 
   delay(COMBO_DETECT_MS);
-  k1 = (digitalRead(PIN_K1) == LOW);
-  k2 = (digitalRead(PIN_K2) == LOW);
-  k3 = (digitalRead(PIN_K3) == LOW);
-  k4 = (digitalRead(PIN_K4) == LOW);
+  bool a1 = (digitalRead(PIN_K1) == LOW);
+  bool a2 = (digitalRead(PIN_K2) == LOW);
+  bool a3 = (digitalRead(PIN_K3) == LOW);
+  bool a4 = (digitalRead(PIN_K4) == LOW);
+  delay(15);
+  k1 = a1 && (digitalRead(PIN_K1) == LOW);
+  k2 = a2 && (digitalRead(PIN_K2) == LOW);
+  k3 = a3 && (digitalRead(PIN_K3) == LOW);
+  k4 = a4 && (digitalRead(PIN_K4) == LOW);
+  if (!k1 && !k2 && !k3 && !k4) return {KEY_VAL_NONE};
 
   if (k1 && k2) {
     while (digitalRead(PIN_K1) == LOW || digitalRead(PIN_K2) == LOW) delay(10);
     delay(20); feedback(60, 0x00FFFF);
     return {KEY_VAL_COMBO};
+  }
+
+  // 防範 K3/K4 短按時的暫態電氣串擾：兩者同時為 LOW 時再複檢 15ms，仍並存則優先視為 K4
+  if (k3 && k4) {
+    delay(15);
+    bool r3 = (digitalRead(PIN_K3) == LOW);
+    bool r4 = (digitalRead(PIN_K4) == LOW);
+    if (r4) { k3 = false; k4 = true; }
+    else if (r3) { k3 = true; k4 = false; }
   }
 
   const int pins[4] = {PIN_K1, PIN_K2, PIN_K3, PIN_K4};
@@ -2119,6 +2250,7 @@ inline void pinBufDelChar() {
     pinBuf[--pinBufIdx] = '\0';
     pinLastCharTime     = 0;
     pinInputStart       = millis();
+    feedback(20, 0);
   }
 }
 
@@ -2247,6 +2379,13 @@ void drawFidoPrompt(const FidoPromptSnapshot& snap) {
   u8g2.drawStr(10, 63, "K3:Confirm  K4:Deny");
 }
 
+static void drawKeyIcon(int x, int y) {
+  u8g2.drawFrame(x, y, 5, 5);
+  u8g2.drawHLine(x + 5, y + 2, 6);
+  u8g2.drawVLine(x + 8, y + 3, 2);
+  u8g2.drawVLine(x + 10, y + 3, 2);
+}
+
 void drawBrowse(uint32_t totpEpoch) {
   drawClockBar(totpEpoch);
   const bool fidoOnly = (cfg.usbMode == USB_MODE_FIDO_ONLY);
@@ -2261,13 +2400,23 @@ void drawBrowse(uint32_t totpEpoch) {
   if (currentAccIdx < 0 || currentAccIdx >= (int)accounts.size()) currentAccIdx = 0;
   Account& a = accounts[currentAccIdx];
   String name   = decrypt(a.lb);
+  String user   = decrypt(a.un);
   String secret = decrypt(a.sc);
+  ScopedStringWipe wipeUser{user};
   ScopedStringWipe wipeSecret{secret};
+  bool hasPk = g_fidoStore.hasMatchingPasskey(name.c_str(), user.c_str());
 
   u8g2.setFont(u8g2_font_helvB10_tr);
   int w = u8g2.getStrWidth(name.c_str());
-  if (w > 108) { u8g2.setFont(u8g2_font_6x10_tf); w = u8g2.getStrWidth(name.c_str()); }
-  u8g2.setCursor((118 - w) / 2, 26); u8g2.print(name);
+  if (hasPk) {
+    drawKeyIcon(2, 18);
+    if (w > 98) { u8g2.setFont(u8g2_font_6x10_tf); w = u8g2.getStrWidth(name.c_str()); }
+    int tx = 16 + max(0, (100 - w) / 2);
+    u8g2.setCursor(tx, 26); u8g2.print(name);
+  } else {
+    if (w > 108) { u8g2.setFont(u8g2_font_6x10_tf); w = u8g2.getStrWidth(name.c_str()); }
+    u8g2.setCursor((118 - w) / 2, 26); u8g2.print(name);
+  }
 
   if (totpEpoch == 0) {
     u8g2.setFont(u8g2_font_6x10_tf);
@@ -2342,17 +2491,92 @@ void drawFillDone() {
   u8g2.drawStr((128 - mw) / 2, 60, fillDoneMode.c_str());
 }
 
+void drawPasskeyList() {
+  std::vector<FidoRkMeta> list;
+  g_fidoStore.copyCachedResidentKeyMeta(list);
+  int total = (int)list.size();
+
+  u8g2.setFont(u8g2_font_6x10_tf);
+  u8g2.drawStr(2, 10, "PASSKEYS");
+  char idxBuf[20];
+  if (total == 0) {
+    snprintf(idxBuf, sizeof(idxBuf), "[0/%u]", (unsigned)g_fidoStore.maxResidentKeys());
+  } else {
+    if (passkeySel < 0 || passkeySel >= total) passkeySel = 0;
+    snprintf(idxBuf, sizeof(idxBuf), "[%d/%d]", passkeySel + 1, total);
+  }
+  int iw = u8g2.getStrWidth(idxBuf);
+  u8g2.drawStr(114 - iw, 10, idxBuf);
+  u8g2.drawHLine(0, 12, 118);
+
+  if (total == 0) {
+    u8g2.setFont(u8g2_font_6x10_tf);
+    u8g2.drawStr(24, 36, "No Passkeys");
+  } else {
+    const FidoRkMeta& m = list[passkeySel];
+    drawKeyIcon(2, 20);
+    char rpDisp[19];
+    strncpy(rpDisp, m.rpId, sizeof(rpDisp) - 1);
+    rpDisp[sizeof(rpDisp) - 1] = '\0';
+    u8g2.setFont(u8g2_font_6x10_tf);
+    u8g2.drawStr(16, 26, rpDisp);
+
+    const char* primary = m.userDisplayName[0] ? m.userDisplayName : m.userName;
+    if (primary[0]) {
+      char uDisp[23];
+      strncpy(uDisp, primary, sizeof(uDisp) - 1);
+      uDisp[sizeof(uDisp) - 1] = '\0';
+      u8g2.setFont(u8g2_font_5x7_tf);
+      u8g2.drawStr(2, 38, uDisp);
+    }
+
+    // 顯示對應的 Vault 帳號名稱（若有）或第二帳號／HMAC 標籤
+    String matchedVault;
+    for (const auto& a : accounts) {
+      String lb = decrypt(a.lb);
+      String un = decrypt(a.un);
+      ScopedStringWipe wu{un};
+      if (skey::matchesPasskeyAccount(lb.c_str(), un.c_str(), m.rpId, m.userName, m.userDisplayName)) {
+        matchedVault = lb;
+        break;
+      }
+    }
+    u8g2.setFont(u8g2_font_5x7_tf);
+    if (!matchedVault.isEmpty()) {
+      String line3 = "Vault: " + matchedVault;
+      if (line3.length() > 22) line3 = line3.substring(0, 22);
+      u8g2.drawStr(2, 50, line3.c_str());
+    } else if (m.hmacSecret) {
+      u8g2.drawStr(2, 50, "Ext: hmac-secret");
+    } else if (m.userDisplayName[0] && m.userName[0] && strcmp(m.userDisplayName, m.userName) != 0) {
+      char u2[23];
+      strncpy(u2, m.userName, sizeof(u2) - 1);
+      u2[sizeof(u2) - 1] = '\0';
+      u8g2.drawStr(2, 50, u2);
+    }
+    drawPageIndicator(passkeySel, total);
+  }
+
+  u8g2.drawHLine(0, 56, 118);
+  u8g2.setFont(u8g2_font_5x7_tf);
+  u8g2.drawStr(2, 63, "K1/2:Nav  K4-Hold:Back");
+}
+
 void drawSysMenu() {
   const char* labels[SYS_MENU_COUNT] = {
     "Brightness",
     "Vibration",
     "USB Mode",
     "USB Notify",
+    "AP Pass",
+    "Passkeys",
     "FIDO Backup",
     "Recovery Code",
     "Reset PIN",
     "Factory Reset"
   };
+  const size_t rkCnt = g_fidoStore.residentKeyCount();
+  const bool fidoBkLocked = (rkCnt > 0);
 
   u8g2.setFont(u8g2_font_6x10_tf);
   u8g2.drawStr(2, 10, "SYSTEM MENU");
@@ -2394,10 +2618,27 @@ void drawSysMenu() {
       int lw = u8g2.getStrWidth(ntfStr);
       u8g2.drawStr(115 - lw, row.y, ntfStr);
     } else if (row.sel == 4) {
+      bool showFixed = (sysMenuEditing && row.isCurrent) ? (sysEditBackupVal == 1) : cfg.apFixedMode;
+      const char* apStr = showFixed ? "< Fix >" : "< Rand >";
+      u8g2.drawStr(3, row.y, labels[row.sel]);
+      int lw = u8g2.getStrWidth(apStr);
+      u8g2.drawStr(115 - lw, row.y, apStr);
+    } else if (row.sel == 5) {
+      char cntBuf[16];
+      snprintf(cntBuf, sizeof(cntBuf), "%u/%u", (unsigned)rkCnt, (unsigned)g_fidoStore.maxResidentKeys());
+      u8g2.drawStr(3, row.y, labels[row.sel]);
+      int lw = u8g2.getStrWidth(cntBuf);
+      u8g2.drawStr(115 - lw, row.y, cntBuf);
+    } else if (row.sel == 6) {
       auto pol = g_fidoStore.getBackupPolicy();
-      const char* polStr = (sysMenuEditing && row.isCurrent)
-                               ? (sysEditBackupVal == 1 ? "< Export >" : "< HW >")
-                               : (pol == skey::fido::BackupPolicy::EXPORTABLE_SEED ? "< Export >" : "< HW >");
+      const char* polStr;
+      if (fidoBkLocked) {
+        polStr = (pol == skey::fido::BackupPolicy::EXPORTABLE_SEED) ? "[Exp]" : "[HW]";
+      } else {
+        polStr = (sysMenuEditing && row.isCurrent)
+                     ? (sysEditBackupVal == 1 ? "< Exp >" : "< HW >")
+                     : (pol == skey::fido::BackupPolicy::EXPORTABLE_SEED ? "< Exp >" : "< HW >");
+      }
       u8g2.drawStr(3, row.y, labels[row.sel]);
       int lw = u8g2.getStrWidth(polStr);
       u8g2.drawStr(115 - lw, row.y, polStr);
@@ -2411,38 +2652,70 @@ void drawSysMenu() {
   u8g2.drawHLine(0, 56, 118);
   u8g2.setFont(u8g2_font_5x7_tf);
   if (sysMenuEditing) {
-    u8g2.drawStr(2, 63, "K1:+ K2:- K3:Save K4-hold:Cancel");
+    u8g2.drawStr(2, 63, "K1/2 K3:Save K4H:Back");
+  } else if (sysMenuSel == 6 && fidoBkLocked) {
+    u8g2.drawStr(2, 63, "Locked: Clear Passkeys");
   } else {
-    u8g2.drawStr(2, 63, "K3:OK  K4-hold:Back");
+    u8g2.drawStr(2, 63, "K3:OK  K4-Hold:Back");
   }
 
   drawPageIndicator(sysMenuSel, SYS_MENU_COUNT);
 }
 
 void drawConfig() {
-  u8g2.setDrawColor(1); u8g2.drawBox(30, 0, 68, 64);
-  QRCode q; uint8_t qd[qrcode_getBufferSize(3)];
-  char qrBuf[72];
-  snprintf(qrBuf, sizeof(qrBuf), "WIFI:S:SKey-Admin;T:WPA;P:%s;;", wifiPassword);
-  qrcode_initText(&q, qd, 3, 0, qrBuf);
-  int scale = 2;
-  int offX = (128 - q.size * scale) / 2;
-  int offY = (64  - q.size * scale) / 2;
-  u8g2.setDrawColor(0);
-  for (uint8_t y = 0; y < q.size; y++)
-    for (uint8_t x = 0; x < q.size; x++)
-      if (qrcode_getModule(&q, x, y))
-        u8g2.drawBox(offX + x * scale, offY + y * scale, scale, scale);
-  u8g2.setDrawColor(1);
-  u8g2.setFont(u8g2_font_4x6_tf);
-  u8g2.drawStr(1,  9, "WiFi:");
-  u8g2.drawStr(1, 18, "SKey-");
-  u8g2.drawStr(1, 27, "Admin");
-  u8g2.drawStr(1, 39, "PW:");
-  char pw1[5], pw2[5];
-  strncpy(pw1, wifiPassword, 4); pw1[4] = '\0';
-  strncpy(pw2, wifiPassword + 4, 4); pw2[4] = '\0';
-  u8g2.drawStr(1, 50, pw1); u8g2.drawStr(1, 60, pw2);
+  if (configPage == 0) {
+    // Page 1: 完整留白 QR Code（Version 3, scale 2 -> 58x58px，四周 4px 靜區）
+    u8g2.setDrawColor(1);
+    u8g2.drawBox(26, 0, 66, 64);
+    QRCode q; uint8_t qd[qrcode_getBufferSize(3)];
+    String escPw = escapeWifiQr(wifiPassword);
+    char qrBuf[72];
+    snprintf(qrBuf, sizeof(qrBuf), "WIFI:S:SKey-Admin;T:WPA;P:%s;;", escPw.c_str());
+    qrcode_initText(&q, qd, 3, 0, qrBuf);
+    int scale = 2;
+    int offX = 30;
+    int offY = 3;
+    u8g2.setDrawColor(0);
+    for (uint8_t y = 0; y < q.size; y++)
+      for (uint8_t x = 0; x < q.size; x++)
+        if (qrcode_getModule(&q, x, y))
+          u8g2.drawBox(offX + x * scale, offY + y * scale, scale, scale);
+    u8g2.setDrawColor(1);
+    u8g2.setFont(u8g2_font_4x6_tf);
+    u8g2.drawStr(2, 10, "WiFi");
+    u8g2.drawStr(2, 19, "QR");
+    u8g2.drawStr(2, 38, "1/2");
+    u8g2.drawStr(2, 50, "K1/2");
+    u8g2.drawStr(2, 59, "Info");
+    drawPageIndicator(0, 2);
+  } else {
+    // Page 2: SSID 與密碼
+    u8g2.setFont(u8g2_font_6x10_tf);
+    u8g2.drawStr(2, 10, "AP INFO");
+    u8g2.setFont(u8g2_font_5x7_tf);
+    u8g2.drawStr(76, 10, cfg.apFixedMode ? "FIX 2/2" : "DYN 2/2");
+    u8g2.drawHLine(0, 12, 118);
+
+    u8g2.setFont(u8g2_font_6x10_tf);
+    u8g2.drawStr(2, 26, "SSID:");
+    u8g2.drawStr(34, 26, "SKey-Admin");
+
+    u8g2.drawStr(2, 40, "PW:");
+    size_t pwLen = strlen(wifiPassword);
+    if (pwLen <= 14) {
+      u8g2.drawStr(24, 40, wifiPassword);
+    } else {
+      char l1[15];
+      strncpy(l1, wifiPassword, 14); l1[14] = '\0';
+      u8g2.drawStr(24, 40, l1);
+      u8g2.drawStr(24, 51, wifiPassword + 14);
+    }
+
+    u8g2.drawHLine(0, 56, 118);
+    u8g2.setFont(u8g2_font_5x7_tf);
+    u8g2.drawStr(2, 63, "K1/2:QR  K4H:Exit");
+    drawPageIndicator(1, 2);
+  }
 }
 
 void drawWebConnected() {
@@ -2718,6 +2991,9 @@ void handleWebRoot() {
   h += "<div class='card' style='max-width:360px;margin:28px auto;'>"
        "<h2 style='text-align:center'>&#128273; SKey Pro v3.0</h2>"
        "<p class='sub' style='text-align:center;margin:4px 0 12px'>輸入裝置 PIN（支援鍵盤 1/2/3/A/B/C）</p>";
+  if (cfg.apFixedMode) {
+    h += "<p class='sub' style='text-align:center;color:#7dd3fc;margin:0 0 8px'>固定 Wi-Fi 模式：送出 PIN 後請在裝置按 K3 確認</p>";
+  }
   if (pinLocked) {
     h += "<div class='msg-error'>Device permanently locked. Use Recovery Code on device.</div>";
   } else {
@@ -2734,19 +3010,25 @@ void handleWebRoot() {
        "var err=document.getElementById('loginErr');"
        "err.innerText='';"
        "if(p.length!==4){err.innerText='Enter 4 chars';return;}"
+       + String(cfg.apFixedMode ? "err.innerText='請按裝置 K3 確認...';" : "") +
        "fetch('/auth',{method:'POST',"
        "headers:{'Content-Type':'application/x-www-form-urlencoded'},"
        "body:'pin='+encodeURIComponent(p)})"
        ".then(r=>r.json()).then(d=>{"
        "if(d.ok){location.href='/manage';}"
        "else{_p_lpin=[];_upd_lpin();"
-       "if(d.perm){err.innerText='Device permanently locked. Use Recovery Code on device.';}"
+       "if(d.denied){err.innerText='已在裝置端拒絕或逾時';}"
+       "else if(d.perm){err.innerText='Device permanently locked. Use Recovery Code on device.';}"
        "else if(d.locked){err.innerText='Too many attempts. Locked for '+(d.retryAfter||60)+'s.';}"
        "else{err.innerText='Wrong PIN ('+d.remain+' left)';}}})"
        ".catch(()=>{err.innerText='Connection error';});}"
        "</script></body></html>";
   server.send(200, "text/html; charset=utf-8", h);
 }
+
+static bool promptPhysicalConfirm(const char* title, const char* line1,
+                                  const char* line2, uint32_t timeoutMs,
+                                  bool forWebUsb);
 
 void handleWebAuth() {
   touchWebActivity();
@@ -2774,6 +3056,12 @@ void handleWebAuth() {
   pin.toUpperCase();
   if (verifyPinString(pin)) {
     notePinSuccess();
+    if (cfg.apFixedMode &&
+        !promptPhysicalConfirm("AP LOGIN?", "Confirm on SKey", "Fixed AP Mode", 30000, false)) {
+      server.send(200, "application/json", "{\"ok\":false,\"denied\":true}");
+      markOledDirty();
+      return;
+    }
     generateSessionToken();
     server.sendHeader("Set-Cookie",
       String("sk=") + webSessionToken + "; Path=/; HttpOnly; SameSite=Strict");
@@ -2826,6 +3114,10 @@ void handleWebManage() {
   else if (errCode == "idx")   h += "<div class='msg-error'>Account not found or invalid ID.</div>";
   else if (errCode == "full")  h += "<div class='msg-error'>Account limit reached (max 50).</div>";
   else if (errCode == "save")  h += "<div class='msg-error'>Failed to save vault.</div>";
+  else if (errCode == "ap_pw") h += "<div class='msg-error'>AP 密碼需為 8–20 碼可列印 ASCII（且 QR 轉義後 ≤25 字元）。</div>";
+  if (server.arg("msg") == "ap_saved") {
+    h += "<div class='card' style='color:#86efac;border-color:#166534;padding:9px 12px;font-size:13px'>已更新 Wi-Fi AP 密碼設定（下次重啟 AP 生效）。</div>";
+  }
 
   uint32_t devUtc = rtcEpochNow();
   String devTimeStr = "RTC Read Error";
@@ -2941,6 +3233,19 @@ void handleWebManage() {
          "<button type='submit' class='btn-ok btn-full'>&#10003; 儲存帳號</button>"
          "</form></details></div>";
   }
+
+  h += "<div class='card'><details><summary>Wi-Fi AP 密碼設定（" +
+       String(cfg.apFixedMode ? "固定綁定" : "每次隨機") + "）</summary>"
+       "<form action='/appw' method='POST' style='margin-top:10px;'>"
+       "<input type='hidden' name='_csrf' value='" + csrf + "'>"
+       "<label class='chk-row'><input type='radio' name='mode' value='rand'" +
+       String(cfg.apFixedMode ? "" : " checked") + "> 每次開啟 AP 產生隨機 8 碼密碼（預設）</label>"
+       "<label class='chk-row'><input type='radio' name='mode' value='fix'" +
+       String(cfg.apFixedMode ? " checked" : "") + "> 固定綁定密碼（登入需 PIN + 裝置 K3 確認）</label>"
+       "<div class='sub'>自訂固定密碼（8–20 碼 ASCII，留空則自動產生 8 碼）</div>"
+       "<input name='pw' type='password' maxlength='20' placeholder='留空自動產生或輸入 8–20 碼'>"
+       "<button type='submit' class='btn-blue btn-full'>&#10003; 儲存 AP 設定</button>"
+       "</form></details></div>";
 
   h += "<div class='row' style='justify-content:space-between;margin-top:10px;'>"
        "<a href='/changepin'><button type='button' class='btn-blue'>變更 PIN</button></a>"
@@ -3553,6 +3858,40 @@ void handleWebMoveDown() {
   server.send(200, "text/plain", "OK");
 }
 
+void handleWebApPw() {
+  touchWebActivity();
+  sendNoCacheHeaders();
+  if (!checkCsrf()) { server.send(403, "text/plain", "Forbidden"); return; }
+  String mode = server.arg("mode");
+  if (mode == "rand") {
+    if (!clearFixedWifiPassword()) {
+      server.sendHeader("Location", "/manage?err=save", true);
+    } else {
+      server.sendHeader("Location", "/manage?msg=ap_saved", true);
+    }
+    server.send(302, "text/plain", "");
+    return;
+  }
+  String pw = server.arg("pw");
+  ScopedStringWipe wp{pw};
+  if (pw.isEmpty()) {
+    char savedPw[sizeof(wifiPassword)];
+    memcpy(savedPw, wifiPassword, sizeof(savedPw));
+    generateWifiPassword();
+    pw = String(wifiPassword);
+    memcpy(wifiPassword, savedPw, sizeof(wifiPassword));
+    skey::secureZero(savedPw, sizeof(savedPw));
+  }
+  if (!validateApWifiPassword(pw)) {
+    server.sendHeader("Location", "/manage?err=ap_pw", true);
+  } else if (!setFixedWifiPassword(pw)) {
+    server.sendHeader("Location", "/manage?err=save", true);
+  } else {
+    server.sendHeader("Location", "/manage?msg=ap_saved", true);
+  }
+  server.send(302, "text/plain", "");
+}
+
 void initWebServerRoutes() {
   const char* hdrs[] = {"Cookie"};
   server.collectHeaders(hdrs, 1);
@@ -3568,6 +3907,7 @@ void initWebServerRoutes() {
   server.on("/reveal",       HTTP_POST, handleWebReveal);
   server.on("/update",       HTTP_POST, handleWebUpdate);
   server.on("/add",          HTTP_POST, handleWebAdd);
+  server.on("/appw",         HTTP_POST, handleWebApPw);
   server.on("/changepin",    handleWebChangePin);
   server.on("/verifyoldpin", HTTP_POST, handleWebVerifyOldPin);
   server.on("/updatepin",    HTTP_POST, handleWebUpdatePin);
@@ -3580,7 +3920,23 @@ void initWebServerRoutes() {
 
 void startWebServer() {
   if (webServerRunning) return;
-  generateWifiPassword();
+  if (cfg.apFixedMode) {
+    String decPw = cfg.apFixedPwEnc[0] ? decrypt(String(cfg.apFixedPwEnc)) : String("");
+    ScopedStringWipe wp{decPw};
+    if (!validateApWifiPassword(decPw)) {
+      generateWifiPassword();
+      String genPw(wifiPassword);
+      ScopedStringWipe wg{genPw};
+      setFixedWifiPassword(genPw);
+    } else {
+      strncpy(wifiPassword, decPw.c_str(), sizeof(wifiPassword) - 1);
+      wifiPassword[sizeof(wifiPassword) - 1] = '\0';
+    }
+  } else {
+    generateWifiPassword();
+  }
+  configPage = 0;
+  lastDrawnConfigPage = -1;
   WiFi.mode(WIFI_AP);
   WiFi.softAP("SKey-Admin", wifiPassword, 1, 0, 1);
   dnsServer.start(53, "*", WiFi.softAPIP());
@@ -3690,13 +4046,24 @@ static bool checkWebUsbSession(const char* tok) {
   return ok;
 }
 
-static bool promptWebUsbPhysicalConfirm(const char* title, const char* line1,
-                                        const char* line2, uint32_t timeoutMs = 30000) {
-  if (!cfg.isInitialized || pinLocked || rcWipePending ||
-      webServerRunning || isFidoPromptActive() ||
-      currentMode != MODE_BROWSE) {
+static bool promptPhysicalConfirm(const char* title, const char* line1,
+                                  const char* line2, uint32_t timeoutMs,
+                                  bool forWebUsb) {
+  if (!cfg.isInitialized || pinLocked || rcWipePending || isFidoPromptActive()) {
     return false;
   }
+  if (forWebUsb) {
+    if (webServerRunning || currentMode != MODE_BROWSE) return false;
+  } else {
+    if (!webServerRunning || (currentMode != MODE_CONFIG && currentMode != MODE_WEB_CONNECTED)) {
+      return false;
+    }
+  }
+
+  auto keepAlive = [&]() {
+    return forWebUsb ? (skeyWebUsbIsMounted() && !webUsbResetPending)
+                     : webServerRunning;
+  };
 
   g_webUsbPromptActive = true;
   recordActivity();
@@ -3741,7 +4108,7 @@ static bool promptWebUsbPhysicalConfirm(const char* title, const char* line1,
   while (digitalRead(PIN_K1) == LOW || digitalRead(PIN_K2) == LOW ||
          digitalRead(PIN_K3) == LOW || digitalRead(PIN_K4) == LOW) {
     unsigned long elapsed = millis() - entryMs;
-    if (!skeyWebUsbIsMounted() || webUsbResetPending || elapsed >= timeoutMs) {
+    if (!keepAlive() || elapsed >= timeoutMs) {
       g_webUsbPromptActive = false;
       lastDrawnMode = -1;
       markOledDirty();
@@ -3759,7 +4126,7 @@ static bool promptWebUsbPhysicalConfirm(const char* title, const char* line1,
   unsigned long promptStartMs = millis();
   bool waitRelease = false;
   while ((unsigned long)(millis() - entryMs) < timeoutMs) {
-    if (!skeyWebUsbIsMounted() || webUsbResetPending) break;
+    if (!keepAlive()) break;
     bool anyDown = (digitalRead(PIN_K1) == LOW || digitalRead(PIN_K2) == LOW ||
                     digitalRead(PIN_K3) == LOW || digitalRead(PIN_K4) == LOW);
     if (waitRelease) {
@@ -3801,6 +4168,11 @@ static bool promptWebUsbPhysicalConfirm(const char* title, const char* line1,
   markOledDirty();
   recordActivity();
   return approved;
+}
+
+static bool promptWebUsbPhysicalConfirm(const char* title, const char* line1,
+                                        const char* line2, uint32_t timeoutMs = 30000) {
+  return promptPhysicalConfirm(title, line1, line2, timeoutMs, true);
 }
 
 static void sendWebUsbJson(JsonDocument& doc) {
@@ -3854,6 +4226,7 @@ static void handleWebUsbLoop() {
     resp["postOk"] = g_cryptoPostPassed;
     resp["usbMode"] = cfg.usbMode;
     resp["webUsbNotify"] = cfg.webUsbNotify;
+    resp["apFixed"] = cfg.apFixedMode;
     resp["perm"] = pinLocked;
     uint32_t retryAfter = remainingLockSeconds(pinLockUntil, millis());
     resp["locked"] = pinLocked || (retryAfter > 0);
@@ -4226,6 +4599,40 @@ static void handleWebUsbLoop() {
           g_fidoClearCachesPending = true;
           resp["ok"] = true;
         }
+      }
+    }
+    sendWebUsbJson(resp);
+    return;
+  }
+
+  if (strcmp(cmd, "set_ap_pw") == 0) {
+    JsonDocument resp;
+    bool wantFixed = req["fixed"] | false;
+    if (!wantFixed) {
+      if (clearFixedWifiPassword()) {
+        resp["ok"] = true;
+        resp["apFixed"] = false;
+      } else {
+        resp["ok"] = false; resp["err"] = "save";
+      }
+    } else {
+      String pw = req["pw"] | "";
+      ScopedStringWipe wp{pw};
+      if (pw.isEmpty()) {
+        char savedPw[sizeof(wifiPassword)];
+        memcpy(savedPw, wifiPassword, sizeof(savedPw));
+        generateWifiPassword();
+        pw = String(wifiPassword);
+        memcpy(wifiPassword, savedPw, sizeof(wifiPassword));
+        skey::secureZero(savedPw, sizeof(savedPw));
+      }
+      if (!validateApWifiPassword(pw)) {
+        resp["ok"] = false; resp["err"] = "pw";
+      } else if (!setFixedWifiPassword(pw)) {
+        resp["ok"] = false; resp["err"] = "save";
+      } else {
+        resp["ok"] = true;
+        resp["apFixed"] = true;
       }
     }
     sendWebUsbJson(resp);
@@ -5224,6 +5631,7 @@ void loop() {
       rcBuf[--rcBufIdx] = '\0';
       pinLastCharTime = 0;
       pinInputStart = millis();
+      feedback(20, 0);
     } else if (e.val == KEY_VAL_BACK) {
       skey::secureZero(rcBuf, sizeof(rcBuf)); rcBufIdx = 0;
       currentMode = pinLocked ? MODE_PIN_LOCKED : MODE_BROWSE;
@@ -5413,21 +5821,27 @@ void loop() {
         else if (sysMenuSel == 1) { sysMenuEditing = true; sysEditBackupVal = cfg.vibration; }
         else if (sysMenuSel == 2) { sysMenuEditing = true; sysEditBackupVal = cfg.usbMode; }
         else if (sysMenuSel == 3) { sysMenuEditing = true; sysEditBackupVal = cfg.webUsbNotify ? 1 : 0; }
-        else if (sysMenuSel == 4) {
+        else if (sysMenuSel == 4) { sysMenuEditing = true; sysEditBackupVal = cfg.apFixedMode ? 1 : 0; }
+        else if (sysMenuSel == 5) {
+          passkeySel = 0;
+          currentMode = MODE_PASSKEY_LIST;
+          feedback(40, 0);
+        }
+        else if (sysMenuSel == 6) {
           if (g_fidoStore.residentKeyCount() > 0) {
-            feedback(300, 0xFF0000); // 需先 Reset 清空 Passkeys 才可切換備份策略
+            feedback(80, 0xFF0000); // 需先 Reset 清空 Passkeys 才可切換備份策略
           } else {
             sysMenuEditing = true;
             sysEditBackupVal = static_cast<uint8_t>(g_fidoStore.getBackupPolicy());
           }
         }
-        else if (sysMenuSel == 5) {
+        else if (sysMenuSel == 7) {
           currentMode = MODE_RECOVERY_INPUT;
           skey::secureZero(rcBuf, sizeof(rcBuf)); rcBufIdx = 0;
           pinLastCharTime = 0; pinInputStart = millis();
         }
-        else if (sysMenuSel == 6) { currentMode = MODE_PIN_SETTING; clearPinBuf(); }
-        else if (sysMenuSel == 7) { currentMode = MODE_FACTORY_PIN; clearPinBuf(); }
+        else if (sysMenuSel == 8) { currentMode = MODE_PIN_SETTING; clearPinBuf(); }
+        else if (sysMenuSel == 9) { currentMode = MODE_FACTORY_PIN; clearPinBuf(); }
       } else if (e.val == KEY_VAL_BACK) {
         currentMode = MODE_BROWSE;
       }
@@ -5453,6 +5867,33 @@ void loop() {
         feedback(50, 0xFF6600);
       }
     } else if (sysMenuSel == 4) {
+      if (e.val == '1' || e.val == '2') {
+        sysEditBackupVal = (sysEditBackupVal == 1) ? 0 : 1;
+        feedback(20, 0);
+      } else if (e.val == '3') {
+        bool wantFixed = (sysEditBackupVal == 1);
+        bool ok = true;
+        if (wantFixed != cfg.apFixedMode) {
+          if (wantFixed) {
+            char savedPw[sizeof(wifiPassword)];
+            memcpy(savedPw, wifiPassword, sizeof(savedPw));
+            generateWifiPassword();
+            String genPw(wifiPassword);
+            memcpy(wifiPassword, savedPw, sizeof(wifiPassword));
+            skey::secureZero(savedPw, sizeof(savedPw));
+            ScopedStringWipe wg{genPw};
+            ok = setFixedWifiPassword(genPw);
+          } else {
+            ok = clearFixedWifiPassword();
+          }
+        }
+        sysMenuEditing = false;
+        feedback(ok ? 100 : 300, ok ? 0x00FF00 : 0xFF0000);
+      } else if (e.val == KEY_VAL_BACK) {
+        sysMenuEditing = false;
+        feedback(50, 0xFF6600);
+      }
+    } else if (sysMenuSel == 6) {
       if (e.val == '1' || e.val == '2') {
         sysEditBackupVal = (sysEditBackupVal == 1) ? 0 : 1;
         feedback(20, 0);
@@ -5594,9 +6035,34 @@ void loop() {
     }
     break;
 
+  case MODE_PASSKEY_LIST: {
+    int total = (int)g_fidoStore.residentKeyCount();
+    if (e.val == '1' && total > 1) {
+      passkeySel = (passkeySel - 1 + total) % total;
+      feedback(20, 0);
+    } else if (e.val == '2' && total > 1) {
+      passkeySel = (passkeySel + 1) % total;
+      feedback(20, 0);
+    } else if (e.val == KEY_VAL_BACK) {
+      currentMode = MODE_SYS_MENU;
+    }
+    break;
+  }
+
   case MODE_CONFIG:
+    if (e.val == '1' || e.val == '2') {
+      configPage = (configPage == 0) ? 1 : 0;
+      markOledDirty();
+      feedback(20, 0);
+    } else if (e.val == KEY_VAL_BACK) {
+      stopWebServer();
+      currentMode = MODE_BROWSE;
+      feedback(100, 0xFF0000);
+    }
+    break;
+
   case MODE_WEB_CONNECTED:
-    if (e.val == KEY_VAL_BACK || e.val == KEY_VAL_DEL) {
+    if (e.val == KEY_VAL_BACK) {
       stopWebServer();
       currentMode = MODE_BROWSE;
       feedback(100, 0xFF0000);
@@ -5667,6 +6133,7 @@ void loop() {
 
   bool needRedraw = oledDirty ||
                     (lastDrawnMode != (int)currentMode) ||
+                    (currentMode == MODE_CONFIG && configPage != lastDrawnConfigPage) ||
                     (e.val != KEY_VAL_NONE) ||
                     (hasCountdown && curPinSec != lastDrawnPinSec) ||
                     (isPinInputScreen && curCharVis != lastDrawnCharVis);
@@ -5679,12 +6146,14 @@ void loop() {
   lastDrawnAccIdx = currentAccIdx;
   lastDrawnPinSec = curPinSec;
   lastDrawnCharVis = curCharVis;
+  if (currentMode == MODE_CONFIG) lastDrawnConfigPage = configPage;
 
   u8g2.clearBuffer();
   switch (currentMode) {
     case MODE_FILL_MENU:      drawFillMenu();                                        break;
     case MODE_FILL_DONE:      drawFillDone();                                        break;
     case MODE_SYS_MENU:       drawSysMenu();                                         break;
+    case MODE_PASSKEY_LIST:   drawPasskeyList();                                     break;
     case MODE_CONFIG:         drawConfig();                                          break;
     case MODE_WEB_CONNECTED:  drawWebConnected();                                    break;
     case MODE_FIRST_BOOT:     drawFirstBoot(s_recoveryCode);                         break;
