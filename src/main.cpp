@@ -159,6 +159,7 @@ struct SystemConfig {
   int16_t timezoneOffsetMinutes; // 僅供 OLED 顯示；TOTP 固定使用 UTC epoch
   bool    timeSyncedUtc;         // 校時旗標；RTC 掉電時重置為 false
   uint8_t usbMode;               // 0 = Hybrid (KBD+FIDO), 1 = FIDO-Only
+  bool    webUsbNotify;          // true = 回報 WebUSB Landing Page 通知（預設開）
 };
 
 // ============================================================
@@ -227,7 +228,7 @@ const int FILL_MENU_COUNT = 4;
 int     sysMenuSel       = 0;
 bool    sysMenuEditing   = false;
 uint8_t sysEditBackupVal = 0;
-const int SYS_MENU_COUNT = 7;
+const int SYS_MENU_COUNT = 8;
 
 // 填入完成提示
 unsigned long fillDoneTime  = 0;
@@ -836,6 +837,7 @@ bool saveConfig() {
   doc["tzMin"]   = cfg.timezoneOffsetMinutes;
   doc["tSync"]   = cfg.timeSyncedUtc;
   doc["usbMode"] = cfg.usbMode;
+  doc["wusbNotify"] = cfg.webUsbNotify;
   return writeJsonAtomic("/config.json", "/config.tmp", doc);
 }
 
@@ -852,6 +854,7 @@ void loadConfig() {
   cfg.timezoneOffsetMinutes = 0;
   cfg.timeSyncedUtc = false;
   cfg.usbMode = USB_MODE_HYBRID;
+  cfg.webUsbNotify = true;
 
   if (!LittleFS.exists("/config.json")) return;
   File f = LittleFS.open("/config.json", "r");
@@ -893,6 +896,7 @@ void loadConfig() {
   cfg.timezoneOffsetMinutes = (tz >= -720 && tz <= 840) ? (int16_t)tz : 0;
   cfg.timeSyncedUtc = doc["tSync"] | false;
   cfg.usbMode = (um == (int)USB_MODE_FIDO_ONLY) ? (uint8_t)USB_MODE_FIDO_ONLY : (uint8_t)USB_MODE_HYBRID;
+  cfg.webUsbNotify = doc["wusbNotify"] | true;
 
   if (cfg.isInitialized && pin.length() == PIN_LEN && salt.isEmpty()) {
     if (!commitNewPin(pin.c_str(), false)) showFatalError("PIN upgrade fail");
@@ -2245,6 +2249,7 @@ void drawSysMenu() {
     "Brightness",
     "Vibration",
     "USB Mode",
+    "USB Notify",
     "FIDO Backup",
     "Recovery Code",
     "Reset PIN",
@@ -2286,6 +2291,11 @@ void drawSysMenu() {
       int lw = u8g2.getStrWidth(modeStr);
       u8g2.drawStr(115 - lw, row.y, modeStr);
     } else if (row.sel == 3) {
+      const char* ntfStr = cfg.webUsbNotify ? "< ON >" : "< OFF >";
+      u8g2.drawStr(3, row.y, labels[row.sel]);
+      int lw = u8g2.getStrWidth(ntfStr);
+      u8g2.drawStr(115 - lw, row.y, ntfStr);
+    } else if (row.sel == 4) {
       auto pol = g_fidoStore.getBackupPolicy();
       const char* polStr = (sysMenuEditing && row.isCurrent)
                                ? (sysEditBackupVal == 1 ? "< Export >" : "< HW >")
@@ -3598,6 +3608,7 @@ static void handleWebUsbLoop() {
     resp["fw"] = "3.0.0-m4";
     resp["postOk"] = g_cryptoPostPassed;
     resp["usbMode"] = cfg.usbMode;
+    resp["webUsbNotify"] = cfg.webUsbNotify;
     resp["perm"] = pinLocked;
     uint32_t retryAfter = remainingLockSeconds(pinLockUntil, millis());
     resp["locked"] = pinLocked || (retryAfter > 0);
@@ -4327,7 +4338,7 @@ void setup() {
   }
   // 介面順序由 esp32-hal-tinyusb.c 枚舉決定：HID(IF0) -> VENDOR(IF1/0) -> CUSTOM(FIDO)
   uint8_t webUsbItf = (cfg.usbMode == USB_MODE_HYBRID) ? 1 : 0;
-  if (!skeyWebUsbInit(webUsbItf)) showFatalError("WebUSB init fail");
+  if (!skeyWebUsbInit(webUsbItf, cfg.webUsbNotify)) showFatalError("WebUSB init fail");
   if (!skeyFidoUsbInit()) showFatalError("FIDO USB init fail");
   USB.begin();
   if (xTaskCreate(fidoTaskMain, "fido", 12288, nullptr, 3, nullptr) != pdPASS) {
@@ -4930,7 +4941,8 @@ void loop() {
         if (sysMenuSel == 0) { sysMenuEditing = true; sysEditBackupVal = cfg.brightness; }
         else if (sysMenuSel == 1) { sysMenuEditing = true; sysEditBackupVal = cfg.vibration; }
         else if (sysMenuSel == 2) { sysMenuEditing = true; sysEditBackupVal = cfg.usbMode; }
-        else if (sysMenuSel == 3) {
+        else if (sysMenuSel == 3) { sysMenuEditing = true; sysEditBackupVal = cfg.webUsbNotify ? 1 : 0; }
+        else if (sysMenuSel == 4) {
           if (g_fidoStore.residentKeyCount() > 0) {
             feedback(300, 0xFF0000); // 需先 Reset 清空 Passkeys 才可切換備份策略
           } else {
@@ -4938,17 +4950,38 @@ void loop() {
             sysEditBackupVal = static_cast<uint8_t>(g_fidoStore.getBackupPolicy());
           }
         }
-        else if (sysMenuSel == 4) {
+        else if (sysMenuSel == 5) {
           currentMode = MODE_RECOVERY_INPUT;
           skey::secureZero(rcBuf, sizeof(rcBuf)); rcBufIdx = 0;
           pinLastCharTime = 0; pinInputStart = millis();
         }
-        else if (sysMenuSel == 5) { currentMode = MODE_PIN_SETTING; clearPinBuf(); }
-        else if (sysMenuSel == 6) { currentMode = MODE_FACTORY_PIN; clearPinBuf(); }
+        else if (sysMenuSel == 6) { currentMode = MODE_PIN_SETTING; clearPinBuf(); }
+        else if (sysMenuSel == 7) { currentMode = MODE_FACTORY_PIN; clearPinBuf(); }
       } else if (e.val == KEY_VAL_BACK) {
         currentMode = MODE_BROWSE;
       }
     } else if (sysMenuSel == 3) {
+      if (e.val == '1' || e.val == '2') {
+        cfg.webUsbNotify = !cfg.webUsbNotify;
+        feedback(20, 0);
+      } else if (e.val == '3') {
+        if ((cfg.webUsbNotify ? 1 : 0) != sysEditBackupVal) {
+          if (!saveConfig()) {
+            cfg.webUsbNotify = (sysEditBackupVal != 0);
+            sysMenuEditing = false;
+            feedback(300, 0xFF0000);
+            break;
+          }
+          skeyWebUsbSetLandingEnabled(cfg.webUsbNotify);
+        }
+        sysMenuEditing = false;
+        feedback(100, 0x00FF00);
+      } else if (e.val == KEY_VAL_BACK) {
+        cfg.webUsbNotify = (sysEditBackupVal != 0);
+        sysMenuEditing = false;
+        feedback(50, 0xFF6600);
+      }
+    } else if (sysMenuSel == 4) {
       if (e.val == '1' || e.val == '2') {
         sysEditBackupVal = (sysEditBackupVal == 1) ? 0 : 1;
         feedback(20, 0);

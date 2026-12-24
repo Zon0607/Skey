@@ -5,7 +5,10 @@
 #include <stdint.h>
 
 // 在 USB.begin() 之前呼叫，註冊 WebUSB Vendor 介面（修正 WinUSB bFirstInterface）
-bool skeyWebUsbInit(uint8_t expectedItfNum);
+bool skeyWebUsbInit(uint8_t expectedItfNum, bool enableLandingPage = true);
+
+// 動態切換是否回應 WebUSB Landing Page 請求（STALL 即抑制瀏覽器通知，不影響連線）
+void skeyWebUsbSetLandingEnabled(bool enabled);
 
 // 目前 WebUSB Vendor 介面是否已完成主機 USB 列舉
 bool skeyWebUsbIsMounted();

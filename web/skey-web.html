@@ -145,7 +145,7 @@ input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(56,189,248,.16)
 
   <section id="viewConnect" class="card hero">
     <h2>透過 USB 直接管理你的 SKey Pro</h2>
-    <p>無須開啟 Wi-Fi、無須安裝驅動。支援 Chrome / Edge（Windows、macOS、Linux、Android）。<br>連線後請輸入裝置 4 碼 PIN（1 / 2 / 3 / A / B / C）即可解鎖管理。</p>
+    <p>無須開啟 Wi-Fi、無須安裝驅動。支援 Chrome / Edge / Brave 等 Chromium 瀏覽器（Firefox / Safari / iOS 請改用裝置內建 Wi-Fi AP：<code>SKey-Admin</code>）。<br>所有通訊僅在本機瀏覽器與 USB 裝置之間完成，資料不會上傳至網站伺服器。</p>
     <button class="btn-accent" style="padding:12px 26px;font-size:15px" onclick="connectUsb()">連接 SKey USB</button>
     <div class="err" id="connErr"></div>
   </section>
@@ -334,10 +334,12 @@ function switchTab(t){
   if(t === 'fido' || t === 'settings') loadFido();
 }
 
+const NO_WEBUSB_MSG = '此瀏覽器不支援 WebUSB（Firefox / Safari 不支援）。請改用 Chrome / Edge / Brave 開啟本頁，或在 SKey Pro 開啟 Wi-Fi AP（SKey-Admin）管理。';
+
 async function connectUsb(){
   document.getElementById('connErr').textContent = '';
   if(!navigator.usb){
-    document.getElementById('connErr').textContent = '此瀏覽器不支援 WebUSB，請使用 Chrome 或 Edge。';
+    document.getElementById('connErr').textContent = NO_WEBUSB_MSG;
     return;
   }
   try{
@@ -927,6 +929,9 @@ async function applyBackup(){
 }
 
 window.addEventListener('pagehide', ()=>{ hideReveal('sc'); hideReveal('pw'); });
+if(!navigator.usb){
+  document.getElementById('connErr').textContent = NO_WEBUSB_MSG;
+}
 </script>
 </body>
 </html>

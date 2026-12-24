@@ -1,0 +1,41 @@
+name: Deploy WebUSB Console to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+      - feat/v3.0-fido2
+    paths:
+      - 'web/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - name: Stage static site
+        run: |
+          mkdir -p site
+          cp web/skey-web.html site/index.html
+          cp web/skey-web.html site/skey-web.html
+          touch site/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4

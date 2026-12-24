@@ -66,7 +66,8 @@ static WebUsbUrlDesc s_urlDesc = {
     "zon0607.github.io/Skey"
 };
 
-static USBVendor* s_vendor      = nullptr;
+static USBVendor*    s_vendor         = nullptr;
+static volatile bool s_landingEnabled = true;
 static char       s_lineBuf[WEBUSB_LINE_MAX];
 static size_t     s_lineLen     = 0;
 static bool       s_lineDrop    = false;
@@ -75,6 +76,7 @@ static bool webUsbControlRequestCb(uint8_t rhport, uint8_t stage,
                                    arduino_usb_control_request_t const* request) {
   if (!request || !s_vendor) return false;
   if (request->bRequest == VENDOR_REQUEST_WEBUSB) {
+    if (!s_landingEnabled) return false;
     if (stage == CONTROL_STAGE_SETUP) {
       s_urlDesc.bLength = static_cast<uint8_t>(3 + strlen(s_urlDesc.url));
       return s_vendor->sendResponse(rhport, request, &s_urlDesc, s_urlDesc.bLength);
@@ -90,7 +92,8 @@ static bool webUsbControlRequestCb(uint8_t rhport, uint8_t stage,
   return false;
 }
 
-bool skeyWebUsbInit(uint8_t expectedItfNum) {
+bool skeyWebUsbInit(uint8_t expectedItfNum, bool enableLandingPage) {
+  s_landingEnabled = enableLandingPage;
   if (s_vendor) return true;
   s_msOs20Desc[22] = expectedItfNum;
   s_vendor = new USBVendor(64);
@@ -101,6 +104,10 @@ bool skeyWebUsbInit(uint8_t expectedItfNum) {
   s_lineLen = 0;
   s_lineDrop = false;
   return true;
+}
+
+void skeyWebUsbSetLandingEnabled(bool enabled) {
+  s_landingEnabled = enabled;
 }
 
 bool skeyWebUsbIsMounted() {
@@ -171,7 +178,8 @@ bool skeyWebUsbSendLine(const char* jsonStr, size_t len) {
 
 #else
 
-bool skeyWebUsbInit(uint8_t) { return false; }
+bool skeyWebUsbInit(uint8_t, bool) { return false; }
+void skeyWebUsbSetLandingEnabled(bool) {}
 bool skeyWebUsbIsMounted() { return false; }
 bool skeyWebUsbPollLine(char*, size_t) { return false; }
 bool skeyWebUsbSendLine(const char*, size_t) { return false; }
