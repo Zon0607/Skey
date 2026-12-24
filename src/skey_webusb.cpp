@@ -13,6 +13,7 @@
 #include <string.h>
 #include "USBVendor.h"
 #include "esp32-hal-tinyusb.h"
+#include "skey_core.h"
 #include "tusb.h"
 
 static constexpr uint8_t  VENDOR_REQUEST_WEBUSB    = 1;
@@ -117,6 +118,17 @@ bool skeyWebUsbIsMounted() {
   return s_vendor && s_vendor->mounted();
 }
 
+void skeyWebUsbResetRx() {
+  skey::secureZero(s_lineBuf, sizeof(s_lineBuf));
+  s_lineLen = 0;
+  s_lineDrop = false;
+  if (s_vendor) {
+    while (s_vendor->available() > 0) {
+      (void)s_vendor->read();
+    }
+  }
+}
+
 bool skeyWebUsbPollLine(char* outBuf, size_t maxLen) {
   if (!s_vendor || !outBuf || maxLen < 2) return false;
   while (s_vendor->available() > 0) {
@@ -132,13 +144,13 @@ bool skeyWebUsbPollLine(char* outBuf, size_t maxLen) {
       size_t copyLen = (s_lineLen < maxLen - 1) ? s_lineLen : (maxLen - 1);
       memcpy(outBuf, s_lineBuf, copyLen);
       outBuf[copyLen] = '\0';
-      memset(s_lineBuf, 0, s_lineLen);
+      skey::secureZero(s_lineBuf, s_lineLen);
       s_lineLen = 0;
       return true;
     }
     if (s_lineDrop) continue;
     if (s_lineLen >= sizeof(s_lineBuf) - 1) {
-      memset(s_lineBuf, 0, s_lineLen);
+      skey::secureZero(s_lineBuf, s_lineLen);
       s_lineLen = 0;
       s_lineDrop = true;
       continue;
@@ -186,6 +198,7 @@ void skeyWebUsbSetLandingEnabled(bool) {}
 bool skeyWebUsbIsMounted() { return false; }
 bool skeyWebUsbPollLine(char*, size_t) { return false; }
 bool skeyWebUsbSendLine(const char*, size_t) { return false; }
+void skeyWebUsbResetRx() {}
 
 #endif // CONFIG_TINYUSB_ENABLED && CONFIG_TINYUSB_VENDOR_ENABLED
 #endif // ARDUINO_ARCH_ESP32

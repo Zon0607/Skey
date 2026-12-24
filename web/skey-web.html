@@ -5,6 +5,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
 <title>SKey Pro v3.0 — WebUSB Console</title>
 <style>
 :root{
@@ -219,9 +220,10 @@ input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(56,189,248,.16)
         <h3 style="margin:0 0 8px">匯出加密備份（.skeybak）</h3>
         <div class="sub" id="expPolicyNote" style="margin-bottom:10px">備份檔於本機瀏覽器使用 PBKDF2-SHA256（200,000 次）+ AES-256-GCM 加密，裝置與網頁皆不外傳金鑰。</div>
         <label class="chk" style="margin-bottom:10px">
-          <input type="checkbox" id="expIncludeFido"> 包含 FIDO2 Passkey Seed 與憑證（僅 <b>Exportable Seed</b> 模式可匯出）
+          <input type="checkbox" id="expIncludeFido"> 包含 FIDO2 Passkey Seed 與憑證（僅 <b>Exportable Seed</b> 模式可匯出，匯出時需在裝置按 K3 確認）
         </label>
         <div class="metrics" style="margin-bottom:10px">
+          <div class="field" style="margin:0"><label>裝置目前 4 碼 PIN</label><input id="expPin" type="password" maxlength="4" placeholder="****"></div>
           <div class="field" style="margin:0"><label>備份密碼（至少 8 碼）</label><input id="expPw" type="password" placeholder="請輸入強密碼"></div>
           <div class="field" style="margin:0"><label>確認備份密碼</label><input id="expPw2" type="password" placeholder="再次輸入"></div>
         </div>
@@ -302,10 +304,10 @@ let readLoopActive = false, pendingResolvers = [], rxBuf = '';
 let devUtc = 0, devTz = 0, clockTimer = null, revTimers = {};
 const td = new TextDecoder(), te = new TextEncoder();
 
-function toast(msg, type=''){
+function toast(msg, type='', ms=2400){
   const el = document.getElementById('toast');
   el.textContent = msg; el.className = 'toast show ' + type;
-  clearTimeout(el._t); el._t = setTimeout(()=>{ el.className = 'toast'; }, 2400);
+  clearTimeout(el._t); el._t = setTimeout(()=>{ el.className = 'toast'; }, ms);
 }
 function pad2(n){ return n < 10 ? '0' + n : '' + n; }
 function fmtTz(m){ const s = m < 0 ? '-' : '+'; const a = Math.abs(m); return `UTC${s}${Math.floor(a/60)}:${pad2(a%60)}`; }
@@ -405,7 +407,7 @@ async function startReadLoop(){
   }
 }
 
-async function rpc(payload){
+async function rpc(payload, timeoutMs = 5000){
   if(!device || !device.opened) throw new Error('USB 未連線');
   if(sessionToken && !payload.tok) payload.tok = sessionToken;
   const bytes = te.encode(JSON.stringify(payload) + '\n');
@@ -419,7 +421,7 @@ async function rpc(payload){
       const i = pendingResolvers.indexOf(entry);
       if(i >= 0) pendingResolvers.splice(i, 1);
       reject(new Error('裝置回應逾時'));
-    }, 5000);
+    }, timeoutMs);
     pendingResolvers.push(entry);
   });
   try{
@@ -701,6 +703,22 @@ async function logout(){
   while(pendingResolvers.length) pendingResolvers.shift().reject(new Error('已中斷連線'));
   try{ if(device && device.opened) await device.close(); }catch(_){}
   device = null;
+  closeModal();
+  accounts = []; fidoData = null; parsedBackup = null;
+  rxBuf = ''; pinArr = []; updPin();
+  devUtc = 0; devTz = 0;
+  ['accList','fidoList','impSummary','accBadge','fidoBadge'].forEach(i=>{
+    const el = document.getElementById(i); if(el) el.innerHTML = '';
+  });
+  ['impPreview'].forEach(i=>{
+    const el = document.getElementById(i); if(el) el.classList.add('hidden');
+  });
+  ['searchBox','cpOld','cpNew','cpConf','expPin','expPw','expPw2','impPw','impPin','impFile','mLabel','mTotp','mUser','mPass'].forEach(i=>{
+    const el = document.getElementById(i); if(el) el.value = '';
+  });
+  ['pinErr','cpErr','expErr','impErr'].forEach(i=>{
+    const el = document.getElementById(i); if(el) el.textContent = '';
+  });
   document.getElementById('connPill').textContent = '未連線';
   document.getElementById('connPill').className = 'pill';
   ['btnSync','btnLogout','clockPill'].forEach(i=>document.getElementById(i).classList.add('hidden'));
@@ -805,23 +823,37 @@ async function decryptBackupEnvelope(env, password){
 async function exportBackup(){
   const err = document.getElementById('expErr');
   err.textContent = '';
+  const pin = document.getElementById('expPin').value.trim().toUpperCase();
   const pw = document.getElementById('expPw').value;
   const pw2 = document.getElementById('expPw2').value;
+  if(!isValidPinChars(pin)){ err.textContent = '請輸入裝置目前的 4 碼 PIN（1/2/3/A/B/C）'; return; }
   if(pw.length < 8){ err.textContent = '備份密碼至少需 8 個字元'; return; }
   if(pw !== pw2){ err.textContent = '兩次輸入的備份密碼不一致'; return; }
   try{
-    const info = await rpc({ cmd: 'backup_begin' });
-    if(!info.ok) throw new Error('無法讀取備份資訊');
+    const info = await rpc({ cmd: 'backup_begin', pin });
+    document.getElementById('expPin').value = '';
+    if(!info.ok){
+      if(info.perm) throw new Error('裝置已永久鎖定');
+      if(info.locked) throw new Error(`PIN 鎖定中，請等待 ${info.retryAfter || 60} 秒`);
+      if(info.err === 'pin') throw new Error(`PIN 錯誤（剩餘 ${info.remain} 次機會）`);
+      throw new Error('無法讀取備份資訊：' + (info.err || 'unknown'));
+    }
     const accList = [];
     for(let i = 0; i < info.accCount; i++){
       const a = await rpc({ cmd: 'backup_get_acc', idx: i });
-      if(!a.ok) throw new Error('讀取第 ' + (i + 1) + ' 筆帳號失敗');
+      if(!a.ok) throw new Error(a.err === 'reauth' ? '匯出授權已逾時，請重新輸入 PIN' : '讀取第 ' + (i + 1) + ' 筆帳號失敗');
       accList.push({ l: a.l, u: a.u, p: a.p, s: a.s });
     }
     let fidoObj = null;
     if(document.getElementById('expIncludeFido').checked && info.exportable){
-      const f = await rpc({ cmd: 'backup_get_fido' });
-      if(!f.ok) throw new Error('此裝置為 Hardware-Bound，無法匯出 FIDO2 Seed');
+      toast('請在 SKey 裝置上按 K3 確認匯出 FIDO2...', 'ok', 10000);
+      const f = await rpc({ cmd: 'backup_get_fido' }, 35000);
+      if(!f.ok){
+        if(f.err === 'denied') throw new Error('已在裝置端取消或逾時，未匯出 FIDO2 Seed');
+        if(f.err === 'busy') throw new Error('裝置忙碌中，請先返回瀏覽主畫面後再試');
+        if(f.err === 'reauth') throw new Error('匯出授權已逾時，請重新輸入 PIN');
+        throw new Error('此裝置為 Hardware-Bound，無法匯出 FIDO2 Seed');
+      }
       const rks = [];
       for(let i = 0; i < f.rkCount; i++){
         const rk = await rpc({ cmd: 'backup_get_rk', idx: i });
@@ -919,8 +951,15 @@ async function applyBackup(){
         if(!r.ok) throw new Error('寫入第 ' + (i + 1) + ' 筆 Passkey 失敗：' + (r.err || 'unknown'));
       }
     }
-    const cr = await rpc({ cmd: 'backup_restore_commit' });
-    if(!cr.ok) throw new Error('提交還原失敗：' + (cr.err || 'unknown'));
+    if(doFido){
+      toast('請在 SKey 裝置上按 K3 確認還原 FIDO2...', 'ok', 10000);
+    }
+    const cr = await rpc({ cmd: 'backup_restore_commit' }, doFido ? 35000 : 5000);
+    if(!cr.ok){
+      if(cr.err === 'denied') throw new Error('已在裝置端取消或逾時，未寫入還原資料');
+      if(cr.err === 'busy') throw new Error('裝置忙碌中，請先返回瀏覽主畫面後再試');
+      throw new Error('提交還原失敗：' + (cr.err || 'unknown'));
+    }
     parsedBackup = null;
     document.getElementById('impPw').value = '';
     document.getElementById('impPreview').classList.add('hidden');

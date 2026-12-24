@@ -573,7 +573,7 @@ class WebUsbClient:
         raise TimeoutError(f"WebUSB RPC timeout for cmd={payload.get('cmd')}")
 
 
-def check_webusb(res: Results, dev, vendor_info, full_mode: bool, pin: str | None) -> None:
+def check_webusb(res: Results, dev, vendor_info, full_mode: bool, pin: str | None, interactive: bool = False) -> None:
     if dev is None or vendor_info is None:
         res.skip("WebUSB Vendor RPC checks (no pyusb vendor interface)")
         return
@@ -650,7 +650,7 @@ def check_webusb(res: Results, dev, vendor_info, full_mode: bool, pin: str | Non
             f"rk={fi.get('rkCount')}/{fi.get('rkMax')})"
         )
 
-        bb = client.rpc({"cmd": "backup_begin"})
+        bb = client.rpc({"cmd": "backup_begin", "pin": pin})
         if not bb.get("ok"):
             res.fail(f"backup_begin failed: {bb}")
             return
@@ -663,10 +663,14 @@ def check_webusb(res: Results, dev, vendor_info, full_mode: bool, pin: str | Non
                     raise RuntimeError(f"backup_get_acc({i}) failed: {ar}")
                 payload["accounts"].append({"l": ar["l"], "u": ar["u"], "p": ar["p"], "s": ar["s"]})
             if bb.get("exportable"):
-                bf = client.rpc({"cmd": "backup_get_fido"})
-                if not bf.get("ok"):
-                    raise RuntimeError(f"backup_get_fido failed: {bf}")
-                payload["fido"] = {"msecret": bf["msecret"], "rkCount": bf["rkCount"]}
+                if interactive:
+                    print("[INFO] Press K3 on SKey within 30s to approve FIDO backup export...")
+                    bf = client.rpc({"cmd": "backup_get_fido"}, timeout_ms=35000)
+                    if not bf.get("ok"):
+                        raise RuntimeError(f"backup_get_fido failed: {bf}")
+                    payload["fido"] = {"msecret": bf["msecret"], "rkCount": bf["rkCount"]}
+                else:
+                    res.skip("backup_get_fido requires physical K3 confirmation (re-run with --interactive)")
             env = encrypt_backup_envelope(payload, "SKeyQaTest!123")
             dec = decrypt_backup_envelope(env, "SKeyQaTest!123")
             assert dec == payload
@@ -741,6 +745,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="SKey Pro v3.0 diagnostic & QA script")
     parser.add_argument("--full", action="store_true", help="Run write QA tests (requires --pin)")
     parser.add_argument("--pin", type=str, default=None, help="4-char device PIN (1/2/3/A/B/C) for --full")
+    parser.add_argument("--interactive", action="store_true", help="Run interactive tests requiring physical K3 press (e.g. exportable FIDO backup)")
     parser.add_argument("--selftest", action="store_true", help="Run offline self-test (no hardware needed)")
     parser.add_argument("--vid", type=lambda s: int(s, 16), default=None, help="Optional USB VID hex override")
     parser.add_argument("--pid", type=lambda s: int(s, 16), default=None, help="Optional USB PID hex override")
@@ -753,7 +758,7 @@ def main() -> int:
     print("=== SKey Pro v3.0 Diagnostic (" + ("FULL QA" if args.full else "READ-ONLY") + ") ===")
     dev, vendor_info = check_usb_descriptors(res, args.vid, args.pid)
     check_fido_hid(res)
-    check_webusb(res, dev, vendor_info, args.full, args.pin)
+    check_webusb(res, dev, vendor_info, args.full, args.pin, args.interactive)
     return res.summary()
 
 

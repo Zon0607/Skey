@@ -223,6 +223,20 @@ static volatile bool webServerRunning     = false;
 static volatile bool g_fidoWinkPending    = false;
 static SemaphoreHandle_t g_fsMutex        = nullptr;
 
+struct ScopedFsLock {
+  bool locked = false;
+  ScopedFsLock() {
+    if (g_fsMutex) {
+      locked = (xSemaphoreTake(g_fsMutex, portMAX_DELAY) == pdTRUE);
+    }
+  }
+  ~ScopedFsLock() {
+    if (locked && g_fsMutex) {
+      xSemaphoreGive(g_fsMutex);
+    }
+  }
+};
+
 // 填入選單
 int fillMenuSel = 0;
 const int FILL_MENU_COUNT = 4;
@@ -345,6 +359,7 @@ uint32_t remainingLockSeconds(unsigned long lockUntil, unsigned long now) {
 bool writeJsonAtomic(const char* finalPath, const char* tmpPath, JsonDocument& doc) {
   size_t expected = measureJson(doc);
   if (expected == 0) return false;
+  ScopedFsLock lock;
   if (LittleFS.exists(tmpPath)) LittleFS.remove(tmpPath);
   File f = LittleFS.open(tmpPath, "w");
   if (!f) return false;
@@ -1241,6 +1256,10 @@ struct FidoPromptState {
 };
 
 static FidoPromptState       g_fidoPromptState;
+static volatile bool         g_fidoClearCachesPending = false;
+static volatile bool         g_fidoClearAuthPending   = false;
+static volatile bool         g_fidoBusyExternal       = false;
+static volatile bool         g_webUsbPromptActive     = false;
 static skey::fido::CtapHid   g_ctapHid;
 
 static bool fidoSendPacketCb(const uint8_t pkt[skey::fido::CTAPHID_PACKET_SIZE], void*) {
@@ -1254,20 +1273,6 @@ static uint32_t fidoRngCb(void*) {
 static void fidoWinkCb(void*) {
   g_fidoWinkPending = true;
 }
-
-struct ScopedFsLock {
-  bool locked = false;
-  ScopedFsLock() {
-    if (g_fsMutex) {
-      locked = (xSemaphoreTake(g_fsMutex, portMAX_DELAY) == pdTRUE);
-    }
-  }
-  ~ScopedFsLock() {
-    if (locked && g_fsMutex) {
-      xSemaphoreGive(g_fsMutex);
-    }
-  }
-};
 
 struct FidoRkMeta {
   uint8_t credId[32];
@@ -1559,9 +1564,10 @@ public:
       if (!LittleFS.exists(path)) continue;
       if (readSlotLocked(static_cast<uint8_t>(i), rkKey, tmp)) {
         if (memcmp(tmp.credId, credId, skey::fido::FIDO_RK_CRED_ID_LEN) == 0) {
-          memset(tmp.userId, 0, sizeof(tmp.userId));
-          memcpy(tmp.userId, userId, userIdLen);
-          tmp.userIdLen = userIdLen;
+          if (tmp.userIdLen != userIdLen || memcmp(tmp.userId, userId, userIdLen) != 0) {
+            tmp.wipeSecrets();
+            break;
+          }
           memset(tmp.userName, 0, sizeof(tmp.userName));
           if (userName) strncpy(tmp.userName, userName, sizeof(tmp.userName) - 1);
           memset(tmp.userDisplayName, 0, sizeof(tmp.userDisplayName));
@@ -1859,11 +1865,9 @@ public:
   skey::fido::UpResult requestUserPresence(uint32_t cid, skey::fido::UpOp op,
                                            const char* rpId, const char* userName,
                                            uint32_t timeoutMs) override {
-    if (webServerRunning ||
-        currentMode == MODE_FIRST_BOOT ||
-        currentMode == MODE_RC_WIPE ||
-        currentMode == MODE_CONFIG ||
-        currentMode == MODE_WEB_CONNECTED) {
+    if (!cfg.isInitialized || pinLocked || rcWipePending ||
+        webServerRunning || g_webUsbPromptActive ||
+        currentMode != MODE_BROWSE) {
       return skey::fido::UpResult::DENIED;
     }
 
@@ -1947,9 +1951,18 @@ static void fidoTaskMain(void*) {
 
   uint8_t pkt[skey::fido::CTAPHID_PACKET_SIZE] = {0};
   while (true) {
+    if (g_fidoClearAuthPending) {
+      g_fidoClearAuthPending = false;
+      g_fidoClearCachesPending = false;
+      g_ctap2.clearAuthAndSessionCaches();
+    } else if (g_fidoClearCachesPending) {
+      g_fidoClearCachesPending = false;
+      g_ctap2.clearSessionCaches();
+    }
     bool got = skeyFidoUsbReceivePacket(pkt, 50);
-    g_ctapHid.setBusy(webServerRunning);
+    g_ctapHid.setBusy(webServerRunning || g_fidoBusyExternal);
     uint32_t nowMs = (uint32_t)millis();
+    g_ctap2.tick(nowMs);
     if (got) {
       g_ctapHid.onPacket(pkt, nowMs);
       skey::secureZero(pkt, sizeof(pkt));
@@ -3506,9 +3519,13 @@ void stopWebServer() {
 // ============================================================
 // 12B. WebUSB PC 管理 RPC（NDJSON，與 Wi-Fi AP 共用 PIN 鎖定與 Vault 驗證）
 // ============================================================
+static constexpr unsigned long WEBUSB_EXPORT_WINDOW_MS = 60000UL;
 static char                 webUsbToken[33]       = {0};
 static bool                 webUsbSessValid       = false;
 static unsigned long        webUsbSessExpiry      = 0;
+static bool                 webUsbExportValid     = false;
+static unsigned long        webUsbExportExpiry    = 0;
+static bool                 webUsbExportFidoOk    = false;
 static bool                 webUsbRestoreActive   = false;
 static bool                 webUsbRestoreAccounts = false;
 static bool                 webUsbRestoreFido     = false;
@@ -3534,6 +3551,21 @@ static bool hexToBytes(const char* hex, uint8_t* out, size_t expectedBytes) {
   return true;
 }
 
+static void resetWebUsbExportState() {
+  webUsbExportValid = false;
+  webUsbExportExpiry = 0;
+  webUsbExportFidoOk = false;
+}
+
+static bool checkWebUsbExportAuth() {
+  if (!webUsbExportValid) return false;
+  if (!skey::isTimeActive((uint32_t)webUsbExportExpiry, (uint32_t)millis())) {
+    resetWebUsbExportState();
+    return false;
+  }
+  return true;
+}
+
 static void resetWebUsbRestoreState() {
   if (webUsbRestoreFido) {
     g_fidoStore.abortRestoreFido();
@@ -3550,6 +3582,7 @@ static void invalidateWebUsbSession() {
   webUsbSessValid = false;
   webUsbSessExpiry = 0;
   skey::secureZero(webUsbToken, sizeof(webUsbToken));
+  resetWebUsbExportState();
   resetWebUsbRestoreState();
 }
 
@@ -3564,6 +3597,103 @@ static bool checkWebUsbSession(const char* tok) {
   bool ok = skey::ctEqualBytes(tok, strlen(tok), webUsbToken, expectedLen);
   if (ok) webUsbSessExpiry = nonZeroMs(millis() + WEB_SESSION_MS);
   return ok;
+}
+
+static bool promptWebUsbPhysicalConfirm(const char* title, const char* line1,
+                                        const char* line2, uint32_t timeoutMs = 30000) {
+  if (!cfg.isInitialized || pinLocked || rcWipePending ||
+      webServerRunning || g_fidoPromptState.active ||
+      currentMode != MODE_BROWSE) {
+    return false;
+  }
+
+  g_webUsbPromptActive = true;
+  recordActivity();
+  wakeOled();
+  feedback(80, 0x00AAFF);
+
+  auto drawFrame = [&](int remSec) {
+    u8g2.clearBuffer();
+    u8g2.setFont(u8g2_font_6x10_tf);
+    u8g2.drawStr(2, 10, title ? title : "CONFIRM?");
+    char tbuf[16];
+    snprintf(tbuf, sizeof(tbuf), "%2ds", remSec);
+    int tw = u8g2.getStrWidth(tbuf);
+    u8g2.drawStr(126 - tw, 10, tbuf);
+    u8g2.drawHLine(0, 13, 128);
+
+    if (line1 && line1[0] != '\0') {
+      u8g2.setFont(u8g2_font_6x10_tf);
+      int w1 = u8g2.getStrWidth(line1);
+      u8g2.drawStr((w1 < 126) ? (128 - w1) / 2 : 1, 29, line1);
+    }
+    if (line2 && line2[0] != '\0') {
+      u8g2.setFont(u8g2_font_5x7_tf);
+      int w2 = u8g2.getStrWidth(line2);
+      u8g2.drawStr((w2 < 126) ? (128 - w2) / 2 : 1, 44, line2);
+    }
+    u8g2.drawHLine(0, 54, 128);
+    u8g2.setFont(u8g2_font_5x7_tf);
+    u8g2.drawStr(10, 63, "K3:Confirm  K4:Deny");
+    u8g2.sendBuffer();
+  };
+
+  unsigned long entryMs = millis();
+  int lastSec = -1;
+  bool approved = false;
+
+  int initSec = static_cast<int>((timeoutMs + 999UL) / 1000UL);
+  drawFrame(initSec);
+  lastSec = initSec;
+
+  // 若進入提示前已有按鍵壓住，先等全部放開避免誤確認
+  while (digitalRead(PIN_K1) == LOW || digitalRead(PIN_K2) == LOW ||
+         digitalRead(PIN_K3) == LOW || digitalRead(PIN_K4) == LOW) {
+    unsigned long elapsed = millis() - entryMs;
+    if (!skeyWebUsbIsMounted() || webUsbResetPending || elapsed >= timeoutMs) {
+      g_webUsbPromptActive = false;
+      lastDrawnMode = -1;
+      markOledDirty();
+      recordActivity();
+      return false;
+    }
+    int remSec = static_cast<int>((timeoutMs - elapsed + 999UL) / 1000UL);
+    if (remSec != lastSec) {
+      lastSec = remSec;
+      drawFrame(remSec);
+    }
+    delay(15);
+  }
+
+  unsigned long promptStartMs = millis();
+  while ((unsigned long)(millis() - entryMs) < timeoutMs) {
+    if (!skeyWebUsbIsMounted() || webUsbResetPending) break;
+    ButtonEvt e = getButton();
+    if ((e.val == '3' || e.val == 'C') && (unsigned long)(millis() - promptStartMs) >= 350UL) {
+      approved = true;
+      feedback(80, 0x00FF00);
+      break;
+    }
+    if (e.val == KEY_VAL_DEL || e.val == KEY_VAL_BACK) {
+      approved = false;
+      feedback(80, 0xFF0000);
+      break;
+    }
+    unsigned long elapsed = millis() - entryMs;
+    if (elapsed >= timeoutMs) break;
+    int remSec = static_cast<int>((timeoutMs - elapsed + 999UL) / 1000UL);
+    if (remSec != lastSec) {
+      lastSec = remSec;
+      drawFrame(remSec);
+    }
+    delay(15);
+  }
+
+  g_webUsbPromptActive = false;
+  lastDrawnMode = -1;
+  markOledDirty();
+  recordActivity();
+  return approved;
 }
 
 static void sendWebUsbJson(JsonDocument& doc) {
@@ -3584,6 +3714,7 @@ static int findAccountIdxById(uint32_t id) {
 static void handleWebUsbLoop() {
   if (webUsbResetPending) {
     webUsbResetPending = false;
+    skeyWebUsbResetRx();
     invalidateWebUsbSession();
   }
   if (!skeyWebUsbIsMounted()) return;
@@ -3777,8 +3908,7 @@ static void handleWebUsbLoop() {
       a.pw = pass.isEmpty() ? "" : encrypt(pass);
       a.sc = normSec.empty() ? "" : encrypt(String(normSec.c_str()));
       accounts.push_back(a);
-      bool ok = false;
-      { ScopedFsLock lock; ok = saveAccounts(); }
+      bool ok = saveAccounts();
       if (!ok) {
         accounts.pop_back();
         resp["ok"] = false; resp["err"] = "save";
@@ -3825,8 +3955,7 @@ static void handleWebUsbLoop() {
         skey::ScopedStdStringWipe wn{normSec};
         if (!normSec.empty()) accounts[idx].sc = encrypt(String(normSec.c_str()));
       }
-      bool ok = false;
-      { ScopedFsLock lock; ok = saveAccounts(); }
+      bool ok = saveAccounts();
       if (!ok) {
         accounts[idx] = backup;
         resp["ok"] = false; resp["err"] = "save";
@@ -3847,8 +3976,7 @@ static void handleWebUsbLoop() {
     int prevIdx = currentAccIdx;
     accounts.erase(accounts.begin() + idx);
     if (currentAccIdx >= (int)accounts.size()) currentAccIdx = max(0, (int)accounts.size() - 1);
-    bool ok = false;
-    { ScopedFsLock lock; ok = saveAccounts(); }
+    bool ok = saveAccounts();
     if (!ok) {
       accounts.insert(accounts.begin() + idx, removed);
       currentAccIdx = prevIdx;
@@ -3871,8 +3999,7 @@ static void handleWebUsbLoop() {
       int target = (dir == "up") ? idx - 1 : idx + 1;
       if (target >= 0 && target < (int)accounts.size()) {
         std::swap(accounts[idx], accounts[target]);
-        bool ok = false;
-        { ScopedFsLock lock; ok = saveAccounts(); }
+        bool ok = saveAccounts();
         if (!ok) {
           std::swap(accounts[idx], accounts[target]);
           resp["ok"] = false; resp["err"] = "save";
@@ -3924,7 +4051,7 @@ static void handleWebUsbLoop() {
       } else if (!g_fidoStore.deleteResidentKeyByCredId(cid, sizeof(cid))) {
         resp["ok"] = false; resp["err"] = "not_found";
       } else {
-        g_ctap2.clearSessionCaches();
+        g_fidoClearCachesPending = true;
         resp["ok"] = true;
       }
     }
@@ -3993,6 +4120,41 @@ static void handleWebUsbLoop() {
 
   if (strcmp(cmd, "backup_begin") == 0) {
     JsonDocument resp;
+    unsigned long now = millis();
+    if (pinLocked) {
+      invalidateWebUsbSession();
+      resp["ok"] = false; resp["locked"] = true; resp["perm"] = true;
+      resp["retryAfter"] = 0; resp["remain"] = 0;
+      sendWebUsbJson(resp); return;
+    }
+    uint32_t activeRetry = remainingLockSeconds(pinLockUntil, now);
+    if (activeRetry > 0) {
+      resp["ok"] = false; resp["locked"] = true; resp["perm"] = false;
+      resp["retryAfter"] = activeRetry;
+      resp["remain"] = max(0, MAX_PIN_FAIL_PERM - pinFailCount);
+      sendWebUsbJson(resp); return;
+    }
+    String pin = req["pin"] | "";
+    ScopedStringWipe wp{pin};
+    pin.toUpperCase();
+    if (!verifyPinString(pin)) {
+      notePinFailure();
+      uint32_t retryAfter = remainingLockSeconds(pinLockUntil, millis());
+      bool lockedNow = pinLocked || (retryAfter > 0);
+      if (lockedNow) invalidateWebUsbSession();
+      resp["ok"] = false;
+      resp["err"] = "pin";
+      resp["locked"] = lockedNow;
+      resp["perm"] = pinLocked;
+      resp["retryAfter"] = retryAfter;
+      resp["remain"] = max(0, MAX_PIN_FAIL_PERM - pinFailCount);
+      sendWebUsbJson(resp); return;
+    }
+    notePinSuccess();
+    webUsbExportValid = true;
+    webUsbExportExpiry = nonZeroMs(millis() + WEBUSB_EXPORT_WINDOW_MS);
+    webUsbExportFidoOk = false;
+
     auto pol = g_fidoStore.getBackupPolicy();
     resp["ok"] = true;
     resp["accCount"] = accounts.size();
@@ -4005,6 +4167,11 @@ static void handleWebUsbLoop() {
 
   if (strcmp(cmd, "backup_get_acc") == 0) {
     JsonDocument resp;
+    if (!checkWebUsbExportAuth()) {
+      resp["ok"] = false; resp["err"] = "reauth";
+      sendWebUsbJson(resp); return;
+    }
+    webUsbExportExpiry = nonZeroMs(millis() + WEBUSB_EXPORT_WINDOW_MS);
     int idx = req["idx"] | -1;
     if (idx < 0 || idx >= (int)accounts.size()) {
       resp["ok"] = false; resp["err"] = "idx";
@@ -4027,10 +4194,28 @@ static void handleWebUsbLoop() {
 
   if (strcmp(cmd, "backup_get_fido") == 0) {
     JsonDocument resp;
+    if (!checkWebUsbExportAuth()) {
+      resp["ok"] = false; resp["err"] = "reauth";
+      sendWebUsbJson(resp); return;
+    }
+    if (g_fidoStore.getBackupPolicy() != skey::fido::BackupPolicy::EXPORTABLE_SEED) {
+      resp["ok"] = false; resp["err"] = "hw_bound";
+      sendWebUsbJson(resp); return;
+    }
+    if (g_fidoPromptState.active || webServerRunning || currentMode != MODE_BROWSE) {
+      resp["ok"] = false; resp["err"] = "busy";
+      sendWebUsbJson(resp); return;
+    }
+    if (!promptWebUsbPhysicalConfirm("EXPORT FIDO?", "Seed + Passkeys", "Check PC prompt", 30000)) {
+      resp["ok"] = false; resp["err"] = "denied";
+      sendWebUsbJson(resp); return;
+    }
     uint8_t seed[32] = {0};
     if (!g_fidoStore.exportMasterSecretIfAllowed(seed)) {
       resp["ok"] = false; resp["err"] = "hw_bound";
     } else {
+      webUsbExportFidoOk = true;
+      webUsbExportExpiry = nonZeroMs(millis() + WEBUSB_EXPORT_WINDOW_MS);
       std::string seedHex = skey::bytesToHex(seed, sizeof(seed));
       skey::secureZero(seed, sizeof(seed));
       skey::ScopedStdStringWipe ws{seedHex};
@@ -4044,6 +4229,11 @@ static void handleWebUsbLoop() {
 
   if (strcmp(cmd, "backup_get_rk") == 0) {
     JsonDocument resp;
+    if (!checkWebUsbExportAuth() || !webUsbExportFidoOk) {
+      resp["ok"] = false; resp["err"] = "reauth";
+      sendWebUsbJson(resp); return;
+    }
+    webUsbExportExpiry = nonZeroMs(millis() + WEBUSB_EXPORT_WINDOW_MS);
     if (g_fidoStore.getBackupPolicy() != skey::fido::BackupPolicy::EXPORTABLE_SEED) {
       resp["ok"] = false; resp["err"] = "hw_bound";
     } else {
@@ -4223,6 +4413,18 @@ static void handleWebUsbLoop() {
       resp["ok"] = false; resp["err"] = "state";
       sendWebUsbJson(resp); return;
     }
+    if (webUsbRestoreFido) {
+      if (g_fidoPromptState.active || webServerRunning || currentMode != MODE_BROWSE) {
+        resetWebUsbRestoreState();
+        resp["ok"] = false; resp["err"] = "busy";
+        sendWebUsbJson(resp); return;
+      }
+      if (!promptWebUsbPhysicalConfirm("RESTORE FIDO?", "Overwrites Seed", "& wipes FIDO PIN", 30000)) {
+        resetWebUsbRestoreState();
+        resp["ok"] = false; resp["err"] = "denied";
+        sendWebUsbJson(resp); return;
+      }
+    }
     bool ok = true;
     if (webUsbRestoreAccounts) {
       std::vector<Account> oldAcc = accounts;
@@ -4232,8 +4434,7 @@ static void handleWebUsbLoop() {
       }
       accounts = webUsbRestoreAccStage;
       if (currentAccIdx >= (int)accounts.size()) currentAccIdx = max(0, (int)accounts.size() - 1);
-      bool saved = false;
-      { ScopedFsLock lock; saved = saveAccounts(); }
+      bool saved = saveAccounts();
       if (!saved) {
         accounts = oldAcc;
         currentAccIdx = oldIdx;
@@ -4242,7 +4443,7 @@ static void handleWebUsbLoop() {
     }
     if (ok && webUsbRestoreFido) {
       ok = g_fidoStore.commitRestoreFido(webUsbRestoreSeed, webUsbRestoreRkCount);
-      g_ctap2.clearSessionCaches();
+      g_fidoClearAuthPending = true;
     }
     resetWebUsbRestoreState();
     if (ok) {
@@ -4261,16 +4462,24 @@ static void handleWebUsbLoop() {
 }
 
 void performFactoryWipe() {
+  g_fidoBusyExternal = true;
+  if (g_fidoPromptState.active) {
+    g_fidoPromptState.result = 1;
+    g_fidoPromptState.active = false;
+  }
   if (webServerRunning) stopWebServer();
-  if (!LittleFS.format()) showFatalError("FS wipe failed");
-  Preferences prefs;
-  if (!prefs.begin("skey", false)) showFatalError("NVS wipe failed");
-  bool cleared = prefs.clear();
-  prefs.end();
-  if (!cleared) showFatalError("NVS clear failed");
-  if (prefs.begin("skey_fido", false)) {
-    prefs.clear();
+  {
+    ScopedFsLock lock;
+    if (!LittleFS.format()) showFatalError("FS wipe failed");
+    Preferences prefs;
+    if (!prefs.begin("skey", false)) showFatalError("NVS wipe failed");
+    bool cleared = prefs.clear();
     prefs.end();
+    if (!cleared) showFatalError("NVS clear failed");
+    if (prefs.begin("skey_fido", false)) {
+      prefs.clear();
+      prefs.end();
+    }
   }
   skey::secureZero(deviceMasterKey, sizeof(deviceMasterKey));
   skey::secureZero(aesKey, sizeof(aesKey));
@@ -4344,7 +4553,7 @@ void setup() {
   if (!skeyWebUsbInit(webUsbItf, cfg.webUsbNotify)) showFatalError("WebUSB init fail");
   if (!skeyFidoUsbInit()) showFatalError("FIDO USB init fail");
   USB.begin();
-  if (xTaskCreate(fidoTaskMain, "fido", 12288, nullptr, 3, nullptr) != pdPASS) {
+  if (xTaskCreate(fidoTaskMain, "fido", 16384, nullptr, 3, nullptr) != pdPASS) {
     showFatalError("FIDO task failed");
   }
   pixel.begin();
@@ -4467,16 +4676,22 @@ void loop() {
     return;
   }
 
-  // ── FIDO2 OLED WYSIWYS 確認攔截（在 getButton 前喚醒避免首鍵被吞）──
+  // ── FIDO2 OLED WYSIWYS 確認攔截（在 getButton 前繪製並加入 350ms 防誤觸／防點擊劫持）──
   static SystemMode fidoReturnMode = MODE_BROWSE;
   static int lastDrawnFidoSec = -1;
+  static unsigned long fidoPromptEnteredMs = 0;
   if (g_fidoPromptState.active && currentMode != MODE_FIDO_PROMPT) {
     fidoReturnMode = currentMode;
     currentMode = MODE_FIDO_PROMPT;
+    fidoPromptEnteredMs = millis();
     lastDrawnFidoSec = -1;
     recordActivity();
     wakeOled();
-    markOledDirty();
+    lastDrawnMode = (int)MODE_FIDO_PROMPT;
+    u8g2.clearBuffer();
+    drawFidoPrompt();
+    u8g2.sendBuffer();
+    oledDirty = false;
     feedback(80, 0x00AAFF);
   }
 
@@ -4495,7 +4710,7 @@ void loop() {
       markOledDirty();
       return;
     }
-    if (e.val == '3' || e.val == 'C') {
+    if ((e.val == '3' || e.val == 'C') && (unsigned long)(millis() - fidoPromptEnteredMs) >= 350UL) {
       g_fidoPromptState.result = 0;
       g_fidoPromptState.active = false;
       currentMode = fidoReturnMode;

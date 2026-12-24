@@ -22,4 +22,7 @@ bool skeyWebUsbPollLine(char* outBuf, size_t maxLen);
 // 以 <=64B 分塊寫出 NDJSON 回應（結尾自動補 '\n'，附逾時保護避免卡死 loop）
 bool skeyWebUsbSendLine(const char* jsonStr, size_t len);
 
+// 清除未完成的 RX 緩衝與殘留位元組（USB 重置／拔線時呼叫）
+void skeyWebUsbResetRx();
+
 #endif // SKEY_WEBUSB_H

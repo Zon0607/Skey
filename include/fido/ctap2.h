@@ -201,6 +201,7 @@ public:
                   uint8_t* resp, size_t maxResp, size_t& outRespLen,
                   uint32_t nowMs = 0) {
     outRespLen = 0;
+    tick(nowMs);
     if (!resp || maxResp < 1) return false;
     if (!req || reqLen < 1) {
       clearPendingAssertions();
@@ -250,8 +251,21 @@ public:
     }
   }
 
+  // 追蹤開機後 10 秒 Reset 視窗（防止 millis() 49.7 天回捲後重新開啟 Reset）
+  void tick(uint32_t nowMs) {
+    if (nowMs > RESET_WINDOW_MS) resetWindowClosed_ = true;
+  }
+
   // 清除待續傳的 GetNextAssertion 與 CredentialManagement 列舉快取（不重置重試鎖定）
   void clearSessionCaches() {
+    clearPendingAssertions();
+    clearCredMgmtState();
+  }
+
+  // 清除 ECDH、pinToken 與續傳快取（供 FIDO 還原後使用，不重新開啟 Reset 視窗）
+  void clearAuthAndSessionCaches() {
+    rotateEcdhKey();
+    clearPinToken();
     clearPendingAssertions();
     clearCredMgmtState();
   }
@@ -259,8 +273,8 @@ public:
   // 模擬重插 USB / 斷電後清除 RAM 狀態
   void onPowerCycle() {
     pinPowerCycleRetries_ = PIN_PWR_MAX_RETRIES;
-    ecdhReady_ = false;
-    skey::secureZero(ecdhPriv_, sizeof(ecdhPriv_));
+    resetWindowClosed_ = false;
+    rotateEcdhKey();
     clearPinToken();
     clearPendingAssertions();
     clearCredMgmtState();
@@ -297,13 +311,14 @@ private:
   IFidoStore&      store_;
   IFidoUserPrompt& prompt_;
 
-  // Ephemeral ECDH keypair (regenerated per boot / Reset)
+  // Ephemeral ECDH keypair (regenerated per boot / Reset / wrong PIN)
   bool    ecdhReady_    = false;
   uint8_t ecdhPriv_[32] = {0};
   uint8_t ecdhPubX_[32] = {0};
   uint8_t ecdhPubY_[32] = {0};
 
   // ClientPIN session state (RAM only)
+  bool     resetWindowClosed_    = false;
   uint8_t  pinPowerCycleRetries_ = PIN_PWR_MAX_RETRIES;
   bool     pinTokenValid_        = false;
   uint8_t  pinToken_[32]         = {0};
@@ -381,6 +396,13 @@ private:
     cmCredIdx_ = 0;
     memset(cmRpSlots_, 0, sizeof(cmRpSlots_));
     memset(cmCredSlots_, 0, sizeof(cmCredSlots_));
+  }
+
+  void rotateEcdhKey() {
+    ecdhReady_ = false;
+    skey::secureZero(ecdhPriv_, sizeof(ecdhPriv_));
+    skey::secureZero(ecdhPubX_, sizeof(ecdhPubX_));
+    skey::secureZero(ecdhPubY_, sizeof(ecdhPubY_));
   }
 
   bool ensureEcdhKey() {
@@ -918,6 +940,7 @@ private:
       skey::secureZero(oldHashBuf, sizeof(oldHashBuf));
       if (!pinMatch) {
         shared.wipe();
+        rotateEcdhKey();
         if (retries == 0) return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_BLOCKED);
         if (pinPowerCycleRetries_ == 0) return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_AUTH_BLOCKED);
         return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_INVALID);
@@ -975,6 +998,7 @@ private:
       skey::secureZero(pinHashBuf, sizeof(pinHashBuf));
       if (!pinMatch) {
         shared.wipe();
+        rotateEcdhKey();
         if (retries == 0) return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_BLOCKED);
         if (pinPowerCycleRetries_ == 0) return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_AUTH_BLOCKED);
         return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_INVALID);
@@ -1512,6 +1536,14 @@ private:
     if (rpIdLen == 0 || rpIdLen > FIDO_MAX_RP_ID_LEN || clientDataHashLen != 32) {
       return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_LENGTH);
     }
+    if (!optUp) {
+      if (optUv || pinParam != nullptr || hasHmacSecretReq) {
+        return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_OPTION);
+      }
+      if (allowCount == 0) {
+        return writeStatus(resp, outRespLen, CTAP2_ERR_NO_CREDENTIALS);
+      }
+    }
 
     uint8_t rpIdHash[32] = {0};
     if (!crypto_.sha256(reinterpret_cast<const uint8_t*>(rpIdPtr), rpIdLen, rpIdHash)) {
@@ -1573,6 +1605,7 @@ private:
           if (rk.credProtect >= 3 && !uvVerified) { rk.wipeSecrets(); continue; }
           matchedHasHmac = rk.hmacSecret;
           matches[matchCount++] = rk;
+          rk.wipeSecrets();
           break;
         }
         if (haveWrap) {
@@ -1594,15 +1627,17 @@ private:
       }
       skey::secureZero(wrapKey, sizeof(wrapKey));
     } else {
-      ResidentKeyRecord rkList[FIDO_MAX_PENDING_GA];
-      size_t found = store_.findResidentKeysByRp(rpIdHash, rkList, FIDO_MAX_PENDING_GA);
+      size_t found = store_.findResidentKeysByRp(rpIdHash, matches, FIDO_MAX_PENDING_GA);
       for (size_t i = 0; i < found; ++i) {
-        if (rkList[i].credProtect >= 2 && !uvVerified) {
-          rkList[i].wipeSecrets();
+        if (matches[i].credProtect >= 2 && !uvVerified) {
+          matches[i].wipeSecrets();
           continue;
         }
-        matches[matchCount++] = rkList[i];
-        rkList[i].wipeSecrets();
+        if (matchCount != i) {
+          matches[matchCount] = matches[i];
+          matches[i].wipeSecrets();
+        }
+        ++matchCount;
       }
       if (matchCount > 0) matchedHasHmac = matches[0].hmacSecret;
     }
@@ -1640,7 +1675,7 @@ private:
     }
 
     uint8_t flags = static_cast<uint8_t>((optUp ? 0x01U : 0x00U) | (uvVerified ? 0x04U : 0x00U));
-    bool includeUser = !isStatelessMatch;
+    bool includeUser = (!isStatelessMatch && optUp);
     const uint8_t* outCredId = isStatelessMatch ? statelessCred.ptr : matches[0].credId;
     size_t outCredIdLen = isStatelessMatch ? statelessCred.len : FIDO_RK_CRED_ID_LEN;
 
@@ -2106,7 +2141,8 @@ private:
   // 0x07 authenticatorReset（僅開機 10 秒內，絕不刪除密碼／TOTP Vault）
   // ------------------------------------------------------------
   bool handleReset(uint32_t cid, uint8_t* resp, size_t& outRespLen, uint32_t nowMs) {
-    if (nowMs > RESET_WINDOW_MS) {
+    if (resetWindowClosed_ || nowMs > RESET_WINDOW_MS) {
+      resetWindowClosed_ = true;
       return writeStatus(resp, outRespLen, CTAP2_ERR_NOT_ALLOWED);
     }
     UpResult upRes = prompt_.requestUserPresence(

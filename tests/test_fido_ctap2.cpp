@@ -124,9 +124,9 @@ struct MockStore : IFidoStore {
     }
     for (auto& rk : rks) {
       if (memcmp(rk.credId, credId, FIDO_RK_CRED_ID_LEN) == 0) {
-        memset(rk.userId, 0, sizeof(rk.userId));
-        memcpy(rk.userId, userId, userIdLen);
-        rk.userIdLen = userIdLen;
+        if (rk.userIdLen != userIdLen || memcmp(rk.userId, userId, userIdLen) != 0) {
+          return false;
+        }
         memset(rk.userName, 0, sizeof(rk.userName));
         if (userName) strncpy(rk.userName, userName, sizeof(rk.userName) - 1);
         memset(rk.userDisplayName, 0, sizeof(rk.userDisplayName));
@@ -614,11 +614,17 @@ static void testCtap2M2AndM3(bool dumpVectors) {
   assert(host2.setPin(crypto, engine, "123456") == CTAP2_OK);
   assert(store.hasPin() && store.retries == 8);
 
-  // Change PIN with wrong old PIN -> decrements retries
+  // Change PIN with wrong old PIN -> decrements retries and rotates device ECDH key
   assert(host2.changePin(crypto, engine, "000000", "654321") == CTAP2_ERR_PIN_INVALID);
   assert(store.retries == 7);
-  // 2nd wrong -> 6 retries, 3rd wrong -> PIN_AUTH_BLOCKED
+  // Replaying with stale ECDH key fails MAC check without decrementing retries
+  assert(host2.changePin(crypto, engine, "000000", "654321") == CTAP2_ERR_PIN_AUTH_INVALID);
+  assert(store.retries == 7);
+  // 2nd wrong (re-negotiated) -> 6 retries, 3rd wrong (re-negotiated) -> PIN_AUTH_BLOCKED
+  host2.negotiate(crypto, engine, 2);
   assert(host2.changePin(crypto, engine, "000000", "654321") == CTAP2_ERR_PIN_INVALID);
+  assert(store.retries == 6);
+  host2.negotiate(crypto, engine, 2);
   assert(host2.changePin(crypto, engine, "000000", "654321") == CTAP2_ERR_PIN_AUTH_BLOCKED);
   assert(store.retries == 5);
 
@@ -690,10 +696,13 @@ static void testCtap2M2AndM3(bool dumpVectors) {
   assert(engine.handleCbor(1, gaExp.data(), gaExp.size(), resp, sizeof(resp), respLen, 1280));
   assert(resp[0] == CTAP2_OK && store.counter == 2); // counter NOT incremented
 
-  // 6. authenticatorReset (10s window)
+  // 6. authenticatorReset (10s window, sticky across millis() wraparound until power cycle)
   uint8_t resetReq[1] = {CTAP2_CMD_RESET};
   assert(engine.handleCbor(1, resetReq, 1, resp, sizeof(resp), respLen, 15000));
   assert(resp[0] == CTAP2_ERR_NOT_ALLOWED); // after 10s boot window
+  assert(engine.handleCbor(1, resetReq, 1, resp, sizeof(resp), respLen, 5000));
+  assert(resp[0] == CTAP2_ERR_NOT_ALLOWED); // wraparound must NOT reopen reset window
+  engine.onPowerCycle();
   assert(engine.handleCbor(1, resetReq, 1, resp, sizeof(resp), respLen, 5000));
   assert(resp[0] == CTAP2_OK && !store.hasPin() && store.rks.empty());
 
@@ -1019,6 +1028,185 @@ static void testCryptoSelfTest() {
   printf("[PASS] Crypto POST KAT & fault-injection checks (RNG/SHA256/HMAC/GCM/P256/ECDH/ECDSA)\n");
 }
 
+static void testSecurityHardening() {
+  g_rngState = 0x9E3779B9UL;
+  MbedTlsFidoCrypto crypto(testRandom);
+  MockStore store;
+  MockPrompt prompt;
+  Ctap2Engine engine(crypto, store, prompt);
+
+  uint8_t resp[2048];
+  size_t respLen = 0;
+
+  auto getDevPubX = [&]() -> std::vector<uint8_t> {
+    uint8_t reqBuf[32];
+    CborWriter w(reqBuf, sizeof(reqBuf));
+    w.writeMapHeader(2);
+    w.writeUint(1); w.writeUint(2);
+    w.writeUint(2); w.writeUint(PIN_CMD_GET_KEY_AGREEMENT);
+    std::vector<uint8_t> req = {CTAP2_CMD_CLIENT_PIN};
+    req.insert(req.end(), reqBuf, reqBuf + w.length());
+    assert(engine.handleCbor(1, req.data(), req.size(), resp, sizeof(resp), respLen, 500));
+    assert(resp[0] == CTAP2_OK);
+    CborReader r(resp + 1, respLen - 1);
+    size_t m = 0; assert(r.readMapHeader(m) && m == 1);
+    uint64_t k = 0; assert(r.readUint(k) && k == 1);
+    size_t cm = 0; assert(r.readMapHeader(cm) && cm == 5);
+    std::vector<uint8_t> x;
+    for (size_t i = 0; i < cm; ++i) {
+      int64_t ck = 0; assert(r.readInt(ck));
+      if (ck == -2) {
+        const uint8_t* ptr = nullptr; size_t l = 0;
+        assert(r.readBytes(ptr, l) && l == 32);
+        x.assign(ptr, ptr + 32);
+      } else {
+        assert(r.skipValue());
+      }
+    }
+    return x;
+  };
+
+  HostPinSession pin;
+  pin.negotiate(crypto, engine, 2);
+  auto pubXBefore = getDevPubX();
+  assert(pin.setPin(crypto, engine, "246810") == CTAP2_OK);
+  // Wrong PIN on getPinToken must rotate device ephemeral ECDH key
+  assert(pin.getToken(crypto, engine, "999999", PERM_MC | PERM_GA, nullptr, 600) == CTAP2_ERR_PIN_INVALID);
+  auto pubXAfterWrong = getDevPubX();
+  assert(pubXBefore != pubXAfterWrong);
+
+  // Re-negotiate and get valid token
+  pin.negotiate(crypto, engine, 2);
+  assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_GA | PERM_CM, nullptr, 700) == CTAP2_OK);
+
+  const uint8_t regCdh[32] = {0x31, 0x32, 0x33, 0x34};
+  const uint8_t gaCdh[32]  = {0x41, 0x42, 0x43, 0x44};
+  const uint8_t u1[4] = {1, 2, 3, 4}, uWrong[4] = {9, 9, 9, 9};
+  auto mcPin = pin.mac(crypto, pin.token, regCdh, 32);
+  auto r1 = buildMakeCredReq("example.com", regCdh, u1, 4, "alice@example.com", true,
+                             nullptr, 0, &mcPin, 2, 1, -7, false, true);
+  assert(engine.handleCbor(1, r1.data(), r1.size(), resp, sizeof(resp), respLen, 800));
+  auto rkCred = extractCredIdFromMakeResp(resp, respLen, 0xC5);
+
+  // 1. up=false rejects hmac-secret
+  uint8_t salt[32] = {0x55};
+  HostPinSession hs; hs.negotiate(crypto, engine, 2);
+  {
+    auto saltEnc = hs.enc(crypto, salt, 32);
+    auto saltAuth = hs.mac(crypto, hs.hmacKey, saltEnc.data(), saltEnc.size());
+    uint8_t buf[512];
+    CborWriter w(buf, sizeof(buf));
+    w.writeMapHeader(5);
+    w.writeUint(1); w.writeText("example.com");
+    w.writeUint(2); w.writeBytes(gaCdh, 32);
+    w.writeUint(3); w.writeArrayHeader(1);
+      w.writeMapHeader(2);
+      w.writeText("id"); w.writeBytes(rkCred.data(), rkCred.size());
+      w.writeText("type"); w.writeText("public-key");
+    w.writeUint(4); w.writeMapHeader(1);
+      w.writeText("hmac-secret"); w.writeMapHeader(4);
+      w.writeUint(1); hs.writeHostCoseKey(w);
+      w.writeUint(2); w.writeBytes(saltEnc.data(), saltEnc.size());
+      w.writeUint(3); w.writeBytes(saltAuth.data(), saltAuth.size());
+      w.writeUint(4); w.writeUint(2);
+    w.writeUint(5); w.writeMapHeader(1);
+      w.writeText("up"); w.writeBool(false);
+    std::vector<uint8_t> req = {CTAP2_CMD_GET_ASSERTION};
+    req.insert(req.end(), buf, buf + w.length());
+    assert(engine.handleCbor(1, req.data(), req.size(), resp, sizeof(resp), respLen, 900));
+    assert(resp[0] == CTAP2_ERR_INVALID_OPTION);
+  }
+
+  // 2. up=false rejects pinParam
+  auto gaPin = pin.mac(crypto, pin.token, gaCdh, 32);
+  auto gaUpFalsePin = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                           true, false, &gaPin, 2);
+  assert(engine.handleCbor(1, gaUpFalsePin.data(), gaUpFalsePin.size(), resp, sizeof(resp), respLen, 910));
+  assert(resp[0] == CTAP2_ERR_INVALID_OPTION);
+
+  // 3. up=false rejects uv=true
+  {
+    uint8_t buf[256];
+    CborWriter w(buf, sizeof(buf));
+    w.writeMapHeader(4);
+    w.writeUint(1); w.writeText("example.com");
+    w.writeUint(2); w.writeBytes(gaCdh, 32);
+    w.writeUint(3); w.writeArrayHeader(1);
+      w.writeMapHeader(2);
+      w.writeText("id"); w.writeBytes(rkCred.data(), rkCred.size());
+      w.writeText("type"); w.writeText("public-key");
+    w.writeUint(5); w.writeMapHeader(2);
+      w.writeText("up"); w.writeBool(false);
+      w.writeText("uv"); w.writeBool(true);
+    std::vector<uint8_t> req = {CTAP2_CMD_GET_ASSERTION};
+    req.insert(req.end(), buf, buf + w.length());
+    assert(engine.handleCbor(1, req.data(), req.size(), resp, sizeof(resp), respLen, 920));
+    assert(resp[0] == CTAP2_ERR_INVALID_OPTION);
+  }
+
+  // 4. up=false rejects empty allowList
+  auto gaUpFalseEmpty = buildGetAssertionReq("example.com", gaCdh, nullptr, 0, true, false);
+  assert(engine.handleCbor(1, gaUpFalseEmpty.data(), gaUpFalseEmpty.size(), resp, sizeof(resp), respLen, 930));
+  assert(resp[0] == CTAP2_ERR_NO_CREDENTIALS);
+
+  // 5. up=false with valid allowList succeeds silently with UP=0, UV=0, signCount=0, no user map
+  int prevCalls = prompt.callCount;
+  auto gaUpFalseOk = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(), true, false);
+  assert(engine.handleCbor(1, gaUpFalseOk.data(), gaUpFalseOk.size(), resp, sizeof(resp), respLen, 940));
+  assert(resp[0] == CTAP2_OK && prompt.callCount == prevCalls);
+  {
+    CborReader r(resp + 1, respLen - 1);
+    size_t m = 0; assert(r.readMapHeader(m) && m == 3); // no key 4 (user)
+    for (size_t i = 0; i < m; ++i) {
+      uint64_t k = 0; assert(r.readUint(k));
+      assert(k != 4);
+      if (k == 2) {
+        const uint8_t* ad = nullptr; size_t adLen = 0;
+        assert(r.readBytes(ad, adLen) && adLen == 37);
+        assert(ad[32] == 0x00);
+        assert(ad[33] == 0 && ad[34] == 0 && ad[35] == 0 && ad[36] == 0);
+      } else {
+        assert(r.skipValue());
+      }
+    }
+  }
+
+  // 6. updateUserInformation rejects mismatched user.id without mutating record
+  {
+    uint8_t uBuf[160];
+    CborWriter uw(uBuf, sizeof(uBuf));
+    uw.writeMapHeader(2);
+    uw.writeUint(2); uw.writeMapHeader(2);
+      uw.writeText("id"); uw.writeBytes(rkCred.data(), rkCred.size());
+      uw.writeText("type"); uw.writeText("public-key");
+    uw.writeUint(3); uw.writeMapHeader(3);
+      uw.writeText("id"); uw.writeBytes(uWrong, sizeof(uWrong));
+      uw.writeText("name"); uw.writeText("mallory@example.com");
+      uw.writeText("displayName"); uw.writeText("Mallory");
+    auto cmUpd = buildCredMgmtReq(CM_CMD_UPDATE_USER_INFO,
+                                  std::vector<uint8_t>(uBuf, uBuf + uw.length()), pin, crypto);
+    assert(engine.handleCbor(1, cmUpd.data(), cmUpd.size(), resp, sizeof(resp), respLen, 950));
+    assert(resp[0] == CTAP2_ERR_NO_CREDENTIALS);
+    assert(strcmp(store.rks[0].userName, "alice@example.com") == 0);
+  }
+
+  // 7. clearAuthAndSessionCaches invalidates pinToken and rotates ECDH without reopening reset window
+  engine.tick(12000);
+  auto pubXPreClear = getDevPubX();
+  engine.clearAuthAndSessionCaches();
+  auto pubXPostClear = getDevPubX();
+  assert(pubXPreClear != pubXPostClear);
+  auto staleGa = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                      false, true, &gaPin, 2);
+  assert(engine.handleCbor(1, staleGa.data(), staleGa.size(), resp, sizeof(resp), respLen, 12100));
+  assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
+  uint8_t resetReq[1] = {CTAP2_CMD_RESET};
+  assert(engine.handleCbor(1, resetReq, 1, resp, sizeof(resp), respLen, 500));
+  assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
+
+  printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window)\n");
+}
+
 int main(int argc, char** argv) {
   bool dumpVectors = (argc > 1 && strcmp(argv[1], "--dump-vectors") == 0);
   if (dumpVectors) {
@@ -1031,6 +1219,7 @@ int main(int argc, char** argv) {
   testCryptoSelfTest();
   testCtap2M2AndM3(false);
   testCtap2M4(false);
+  testSecurityHardening();
   printf("ALL FIDO CTAP2 UNIT TESTS PASSED!\n");
   return 0;
 }
