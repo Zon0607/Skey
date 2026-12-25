@@ -1457,13 +1457,16 @@ public:
         ok = true;
       } else if (residentKeyCountLocked() > 0) {
         ok = false; // 僅空憑證庫允許切換備份語意
-      } else if (resetAllLocked()) {
-        // 切換策略必須輪換 msecret 並清 signcnt/PIN，防止匯出切換前既有的 HARDWARE_BOUND stateless 金鑰
+      } else {
+        // 即使 resetAllLocked() 部分失敗，仍須清除 RAM 內的 ECDH/pinToken/session 快取
         g_fidoClearAuthPending = true;
-        Preferences prefs;
-        if (prefs.begin("skey_fido", false)) {
-          ok = (prefs.putUChar("bkpol", static_cast<uint8_t>(p)) == 1U);
-          prefs.end();
+        if (resetAllLocked()) {
+          // 切換策略必須輪換 msecret 並清 signcnt/PIN，防止匯出切換前既有的 HARDWARE_BOUND stateless 金鑰
+          Preferences prefs;
+          if (prefs.begin("skey_fido", false)) {
+            ok = (prefs.putUChar("bkpol", static_cast<uint8_t>(p)) == 1U);
+            prefs.end();
+          }
         }
       }
     }
@@ -1829,7 +1832,11 @@ public:
         return;
       }
       if (prefs.getBytes("msecret", curSeed, 32) == 32) {
-        g_fidoCrypto.sha256(curSeed, 32, curHash);
+        if (!g_fidoCrypto.sha256(curSeed, 32, curHash)) {
+          skey::secureZero(curSeed, sizeof(curSeed));
+          prefs.end();
+          return;
+        }
         hasCurSeed = true;
       }
       curRgen = prefs.getUInt("rgen", 0U);
@@ -1977,7 +1984,11 @@ public:
       return false;
     }
 
-    clearBackupDirLocked();
+    if (!clearBackupDirLocked()) {
+      wipeOld();
+      clearImportDirLocked();
+      return false;
+    }
     uint8_t pendingHash[32] = {0};
     if (oldHasSeed) {
       if (!g_fidoCrypto.sha256(oldSeed, 32, pendingHash)) {
@@ -2022,15 +2033,18 @@ public:
       bakSlotPath(i, bakPath, sizeof(bakPath));
       if (!LittleFS.exists(path)) continue;
       if (!LittleFS.rename(path, bakPath)) {
+        bool rbOk = true;
         for (size_t j = 0; j < i; ++j) {
           if (movedToBak[j]) {
             bakSlotPath(j, bakPath, sizeof(bakPath));
             slotPath(j, path, sizeof(path));
-            LittleFS.rename(bakPath, path);
+            if (!LittleFS.rename(bakPath, path)) rbOk = false;
           }
         }
-        clearBackupDirLocked();
-        clearImportDirLocked();
+        if (rbOk) {
+          clearBackupDirLocked();
+          clearImportDirLocked();
+        }
         wipeOld();
         invalidateRkCacheLocked();
         return false;
@@ -2091,11 +2105,16 @@ public:
     Preferences prefs;
     bool prefOk = prefs.begin("skey_fido", false);
     bool seedWritten = false;
+    bool rgenWritten = false;
+    bool rgenRestored = true;
     bool seedRestored = true;
     bool rollbackOk = true;
     if (prefOk) {
       seedWritten = (prefs.putBytes("msecret", seed, 32) == 32);
-      prefOk = seedWritten && (prefs.putUInt("rgen", targetRgen) == sizeof(uint32_t));
+      if (seedWritten) {
+        rgenWritten = (prefs.putUInt("rgen", targetRgen) == sizeof(uint32_t));
+      }
+      prefOk = seedWritten && rgenWritten;
       if (prefOk) {
         prefOk = (prefs.putUChar("bkpol", 1U) == 1U) &&
                  (prefs.putUInt("signcnt", 0U) == sizeof(uint32_t));
@@ -2104,51 +2123,62 @@ public:
         if (prefOk && prefs.isKey("pinRet"))  prefOk = prefs.remove("pinRet");
       }
       if (!prefOk) {
-        if (seedWritten) {
-          seedRestored = oldHasSeed
-                             ? (prefs.putBytes("msecret", oldSeed, 32) == 32)
-                             : (!prefs.isKey("msecret") || prefs.remove("msecret"));
+        // 先回滾 rgen 再回滾 msecret，避免 msecret=oldSeed 卻留下 rgen=targetRgen 導致重開機誤向前提交
+        if (rgenWritten) {
+          rgenRestored = oldHasRgen
+                             ? (prefs.putUInt("rgen", oldRgen) == sizeof(uint32_t))
+                             : (!prefs.isKey("rgen") || prefs.remove("rgen"));
         }
-        rollbackOk = seedRestored;
-        if (oldHasRgen) { if (prefs.putUInt("rgen", oldRgen) != sizeof(uint32_t)) rollbackOk = false; }
-        else if (prefs.isKey("rgen") && !prefs.remove("rgen")) rollbackOk = false;
-        if (oldHasBkPol) { if (prefs.putUChar("bkpol", oldBkPol) != 1U) rollbackOk = false; }
-        else if (prefs.isKey("bkpol") && !prefs.remove("bkpol")) rollbackOk = false;
-        if (oldHasSignCnt) { if (prefs.putUInt("signcnt", oldSignCnt) != sizeof(uint32_t)) rollbackOk = false; }
-        else if (prefs.isKey("signcnt") && !prefs.remove("signcnt")) rollbackOk = false;
-        if (oldHasPinSet) { if (prefs.putBool("pinSet", oldPinSet) != 1U) rollbackOk = false; }
-        else if (prefs.isKey("pinSet") && !prefs.remove("pinSet")) rollbackOk = false;
-        if (oldHasPinHash) { if (prefs.putBytes("pinHash", oldPinHash, 32) != 32) rollbackOk = false; }
-        else if (prefs.isKey("pinHash") && !prefs.remove("pinHash")) rollbackOk = false;
-        if (oldHasPinRet) { if (prefs.putUChar("pinRet", oldPinRet) != 1U) rollbackOk = false; }
-        else if (prefs.isKey("pinRet") && !prefs.remove("pinRet")) rollbackOk = false;
+        if (seedWritten) {
+          if (rgenRestored) {
+            seedRestored = oldHasSeed
+                               ? (prefs.putBytes("msecret", oldSeed, 32) == 32)
+                               : (!prefs.isKey("msecret") || prefs.remove("msecret"));
+          } else {
+            seedRestored = false; // 保留 msecret=newSeed 與 rgen=targetRgen 讓重開機一致向前完成修復
+          }
+        }
+        rollbackOk = rgenRestored && seedRestored;
+        if (rgenRestored && seedRestored) {
+          if (oldHasBkPol) { if (prefs.putUChar("bkpol", oldBkPol) != 1U) rollbackOk = false; }
+          else if (prefs.isKey("bkpol") && !prefs.remove("bkpol")) rollbackOk = false;
+          if (oldHasSignCnt) { if (prefs.putUInt("signcnt", oldSignCnt) != sizeof(uint32_t)) rollbackOk = false; }
+          else if (prefs.isKey("signcnt") && !prefs.remove("signcnt")) rollbackOk = false;
+          if (oldHasPinSet) { if (prefs.putBool("pinSet", oldPinSet) != 1U) rollbackOk = false; }
+          else if (prefs.isKey("pinSet") && !prefs.remove("pinSet")) rollbackOk = false;
+          if (oldHasPinHash) { if (prefs.putBytes("pinHash", oldPinHash, 32) != 32) rollbackOk = false; }
+          else if (prefs.isKey("pinHash") && !prefs.remove("pinHash")) rollbackOk = false;
+          if (oldHasPinRet) { if (prefs.putUChar("pinRet", oldPinRet) != 1U) rollbackOk = false; }
+          else if (prefs.isKey("pinRet") && !prefs.remove("pinRet")) rollbackOk = false;
+        }
       }
       prefs.end();
     }
     if (!prefOk) {
-      if (rollbackOk) {
+      if (rgenRestored && rollbackOk) {
         if (rollbackRk(movedNew)) {
           clearBackupDirLocked();
           clearImportDirLocked();
         }
-      } else if (seedRestored) {
-        // msecret 已回滾至舊值但 bkpol/PIN 回滾失敗：停機防政策降級或 PIN 遺失
+      } else if (rgenRestored) {
+        // rgen 已回滾至舊值但 msecret 或 bkpol/PIN 回滾失敗：停機防不一致狀態或政策降級
         wipeOld();
         showFatalError("FIDO NVS rollback");
       }
-      // 若 msecret 已寫入新值且還原舊值失敗，保留新 RK 與 .pending 讓下次開機向前完成修復
+      // 若 rgen 仍為 targetRgen（且保留 msecret=newSeed），保留新 RK 與 .pending 讓下次開機向前完成修復
       wipeOld();
       invalidateRkCacheLocked();
       return false;
     }
 
-    // 4. 先移除 .pending 標記再清除備份與暫存目錄
-    if (LittleFS.exists(kPendingPath)) LittleFS.remove(kPendingPath);
-    clearBackupDirLocked();
+    // 4. 先移除 .pending 標記再清除備份與暫存目錄；NVS 已提交故無論清理結果皆清 RAM 快取
+    g_fidoClearAuthPending = true;
+    bool pendingRemoved = !LittleFS.exists(kPendingPath) || LittleFS.remove(kPendingPath);
+    bool bakCleared = clearBackupDirLocked();
     clearImportDirLocked();
     wipeOld();
     invalidateRkCacheLocked();
-    return true;
+    return pendingRemoved && bakCleared;
   }
 
   void abortRestoreFido() {
@@ -2163,17 +2193,25 @@ public:
 
 private:
   bool resetAllLocked() {
+    Preferences prefs;
+    if (!prefs.begin("skey_fido", false)) return false;
+    bool fsOk = true;
     char path[24];
     for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
       slotPath(i, path, sizeof(path));
-      if (LittleFS.exists(path)) LittleFS.remove(path);
+      if (LittleFS.exists(path) && !LittleFS.remove(path)) fsOk = false;
     }
-    if (LittleFS.exists("/fido/rk/tmp.enc")) LittleFS.remove("/fido/rk/tmp.enc");
+    if (LittleFS.exists("/fido/rk/tmp.enc") && !LittleFS.remove("/fido/rk/tmp.enc")) {
+      fsOk = false;
+    }
     clearImportDirLocked();
-    clearBackupDirLocked();
+    if (!clearBackupDirLocked()) fsOk = false;
     invalidateRkCacheLocked();
-    Preferences prefs;
-    if (!prefs.begin("skey_fido", false)) return false;
+    if (!fsOk) {
+      // 若殘留舊 RK 或 .pending 未清除，禁止輪換 msecret（避免重開機誤觸發 roll-forward）
+      prefs.end();
+      return false;
+    }
     bool cleared = prefs.clear();
     if (cleared) {
       uint8_t fresh[32] = {0};
@@ -2205,14 +2243,20 @@ private:
     if (LittleFS.exists("/fido/rk_imp/tmp.enc")) LittleFS.remove("/fido/rk_imp/tmp.enc");
   }
 
-  void clearBackupDirLocked() {
+  bool clearBackupDirLocked() {
+    bool ok = true;
     char bakPath[28];
     for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
       bakSlotPath(i, bakPath, sizeof(bakPath));
-      if (LittleFS.exists(bakPath)) LittleFS.remove(bakPath);
+      if (LittleFS.exists(bakPath) && !LittleFS.remove(bakPath)) ok = false;
     }
-    if (LittleFS.exists("/fido/rk_bak/.pending")) LittleFS.remove("/fido/rk_bak/.pending");
-    if (LittleFS.exists("/fido/rk_bak/.pending.tmp")) LittleFS.remove("/fido/rk_bak/.pending.tmp");
+    if (LittleFS.exists("/fido/rk_bak/.pending") && !LittleFS.remove("/fido/rk_bak/.pending")) {
+      ok = false;
+    }
+    if (LittleFS.exists("/fido/rk_bak/.pending.tmp") && !LittleFS.remove("/fido/rk_bak/.pending.tmp")) {
+      ok = false;
+    }
+    return ok;
   }
 
   bool getMasterSecretLocked(uint8_t out[32]) {
@@ -2221,6 +2265,12 @@ private:
     if (!prefs.begin("skey_fido", false)) return false;
     size_t n = prefs.getBytes("msecret", out, 32);
     if (n != 32) {
+      // 若 msecret 鍵已存在但讀取長度異常／暫時失敗，禁止覆寫輪換以免永久遺失既有憑證
+      if (prefs.isKey("msecret")) {
+        skey::secureZero(out, 32);
+        prefs.end();
+        return false;
+      }
       esp_fill_random(out, 32);
       if (prefs.putBytes("msecret", out, 32) != 32) {
         skey::secureZero(out, 32);

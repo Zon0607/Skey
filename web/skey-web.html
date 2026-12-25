@@ -441,6 +441,7 @@ function rpc(payload, timeoutMs = 5000){
 
 async function rpcUnlocked(payload, timeoutMs = 5000){
   if(!device || !device.opened) throw new Error('USB 未連線');
+  const myGen = connGen, myDev = device;
   if(sessionToken && !payload.tok) payload.tok = sessionToken;
   const bytes = te.encode(JSON.stringify(payload) + '\n');
   let timer = 0, entry = null;
@@ -453,19 +454,19 @@ async function rpcUnlocked(payload, timeoutMs = 5000){
       const i = pendingResolvers.indexOf(entry);
       if(i >= 0) pendingResolvers.splice(i, 1);
       reject(new Error('裝置回應逾時'));
-      resetDisconnectedState('裝置回應逾時，已重設連線');
+      if(myGen === connGen && device === myDev) resetDisconnectedState('裝置回應逾時，已重設連線');
     }, timeoutMs);
     pendingResolvers.push(entry);
   });
   try{
     for(let off = 0; off < bytes.length; off += 64){
-      await device.transferOut(epOut, bytes.slice(off, off + 64));
+      await myDev.transferOut(epOut, bytes.slice(off, off + 64));
     }
   }catch(e){
     clearTimeout(timer);
     const i = pendingResolvers.indexOf(entry);
     if(i >= 0) pendingResolvers.splice(i, 1);
-    resetDisconnectedState('USB 傳輸中斷，已重設連線');
+    if(myGen === connGen && device === myDev) resetDisconnectedState('USB 傳輸中斷，已重設連線');
     throw e;
   }
   return p;
@@ -1048,7 +1049,7 @@ async function applyBackup(){
           rpId: rk.rpId || '',
           userName: rk.userName || '',
           userDisp: rk.userDisp || '',
-          credProtect: Number(rk.credProtect) || 1,
+          credProtect: rk.credProtect === undefined ? 1 : rk.credProtect,
           hmac: !!rk.hmac,
           rpIdHash: rk.rpIdHash || '',
           credId: rk.credId || '',
