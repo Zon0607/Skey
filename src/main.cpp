@@ -1483,7 +1483,16 @@ public:
     bool ok = false;
     {
       ScopedFsLock lock;
-      if (getBackupPolicyLocked() == p) {
+      skey::fido::BackupPolicy curPol = skey::fido::BackupPolicy::HARDWARE_BOUND;
+      {
+        Preferences roPrefs;
+        if (!roPrefs.begin("skey_fido", true)) return false;
+        uint8_t v = roPrefs.getUChar("bkpol", 0);
+        roPrefs.end();
+        curPol = (v == 1) ? skey::fido::BackupPolicy::EXPORTABLE_SEED
+                          : skey::fido::BackupPolicy::HARDWARE_BOUND;
+      }
+      if (curPol == p) {
         ok = true;
       } else if (residentKeyCountLocked() > 0) {
         ok = false; // 僅空憑證庫允許切換備份語意
@@ -1896,6 +1905,19 @@ public:
         if (LittleFS.exists("/fido/rk/tmp.enc") && !LittleFS.remove("/fido/rk/tmp.enc")) {
           restoreOk = false;
         }
+        if (!restoreOk) {
+          // 清除 /fido/rk 失敗時禁止觸碰 /fido/rk_bak，保留 phase=1 留待下次重開機重試
+          invalidateRkCacheLocked();
+          return false;
+        }
+        if (phase == 1U) {
+          // 先原子降回 phase 0 再將舊 RK 移出 /fido/rk_bak，避免回滾中途斷電或失敗後重開機誤刪已還原金鑰
+          if (!writePendingMarkerLocked(pendingHash, 0U, hasTargetRgen ? targetRgen : 0U)) {
+            invalidateRkCacheLocked();
+            return false;
+          }
+          phase = 0U;
+        }
         for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
           bakSlotPath(i, bakPath, sizeof(bakPath));
           slotPath(i, path, sizeof(path));
@@ -2043,26 +2065,7 @@ public:
       }
     }
     auto writePendingMarker = [&](uint8_t phaseByte) -> bool {
-      static constexpr const char* kPendingTmpPath = "/fido/rk_bak/.pending.tmp";
-      uint8_t rgenBuf[4] = {
-        static_cast<uint8_t>(targetRgen & 0xFFU),
-        static_cast<uint8_t>((targetRgen >> 8) & 0xFFU),
-        static_cast<uint8_t>((targetRgen >> 16) & 0xFFU),
-        static_cast<uint8_t>((targetRgen >> 24) & 0xFFU)
-      };
-      File pf = LittleFS.open(kPendingTmpPath, "w");
-      bool ok = pf && (pf.write(pendingHash, 32) == 32) &&
-                (pf.write(&phaseByte, 1) == 1) &&
-                (pf.write(rgenBuf, 4) == 4);
-      if (pf) {
-        pf.flush();
-        pf.close();
-      }
-      if (!ok || !LittleFS.rename(kPendingTmpPath, kPendingPath)) {
-        if (LittleFS.exists(kPendingTmpPath)) LittleFS.remove(kPendingTmpPath);
-        return false;
-      }
-      return true;
+      return writePendingMarkerLocked(pendingHash, phaseByte, targetRgen);
     };
     if (!writePendingMarker(0U)) {
       if (LittleFS.exists(kPendingPath)) LittleFS.remove(kPendingPath);
@@ -2271,6 +2274,32 @@ public:
 
 private:
   static constexpr const char* kVaultRestorePath = "/vault.restore";
+
+  static bool writePendingMarkerLocked(const uint8_t pendingHash[32], uint8_t phaseByte, uint32_t targetRgen) {
+    static constexpr const char* kPendingPath = "/fido/rk_bak/.pending";
+    static constexpr const char* kPendingTmpPath = "/fido/rk_bak/.pending.tmp";
+    if (!LittleFS.exists("/fido")) LittleFS.mkdir("/fido");
+    if (!LittleFS.exists("/fido/rk_bak")) LittleFS.mkdir("/fido/rk_bak");
+    uint8_t rgenBuf[4] = {
+      static_cast<uint8_t>(targetRgen & 0xFFU),
+      static_cast<uint8_t>((targetRgen >> 8) & 0xFFU),
+      static_cast<uint8_t>((targetRgen >> 16) & 0xFFU),
+      static_cast<uint8_t>((targetRgen >> 24) & 0xFFU)
+    };
+    File pf = LittleFS.open(kPendingTmpPath, "w");
+    bool ok = pf && (pf.write(pendingHash, 32) == 32) &&
+              (pf.write(&phaseByte, 1) == 1) &&
+              (pf.write(rgenBuf, 4) == 4);
+    if (pf) {
+      pf.flush();
+      pf.close();
+    }
+    if (!ok || !LittleFS.rename(kPendingTmpPath, kPendingPath)) {
+      if (LittleFS.exists(kPendingTmpPath)) LittleFS.remove(kPendingTmpPath);
+      return false;
+    }
+    return true;
+  }
 
   static bool applyPendingVaultLocked() {
     if (!LittleFS.exists(kVaultRestorePath)) return true;
@@ -2561,8 +2590,15 @@ public:
     }
     mySeq = ++g_fidoPromptState.seq;
     if (mySeq == 0) mySeq = ++g_fidoPromptState.seq;
-    strncpy(g_fidoPromptState.rpId, rpId ? rpId : "", sizeof(g_fidoPromptState.rpId) - 1);
-    g_fidoPromptState.rpId[sizeof(g_fidoPromptState.rpId) - 1] = '\0';
+    const char* rpSafe = rpId ? rpId : "";
+    size_t rpSafeLen = strlen(rpSafe);
+    if (rpSafeLen >= sizeof(g_fidoPromptState.rpId)) {
+      snprintf(g_fidoPromptState.rpId, sizeof(g_fidoPromptState.rpId), "..%s",
+               rpSafe + (rpSafeLen - (sizeof(g_fidoPromptState.rpId) - 3)));
+    } else {
+      memcpy(g_fidoPromptState.rpId, rpSafe, rpSafeLen);
+      g_fidoPromptState.rpId[rpSafeLen] = '\0';
+    }
     strncpy(g_fidoPromptState.userName, userName ? userName : "",
             sizeof(g_fidoPromptState.userName) - 1);
     g_fidoPromptState.userName[sizeof(g_fidoPromptState.userName) - 1] = '\0';
@@ -5551,7 +5587,13 @@ static void handleWebUsbLoop() {
         rec.hmacSecret = req["hmac"] | false;
         const char* rpIdRaw = req["rpId"] | "";
         size_t rpIdRawLen = strlen(rpIdRaw);
-        strncpy(rec.rpId, rpIdRaw, sizeof(rec.rpId) - 1);
+        if (rpIdRawLen >= sizeof(rec.rpId)) {
+          snprintf(rec.rpId, sizeof(rec.rpId), "..%s",
+                   rpIdRaw + (rpIdRawLen - (sizeof(rec.rpId) - 3)));
+        } else {
+          memcpy(rec.rpId, rpIdRaw, rpIdRawLen);
+          rec.rpId[rpIdRawLen] = '\0';
+        }
         strncpy(rec.userName, req["userName"] | "", sizeof(rec.userName) - 1);
         strncpy(rec.userDisplayName, req["userDisp"] | "", sizeof(rec.userDisplayName) - 1);
         uint8_t pubX[32] = {0}, pubY[32] = {0};

@@ -90,6 +90,9 @@ static void ctaphid_reset(uint8_t rhport) {
   s_epOut = 0;
   if (s_rxQueue) xQueueReset(s_rxQueue);
   if (s_txQueue) xQueueReset(s_txQueue);
+  wipeBuf(s_rxDmaBuf, sizeof(s_rxDmaBuf));
+  wipeBuf(s_txDmaBuf, sizeof(s_txDmaBuf));
+  wipeBuf(s_ctrlRxBuf, sizeof(s_ctrlRxBuf));
 }
 
 static uint16_t ctaphid_open(uint8_t rhport, tusb_desc_interface_t const* desc_intf,
@@ -230,6 +233,8 @@ static bool ctaphid_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t resul
         s_rxCount = s_rxCount + 1;
       }
       wipeBuf(pkt, sizeof(pkt));
+    } else {
+      wipeBuf(s_rxDmaBuf, sizeof(s_rxDmaBuf));
     }
     if (s_mounted && s_epOut != 0) {
       usbd_edpt_xfer(rhport, s_epOut, s_rxDmaBuf, kFidoPktSize);
@@ -243,9 +248,11 @@ static bool ctaphid_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t resul
       if (usbd_edpt_xfer(rhport, s_epIn, s_txDmaBuf, kFidoPktSize)) {
         s_txCount = s_txCount + 1;
       } else {
+        wipeBuf(s_txDmaBuf, sizeof(s_txDmaBuf));
         s_txBusy = false;
       }
     } else {
+      wipeBuf(s_txDmaBuf, sizeof(s_txDmaBuf));
       s_txBusy = false;
     }
     return true;
@@ -264,6 +271,7 @@ static void ctaphid_tx_kick_usbd(void* param) {
     if (usbd_edpt_xfer(s_rhport, s_epIn, s_txDmaBuf, kFidoPktSize)) {
       s_txCount = s_txCount + 1;
     } else {
+      wipeBuf(s_txDmaBuf, sizeof(s_txDmaBuf));
       s_txBusy = false;
     }
   }

@@ -406,6 +406,27 @@ private:
     dst[n] = '\0';
   }
 
+  static void copyTailTruncated(char* dst, size_t dstSize, const char* src, size_t srcLen) {
+    if (!dst || dstSize == 0) return;
+    if (!src || srcLen == 0) { dst[0] = '\0'; return; }
+    if (srcLen < dstSize) {
+      memcpy(dst, src, srcLen);
+      dst[srcLen] = '\0';
+      return;
+    }
+    if (dstSize <= 3) { dst[0] = '\0'; return; }
+    size_t tailMax = dstSize - 3; // ".." + tail + '\0'
+    size_t start = srcLen - tailMax;
+    while (start < srcLen && (static_cast<uint8_t>(src[start]) & 0xC0U) == 0x80U) {
+      ++start;
+    }
+    dst[0] = '.';
+    dst[1] = '.';
+    size_t tailLen = srcLen - start;
+    if (tailLen > 0) memcpy(dst + 2, src + start, tailLen);
+    dst[2 + tailLen] = '\0';
+  }
+
   static uint8_t mapUpError(UpResult r) {
     return (r == UpResult::CANCELLED) ? CTAP2_ERR_KEEPALIVE_CANCEL
                                       : CTAP2_ERR_OPERATION_DENIED;
@@ -1331,7 +1352,7 @@ private:
     }
 
     char rpLabel[65], userLabel[65];
-    copyTruncated(rpLabel, sizeof(rpLabel), rpIdPtr, rpIdLen);
+    copyTailTruncated(rpLabel, sizeof(rpLabel), rpIdPtr, rpIdLen);
     if (userDispPtr && userDispLen > 0) copyTruncated(userLabel, sizeof(userLabel), userDispPtr, userDispLen);
     else copyTruncated(userLabel, sizeof(userLabel), userNamePtr, userNameLen);
 
@@ -1375,7 +1396,7 @@ private:
           memcpy(rec.privKey, privKey, 32);
           memcpy(rec.userId, userIdPtr, userIdLen);
           rec.userIdLen = static_cast<uint8_t>(userIdLen);
-          copyTruncated(rec.rpId, sizeof(rec.rpId), rpIdPtr, rpIdLen);
+          copyTailTruncated(rec.rpId, sizeof(rec.rpId), rpIdPtr, rpIdLen);
           copyTruncated(rec.userName, sizeof(rec.userName), userNamePtr, userNameLen);
           copyTruncated(rec.userDisplayName, sizeof(rec.userDisplayName), userDispPtr, userDispLen);
           rec.credProtect = credProtect;
@@ -1816,7 +1837,7 @@ private:
 
     if (optUp) {
       char rpLabel[65];
-      copyTruncated(rpLabel, sizeof(rpLabel), rpIdPtr, rpIdLen);
+      copyTailTruncated(rpLabel, sizeof(rpLabel), rpIdPtr, rpIdLen);
       const char* uHint = (!isStatelessMatch && firstMatch.userName[0])
                               ? firstMatch.userName
                               : ((!isStatelessMatch && firstMatch.userDisplayName[0])

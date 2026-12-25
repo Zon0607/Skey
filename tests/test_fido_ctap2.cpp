@@ -1675,7 +1675,31 @@ static void testSecurityHardening() {
     assert(resp[0] == CTAP2_ERR_INVALID_PARAMETER);
   }
 
-  printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window, lock/perms/proto/excludeList, fail-closed retries, >8 discoverable RKs, multi-match allowList, proactive tick expiry, strict CBOR maps)\n");
+  // 17. >64B RP IDs are tail-truncated (preserving registrable domain suffix for OLED WYSIWYS)
+  {
+    const char* longRp = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.accounts.google.com.evil.example";
+    assert(strlen(longRp) > 64);
+    pin.negotiate(crypto, engine, 2);
+    assert(pin.getToken(crypto, engine, "246810", PERM_MC, nullptr, 15000U) == CTAP2_OK);
+    auto mpLong = pin.mac(crypto, pin.token, regCdh, 32);
+    const uint8_t uLong[4] = {0x77, 0x01, 0x02, 0x03};
+    auto mcLong = buildMakeCredReq(longRp, regCdh, uLong, 4, "spoof@evil.example", true,
+                                   nullptr, 0, &mpLong, 2, 1, -7, false, true);
+    assert(engine.handleCbor(1, mcLong.data(), mcLong.size(), resp, sizeof(resp), respLen, 15010U));
+    auto longCred = extractCredIdFromMakeResp(resp, respLen, 0xC5);
+    ResidentKeyRecord storedLong;
+    uint8_t longRpHash[32] = {0};
+    assert(crypto.sha256(reinterpret_cast<const uint8_t*>(longRp), strlen(longRp), longRpHash));
+    assert(store.findResidentKeyByCredId(longRpHash, longCred.data(), longCred.size(), storedLong));
+    assert(strncmp(storedLong.rpId, "..", 2) == 0);
+    size_t slen = strlen(storedLong.rpId);
+    const char* suffix = ".evil.example";
+    assert(slen >= strlen(suffix) &&
+           strcmp(storedLong.rpId + slen - strlen(suffix), suffix) == 0);
+    storedLong.wipeSecrets();
+  }
+
+  printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window, lock/perms/proto/excludeList, fail-closed retries, >8 discoverable RKs, multi-match allowList, proactive tick expiry, strict CBOR maps, tail-truncated RP IDs)\n");
 }
 
 int main(int argc, char** argv) {
