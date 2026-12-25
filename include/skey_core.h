@@ -18,7 +18,7 @@
   #define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
 #endif
 
-#if defined(__has_include)
+#if defined(__has_include) && !defined(CPPCHECK)
   #if __has_include("mbedtls/aes.h")
     #include "mbedtls/aes.h"
   #elif __has_include("mbedtls/private/aes.h")
@@ -450,7 +450,7 @@ inline bool generateTotpCode(const std::string& secret, uint64_t utcEpoch, char 
   secureZero(secretBytes, sizeof(secretBytes));
   if (!ok) return false;
 
-  snprintf(outCode, 7, "%06lu", static_cast<unsigned long>(code));
+  snprintf(outCode, 7, "%06lu", static_cast<unsigned long>(code % 1000000UL));
   return true;
 }
 

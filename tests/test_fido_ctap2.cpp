@@ -1269,9 +1269,9 @@ static void testSecurityHardening() {
   assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_GA | PERM_CM, nullptr, 12400) == CTAP2_OK);
   {
     auto padPin = pin.mac(crypto, pin.token, regCdh, 32);
-    uint8_t eb[1024];
+    uint8_t eb[1536];
     CborWriter ew(eb, sizeof(eb));
-    ew.writeMapHeader(6);
+    ew.writeMapHeader(7);
     ew.writeUint(1); ew.writeBytes(regCdh, 32);
     ew.writeUint(2); ew.writeMapHeader(1); ew.writeText("id"); ew.writeText("example.com");
     ew.writeUint(3); ew.writeMapHeader(2); ew.writeText("id"); ew.writeBytes(u1, 4); ew.writeText("name"); ew.writeText("alice@example.com");
@@ -1283,6 +1283,8 @@ static void testSecurityHardening() {
     }
     ew.writeMapHeader(2); ew.writeText("id"); ew.writeBytes(rkCred.data(), rkCred.size()); ew.writeText("type"); ew.writeText("public-key");
     ew.writeUint(8); ew.writeBytes(padPin.data(), padPin.size());
+    ew.writeUint(9); ew.writeUint(2);
+    assert(ew.ok());
     std::vector<uint8_t> mcPad = {CTAP2_CMD_MAKE_CREDENTIAL};
     mcPad.insert(mcPad.end(), eb, eb + ew.length());
     assert(engine.handleCbor(1, mcPad.data(), mcPad.size(), resp, sizeof(resp), respLen, 12410));
@@ -1338,7 +1340,7 @@ static void testSecurityHardening() {
   {
     auto mp = pin.mac(crypto, pin.token, regCdh, 32);
     auto upTrue = buildMakeCredReq("upopt.example.com", regCdh, u1, 4, "up@example.com", false,
-                                   nullptr, 0, &mp, 2, 0, -7, false, true);
+                                   nullptr, 0, &mp, 2, 0, -7, true, false);
     assert(engine.handleCbor(1, upTrue.data(), upTrue.size(), resp, sizeof(resp), respLen, 12630));
     assert(resp[0] == CTAP2_OK);
 
