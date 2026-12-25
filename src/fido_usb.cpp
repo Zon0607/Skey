@@ -195,6 +195,8 @@ static bool ctaphid_control_xfer_cb(uint8_t rhport, uint8_t stage,
                                  ? request->wLength
                                  : kFidoPktSize;
             memcpy(pkt, s_ctrlRxBuf, copyLen);
+            volatile uint8_t* z = s_ctrlRxBuf;
+            for (size_t i = 0; i < sizeof(s_ctrlRxBuf); ++i) z[i] = 0;
             if (xQueueSend(s_rxQueue, pkt, 0) == pdTRUE) {
               s_rxCount = s_rxCount + 1;
             }

@@ -358,6 +358,27 @@ private:
   size_t  cmCredCount_                    = 0;
   size_t  cmCredIdx_                      = 0;
 
+  static bool isCanonIntAfter(int64_t prev, int64_t cur) {
+    if (prev >= 0 && cur >= 0) return cur > prev;
+    if (prev >= 0 && cur < 0)  return true;
+    if (prev < 0 && cur >= 0)  return false;
+    return cur < prev; // major 1: -1 (0x20) < -2 (0x21) < -3 (0x22)
+  }
+
+  static bool recordUniqueTextKey(Span* seen, size_t& count, size_t cap,
+                                  const char* k, size_t kl) {
+    for (size_t i = 0; i < count; ++i) {
+      if (seen[i].len == kl && (kl == 0 || memcmp(seen[i].ptr, k, kl) == 0)) {
+        return false;
+      }
+    }
+    if (count >= cap) return false;
+    seen[count].ptr = reinterpret_cast<const uint8_t*>(k);
+    seen[count].len = kl;
+    ++count;
+    return true;
+  }
+
   static bool writeStatus(uint8_t* resp, size_t& outLen, uint8_t code) {
     resp[0] = code;
     outLen = 1;
@@ -600,9 +621,13 @@ private:
     if (!r.readMapHeader(mLen)) return false;
     bool gotX = false, gotY = false;
     int64_t kty = 0, crv = 0;
+    bool haveKey = false;
+    int64_t prevKey = 0;
     for (size_t i = 0; i < mLen; ++i) {
       int64_t key = 0;
       if (!r.readInt(key)) return false;
+      if (haveKey && !isCanonIntAfter(prevKey, key)) return false;
+      haveKey = true; prevKey = key;
       if (key == 1) {
         if (!r.readInt(kty)) return false;
       } else if (key == -1) {
@@ -704,9 +729,12 @@ private:
       if (!r.readMapHeader(mLen)) return false;
       bool isPublicKey = false;
       Span idSpan;
+      Span seen[16];
+      size_t seenCount = 0;
       for (size_t j = 0; j < mLen; ++j) {
         const char* kPtr = nullptr; size_t kLen = 0;
         if (!r.readText(kPtr, kLen)) return false;
+        if (!recordUniqueTextKey(seen, seenCount, 16, kPtr, kLen)) return false;
         if (CborReader::textEquals(kPtr, kLen, "type")) {
           const char* vPtr = nullptr; size_t vLen = 0;
           if (!r.readText(vPtr, vLen)) return false;
@@ -836,9 +864,13 @@ private:
     bool hasRpId = false;
     const char* rpIdPtr = nullptr; size_t rpIdLen = 0;
 
+    bool haveKey = false;
+    uint64_t prevKey = 0;
     for (size_t i = 0; i < mLen; ++i) {
       uint64_t key = 0;
       if (!r.readUint(key)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+      if (haveKey && key <= prevKey) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+      haveKey = true; prevKey = key;
       switch (key) {
         case 1: if (!r.readUint(proto)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR); break;
         case 2: if (!r.readUint(subCmd)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR); break;
@@ -1141,9 +1173,13 @@ private:
     Span excludeList[FIDO_MAX_CRED_LIST];
     size_t excludeCount = 0;
 
+    bool haveMcKey = false;
+    uint64_t prevMcKey = 0;
     for (size_t i = 0; i < mapLen; ++i) {
       uint64_t key = 0;
       if (!r.readUint(key)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+      if (haveMcKey && key <= prevMcKey) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+      haveMcKey = true; prevMcKey = key;
       switch (key) {
         case 1:
           if (!r.readBytes(clientDataHash, clientDataHashLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
@@ -1151,9 +1187,11 @@ private:
         case 2: {
           size_t m = 0;
           if (!r.readMapHeader(m)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+          Span seen[16]; size_t seenCount = 0;
           for (size_t j = 0; j < m; ++j) {
             const char* k = nullptr; size_t kl = 0;
             if (!r.readText(k, kl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+            if (!recordUniqueTextKey(seen, seenCount, 16, k, kl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
             if (CborReader::textEquals(k, kl, "id")) {
               if (!r.readText(rpIdPtr, rpIdLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
             } else if (!r.skipValue()) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
@@ -1163,9 +1201,11 @@ private:
         case 3: {
           size_t m = 0;
           if (!r.readMapHeader(m)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+          Span seen[16]; size_t seenCount = 0;
           for (size_t j = 0; j < m; ++j) {
             const char* k = nullptr; size_t kl = 0;
             if (!r.readText(k, kl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+            if (!recordUniqueTextKey(seen, seenCount, 16, k, kl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
             if (CborReader::textEquals(k, kl, "id")) {
               if (!r.readBytes(userIdPtr, userIdLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
             } else if (CborReader::textEquals(k, kl, "name")) {
@@ -1184,9 +1224,11 @@ private:
             size_t pm = 0;
             if (!r.readMapHeader(pm)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
             bool isPk = false, isEs = false;
+            Span seen[16]; size_t seenCount = 0;
             for (size_t k = 0; k < pm; ++k) {
               const char* pk = nullptr; size_t pkl = 0;
               if (!r.readText(pk, pkl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+              if (!recordUniqueTextKey(seen, seenCount, 16, pk, pkl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
               if (CborReader::textEquals(pk, pkl, "type")) {
                 const char* v = nullptr; size_t vl = 0;
                 if (!r.readText(v, vl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
@@ -1209,9 +1251,11 @@ private:
         case 6: {
           size_t em = 0;
           if (!r.readMapHeader(em)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+          Span seen[16]; size_t seenCount = 0;
           for (size_t j = 0; j < em; ++j) {
             const char* ek = nullptr; size_t ekl = 0;
             if (!r.readText(ek, ekl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+            if (!recordUniqueTextKey(seen, seenCount, 16, ek, ekl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
             if (CborReader::textEquals(ek, ekl, "credProtect")) {
               uint64_t pol = 0;
               if (!r.readUint(pol) || pol < 1 || pol > 3) {
@@ -1230,9 +1274,11 @@ private:
         case 7: {
           size_t om = 0;
           if (!r.readMapHeader(om)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+          Span seen[16]; size_t seenCount = 0;
           for (size_t j = 0; j < om; ++j) {
             const char* okk = nullptr; size_t okl = 0; bool val = false;
             if (!r.readText(okk, okl) || !r.readBool(val)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+            if (!recordUniqueTextKey(seen, seenCount, 16, okk, okl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
             if (CborReader::textEquals(okk, okl, "rk")) optRk = val;
             else if (CborReader::textEquals(okk, okl, "uv")) optUv = val;
             else if (CborReader::textEquals(okk, okl, "up")) {
@@ -1526,9 +1572,13 @@ private:
     const uint8_t* hsSaltAuth = nullptr; size_t hsSaltAuthLen = 0;
     uint64_t hsProto = 1; // CTAP2.1 §12.5: default protocol 1 when omitted
 
+    bool haveGaKey = false;
+    uint64_t prevGaKey = 0;
     for (size_t i = 0; i < mapLen; ++i) {
       uint64_t key = 0;
       if (!r.readUint(key)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+      if (haveGaKey && key <= prevGaKey) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+      haveGaKey = true; prevGaKey = key;
       switch (key) {
         case 1:
           if (!r.readText(rpIdPtr, rpIdLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
@@ -1545,16 +1595,22 @@ private:
         case 4: {
           size_t em = 0;
           if (!r.readMapHeader(em)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+          Span seen[16]; size_t seenCount = 0;
           for (size_t j = 0; j < em; ++j) {
             const char* ek = nullptr; size_t ekl = 0;
             if (!r.readText(ek, ekl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+            if (!recordUniqueTextKey(seen, seenCount, 16, ek, ekl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
             if (CborReader::textEquals(ek, ekl, "hmac-secret")) {
               hasHmacSecretReq = true;
               size_t hm = 0;
               if (!r.readMapHeader(hm)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+              bool haveHsKey = false;
+              uint64_t prevHsKey = 0;
               for (size_t k = 0; k < hm; ++k) {
                 uint64_t hk = 0;
                 if (!r.readUint(hk)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+                if (haveHsKey && hk <= prevHsKey) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+                haveHsKey = true; prevHsKey = hk;
                 switch (hk) {
                   case 1:
                     if (!parseCoseP256Key(r, hsPeerX, hsPeerY)) {
@@ -1585,9 +1641,11 @@ private:
         case 5: {
           size_t om = 0;
           if (!r.readMapHeader(om)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+          Span seen[16]; size_t seenCount = 0;
           for (size_t j = 0; j < om; ++j) {
             const char* okk = nullptr; size_t okl = 0; bool val = false;
             if (!r.readText(okk, okl) || !r.readBool(val)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+            if (!recordUniqueTextKey(seen, seenCount, 16, okk, okl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
             if (CborReader::textEquals(okk, okl, "up")) optUp = val;
             else if (CborReader::textEquals(okk, okl, "uv")) optUv = val;
             else return writeStatus(resp, outRespLen, CTAP2_ERR_UNSUPPORTED_OPTION);
@@ -1956,9 +2014,12 @@ private:
     if (!r.readMapHeader(m)) return false;
     bool isPk = false;
     outId = Span{};
+    Span seen[16];
+    size_t seenCount = 0;
     for (size_t i = 0; i < m; ++i) {
       const char* k = nullptr; size_t kl = 0;
       if (!r.readText(k, kl)) return false;
+      if (!recordUniqueTextKey(seen, seenCount, 16, k, kl)) return false;
       if (CborReader::textEquals(k, kl, "type")) {
         const char* v = nullptr; size_t vl = 0;
         if (!r.readText(v, vl)) return false;
@@ -2036,9 +2097,13 @@ private:
     const uint8_t* pinParam = nullptr;
     size_t pinParamLen = 0;
 
+    bool haveCmKey = false;
+    uint64_t prevCmKey = 0;
     for (size_t i = 0; i < mLen; ++i) {
       uint64_t key = 0;
       if (!r.readUint(key)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+      if (haveCmKey && key <= prevCmKey) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+      haveCmKey = true; prevCmKey = key;
       switch (key) {
         case 1:
           if (!r.readUint(subCmd)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
@@ -2172,9 +2237,12 @@ private:
       size_t pm = 0;
       if (!pr.readMapHeader(pm)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
       const uint8_t* rpHash = nullptr; size_t rpHashLen = 0;
+      bool havePk = false; uint64_t prevPk = 0;
       for (size_t i = 0; i < pm; ++i) {
         uint64_t pk = 0;
         if (!pr.readUint(pk)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        if (havePk && pk <= prevPk) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        havePk = true; prevPk = pk;
         if (pk == 1) {
           if (!pr.readBytes(rpHash, rpHashLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
         } else if (!pr.skipValue()) {
@@ -2215,9 +2283,12 @@ private:
       size_t pm = 0;
       if (!pr.readMapHeader(pm)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
       Span credId;
+      bool havePk = false; uint64_t prevPk = 0;
       for (size_t i = 0; i < pm; ++i) {
         uint64_t pk = 0;
         if (!pr.readUint(pk)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        if (havePk && pk <= prevPk) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        havePk = true; prevPk = pk;
         if (pk == 2) {
           if (!parseCredDescriptorMap(pr, credId)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
         } else if (!pr.skipValue()) {
@@ -2243,18 +2314,23 @@ private:
       const char* userName = nullptr;  size_t userNameLen = 0;
       const char* userDisp = nullptr;  size_t userDispLen = 0;
       bool hasUser = false;
+      bool havePk = false; uint64_t prevPk = 0;
       for (size_t i = 0; i < pm; ++i) {
         uint64_t pk = 0;
         if (!pr.readUint(pk)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        if (havePk && pk <= prevPk) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+        havePk = true; prevPk = pk;
         if (pk == 2) {
           if (!parseCredDescriptorMap(pr, credId)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
         } else if (pk == 3) {
           hasUser = true;
           size_t um = 0;
           if (!pr.readMapHeader(um)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+          Span seen[16]; size_t seenCount = 0;
           for (size_t j = 0; j < um; ++j) {
             const char* uk = nullptr; size_t ukl = 0;
             if (!pr.readText(uk, ukl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
+            if (!recordUniqueTextKey(seen, seenCount, 16, uk, ukl)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
             if (CborReader::textEquals(uk, ukl, "id")) {
               if (!pr.readBytes(userId, userIdLen)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
             } else if (CborReader::textEquals(uk, ukl, "name")) {

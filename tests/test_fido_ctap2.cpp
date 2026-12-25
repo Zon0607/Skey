@@ -508,6 +508,27 @@ static void testCborCodec() {
   assert(!CborReader(rsv, sizeof(rsv)).readUint(utmp));
   uint8_t deep[16]; memset(deep, 0x81, 12); deep[12] = 0x00;
   assert(!CborReader(deep, 13).skipValue());
+  // Reject non-minimal integer/length encodings and invalid UTF-8
+  const uint8_t nm1[2] = {0x18, 0x01};
+  const uint8_t nm2[3] = {0x19, 0x00, 0x20};
+  const uint8_t nm3[3] = {0x58, 0x01, 0xAA};
+  const uint8_t nmSimple[2] = {0xF8, 0x10};
+  assert(!CborReader(nm1, sizeof(nm1)).readUint(utmp));
+  assert(!CborReader(nm2, sizeof(nm2)).readUint(utmp));
+  assert(!CborReader(nm3, sizeof(nm3)).readBytes(bPtr, bLen));
+  assert(!CborReader(nmSimple, sizeof(nmSimple)).skipValue());
+  const uint8_t badUtf8Overlong[3] = {0x62, 0xC0, 0xAF};
+  const uint8_t badUtf8Surr[4]     = {0x63, 0xED, 0xA0, 0x80};
+  const uint8_t badUtf8Cont[2]     = {0x61, 0x80};
+  assert(!CborReader(badUtf8Overlong, sizeof(badUtf8Overlong)).readText(tPtr, tLen));
+  assert(!CborReader(badUtf8Surr, sizeof(badUtf8Surr)).readText(tPtr, tLen));
+  assert(!CborReader(badUtf8Cont, sizeof(badUtf8Cont)).readText(tPtr, tLen));
+  assert(!CborReader(badUtf8Overlong, sizeof(badUtf8Overlong)).skipValue());
+  // Valid multi-byte UTF-8 and float16 0.0 remain accepted
+  const uint8_t okUtf8[7] = {0x66, 0xE4, 0xB8, 0xAD, 0xE6, 0x96, 0x87};
+  assert(CborReader(okUtf8, sizeof(okUtf8)).readText(tPtr, tLen) && tLen == 6);
+  const uint8_t okF16[3] = {0xF9, 0x00, 0x00};
+  assert(CborReader(okF16, sizeof(okF16)).skipValue());
   printf("[PASS] CBOR canonical encoder & strict decoder\n");
 }
 
@@ -1581,7 +1602,64 @@ static void testSecurityHardening() {
     assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
   }
 
-  printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window, lock/perms/proto/excludeList, fail-closed retries, >8 discoverable RKs, multi-match allowList, proactive tick expiry)\n");
+  // 16. Reject duplicate/out-of-order uint keys, duplicate COSE keys, and duplicate text keys
+  {
+    // Out-of-order uint keys (2 before 1) in GetAssertion
+    uint8_t b1[128];
+    CborWriter w1(b1, sizeof(b1));
+    w1.writeMapHeader(2);
+    w1.writeUint(2); w1.writeBytes(gaCdh, 32);
+    w1.writeUint(1); w1.writeText("example.com");
+    std::vector<uint8_t> rOutOfOrder = {CTAP2_CMD_GET_ASSERTION};
+    rOutOfOrder.insert(rOutOfOrder.end(), b1, b1 + w1.length());
+    assert(engine.handleCbor(1, rOutOfOrder.data(), rOutOfOrder.size(), resp, sizeof(resp), respLen, 14500));
+    assert(resp[0] == CTAP2_ERR_INVALID_CBOR);
+
+    // Duplicate uint key (1 twice) in GetAssertion
+    uint8_t b2[128];
+    CborWriter w2(b2, sizeof(b2));
+    w2.writeMapHeader(2);
+    w2.writeUint(1); w2.writeText("a.com");
+    w2.writeUint(1); w2.writeText("b.com");
+    std::vector<uint8_t> rDupUint = {CTAP2_CMD_GET_ASSERTION};
+    rDupUint.insert(rDupUint.end(), b2, b2 + w2.length());
+    assert(engine.handleCbor(1, rDupUint.data(), rDupUint.size(), resp, sizeof(resp), respLen, 14501));
+    assert(resp[0] == CTAP2_ERR_INVALID_CBOR);
+
+    // Duplicate text key ("up" twice in GetAssertion options)
+    uint8_t b3[128];
+    CborWriter w3(b3, sizeof(b3));
+    w3.writeMapHeader(3);
+    w3.writeUint(1); w3.writeText("example.com");
+    w3.writeUint(2); w3.writeBytes(gaCdh, 32);
+    w3.writeUint(5); w3.writeMapHeader(2);
+      w3.writeText("up"); w3.writeBool(true);
+      w3.writeText("up"); w3.writeBool(false);
+    std::vector<uint8_t> rDupText = {CTAP2_CMD_GET_ASSERTION};
+    rDupText.insert(rDupText.end(), b3, b3 + w3.length());
+    assert(engine.handleCbor(1, rDupText.data(), rDupText.size(), resp, sizeof(resp), respLen, 14502));
+    assert(resp[0] == CTAP2_ERR_INVALID_CBOR);
+
+    // Duplicate COSE key in ClientPIN peer key agreement map
+    uint8_t b4[160];
+    CborWriter w4(b4, sizeof(b4));
+    uint8_t z32[32] = {0};
+    w4.writeMapHeader(3);
+    w4.writeUint(1); w4.writeUint(2);
+    w4.writeUint(2); w4.writeUint(PIN_CMD_SET_PIN);
+    w4.writeUint(3); w4.writeMapHeader(5);
+      w4.writeInt(1);  w4.writeInt(2);
+      w4.writeInt(-1); w4.writeInt(1);
+      w4.writeInt(-2); w4.writeBytes(z32, 32);
+      w4.writeInt(-2); w4.writeBytes(z32, 32);
+      w4.writeInt(-3); w4.writeBytes(z32, 32);
+    std::vector<uint8_t> rDupCose = {CTAP2_CMD_CLIENT_PIN};
+    rDupCose.insert(rDupCose.end(), b4, b4 + w4.length());
+    assert(engine.handleCbor(1, rDupCose.data(), rDupCose.size(), resp, sizeof(resp), respLen, 14503));
+    assert(resp[0] == CTAP2_ERR_INVALID_PARAMETER);
+  }
+
+  printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window, lock/perms/proto/excludeList, fail-closed retries, >8 discoverable RKs, multi-match allowList, proactive tick expiry, strict CBOR maps)\n");
 }
 
 int main(int argc, char** argv) {

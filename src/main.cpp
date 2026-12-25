@@ -819,7 +819,7 @@ void notePinSuccess() {
 
 void invalidateWebSession();
 static void invalidateWebUsbSession();
-static void cancelActiveFidoPrompt();
+static void setFidoPromptAllowed(bool allowed);
 
 void notePinFailure() {
   pinFailCount++;
@@ -830,7 +830,7 @@ void notePinFailure() {
   if (lockMs > 0 || pinLocked) {
     invalidateWebSession();
     invalidateWebUsbSession();
-    cancelActiveFidoPrompt();
+    setFidoPromptAllowed(false);
   }
 }
 
@@ -1351,6 +1351,7 @@ static std::atomic<bool>     g_fidoClearCachesPending{false};
 static std::atomic<bool>     g_fidoClearAuthPending{false};
 static std::atomic<bool>     g_fidoBusyExternal{false};
 static std::atomic<bool>     g_webUsbPromptActive{false};
+static std::atomic<bool>     g_fidoPromptAllowed{false};
 static std::atomic<bool>     webUsbRestoreFido{false};
 static skey::fido::CtapHid   g_ctapHid;
 
@@ -1377,9 +1378,10 @@ static bool submitFidoPromptResult(uint32_t expectedSeq, int8_t decision) {
   return ok;
 }
 
-static void cancelActiveFidoPrompt() {
+static void setFidoPromptAllowed(bool allowed) {
   portENTER_CRITICAL(&g_fidoPromptMux);
-  if (g_fidoPromptState.active) {
+  g_fidoPromptAllowed.store(allowed);
+  if (!allowed && g_fidoPromptState.active) {
     g_fidoPromptState.result = 1;
     g_fidoPromptState.active = false;
   }
@@ -1481,7 +1483,7 @@ public:
   bool hasPin() const override {
     ScopedFsLock lock;
     Preferences prefs;
-    if (!prefs.begin("skey_fido", true)) return false;
+    if (!prefs.begin("skey_fido", true)) return true; // fail-closed: 避免 NVS 暫時讀取失敗繞過 PIN 或覆寫 pinHash
     bool set = prefs.getBool("pinSet", false);
     prefs.end();
     return set;
@@ -1513,7 +1515,10 @@ public:
     ScopedFsLock lock;
     Preferences prefs;
     if (!prefs.begin("skey_fido", true)) return 0;
-    uint8_t r = prefs.getUChar("pinRet", skey::fido::PIN_MAX_RETRIES);
+    bool pinSet = prefs.getBool("pinSet", false);
+    uint8_t r = prefs.isKey("pinRet")
+                    ? prefs.getUChar("pinRet", 0)
+                    : (pinSet ? 0 : skey::fido::PIN_MAX_RETRIES);
     prefs.end();
     return r;
   }
@@ -1776,6 +1781,14 @@ public:
     impSlotPath(slotIdx, impPath, sizeof(impPath));
     bool ok = writeSlotToPathLocked(impPath, "/fido/rk_imp/tmp.enc", slotIdx, rkKey, rec);
     skey::secureZero(rkKey, sizeof(rkKey));
+    return ok;
+  }
+
+  bool ensureInitialized() {
+    ScopedFsLock lock;
+    uint8_t tmp[32] = {0};
+    bool ok = getMasterSecretLocked(tmp);
+    skey::secureZero(tmp, sizeof(tmp));
     return ok;
   }
 
@@ -2168,6 +2181,7 @@ private:
       if (LittleFS.exists(bakPath)) LittleFS.remove(bakPath);
     }
     if (LittleFS.exists("/fido/rk_bak/.pending")) LittleFS.remove("/fido/rk_bak/.pending");
+    if (LittleFS.exists("/fido/rk_bak/.pending.tmp")) LittleFS.remove("/fido/rk_bak/.pending.tmp");
   }
 
   bool getMasterSecretLocked(uint8_t out[32]) {
@@ -2361,16 +2375,12 @@ public:
   skey::fido::UpResult requestUserPresence(uint32_t cid, skey::fido::UpOp op,
                                            const char* rpId, const char* userName,
                                            uint32_t timeoutMs) override {
-    if (!cfg.isInitialized || pinLocked || rcWipePending ||
-        isLockActive(pinLockUntil, millis()) ||
-        webServerRunning || currentMode != MODE_BROWSE) {
-      return skey::fido::UpResult::DENIED;
-    }
-
     uint32_t startMs = static_cast<uint32_t>(millis());
     uint32_t mySeq = 0;
     portENTER_CRITICAL(&g_fidoPromptMux);
-    if (g_webUsbPromptActive.load()) {
+    if (!g_fidoPromptAllowed.load() || g_webUsbPromptActive.load() ||
+        !cfg.isInitialized || pinLocked || rcWipePending || webServerRunning ||
+        isLockActive(pinLockUntil, startMs)) {
       portEXIT_CRITICAL(&g_fidoPromptMux);
       return skey::fido::UpResult::DENIED;
     }
@@ -4247,7 +4257,7 @@ void initWebServerRoutes() {
 
 void startWebServer() {
   if (webServerRunning) return;
-  cancelActiveFidoPrompt();
+  setFidoPromptAllowed(false);
   if (cfg.apFixedMode) {
     String decPw = cfg.apFixedPwEnc[0] ? decrypt(String(cfg.apFixedPwEnc)) : String("");
     ScopedStringWipe wp{decPw};
@@ -5022,6 +5032,8 @@ static void handleWebUsbLoop() {
         resp["ok"] = false; resp["err"] = "save";
       } else {
         invalidateWebSession();
+        resetWebUsbExportState();
+        resetWebUsbRestoreState();
         const char* chars = "abcdefghijklmnopqrstuvwxyz0123456789";
         for (int i = 0; i < 32; ++i) webUsbToken[i] = chars[skey::randomIndex(36, espRngWrap)];
         webUsbToken[32] = '\0';
@@ -5446,7 +5458,7 @@ static void handleWebUsbLoop() {
 
 void performFactoryWipe() {
   g_fidoBusyExternal = true;
-  cancelActiveFidoPrompt();
+  setFidoPromptAllowed(false);
   if (webServerRunning) stopWebServer();
   {
     ScopedFsLock lock;
@@ -5502,6 +5514,7 @@ void setup() {
   }
   g_cryptoPostPassed = true;
   g_fidoStore.recoverInterruptedRestore();
+  if (!g_fidoStore.ensureInitialized()) showFatalError("FIDO NVS init err");
 
   initDeviceKey();
   loadConfig();
@@ -5663,11 +5676,18 @@ void loop() {
   static int lastDrawnFidoSec = -1;
   static unsigned long fidoPromptReadyMs = 0;
   static bool fidoWaitRelease = false;
+  bool canPromptFido = cfg.isInitialized && !pinLocked && !rcWipePending &&
+                       !isLockActive(pinLockUntil, millis()) && !webServerRunning &&
+                       (currentMode == MODE_BROWSE || currentMode == MODE_FIDO_PROMPT);
+  if (!canPromptFido) {
+    setFidoPromptAllowed(false);
+  } else if (currentMode == MODE_BROWSE) {
+    setFidoPromptAllowed(true);
+  }
   FidoPromptSnapshot fidoSnap;
   snapshotFidoPrompt(fidoSnap);
-  bool fidoBlocked = pinLocked || rcWipePending || isLockActive(pinLockUntil, millis());
-  if (fidoSnap.active && fidoBlocked) {
-    cancelActiveFidoPrompt();
+  if (fidoSnap.active && !canPromptFido) {
+    setFidoPromptAllowed(false);
     fidoSnap.active = false;
   }
   if (fidoSnap.active && (currentMode != MODE_FIDO_PROMPT || fidoSnap.seq != fidoDrawnSeq)) {
@@ -6434,6 +6454,9 @@ void loop() {
   default:
     currentMode = MODE_BROWSE;
     break;
+  }
+  if (currentMode != MODE_BROWSE) {
+    setFidoPromptAllowed(false);
   }
 
   // ── 繪製 ──────────────────────────────────────────────────────

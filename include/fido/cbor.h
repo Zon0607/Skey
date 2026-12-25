@@ -196,9 +196,11 @@ public:
     uint64_t arg = 0;
     if (!readHead(major, arg) || major != 3) return false;
     if (arg > remaining()) return false;
+    const size_t n = static_cast<size_t>(arg);
+    if (!isValidUtf8(buf_ + pos_, n)) return false;
     outPtr = reinterpret_cast<const char*>(buf_ + pos_);
-    outLen = static_cast<size_t>(arg);
-    pos_ += outLen;
+    outLen = n;
+    pos_ += n;
     return true;
   }
 
@@ -248,8 +250,13 @@ public:
         return true;
 
       case 2: // bstr
+        if (arg > remaining()) return false;
+        pos_ += static_cast<size_t>(arg);
+        return true;
+
       case 3: // tstr
         if (arg > remaining()) return false;
+        if (!isValidUtf8(buf_ + pos_, static_cast<size_t>(arg))) return false;
         pos_ += static_cast<size_t>(arg);
         return true;
 
@@ -291,6 +298,38 @@ private:
   size_t         len_ = 0;
   size_t         pos_ = 0;
 
+  static bool isValidUtf8(const uint8_t* s, size_t len) {
+    if (len > 0 && !s) return false;
+    size_t i = 0;
+    while (i < len) {
+      const uint8_t c = s[i];
+      if (c < 0x80U) {
+        ++i;
+      } else if ((c & 0xE0U) == 0xC0U) {
+        if (i + 1U >= len || c < 0xC2U || (s[i + 1U] & 0xC0U) != 0x80U) return false;
+        i += 2U;
+      } else if ((c & 0xF0U) == 0xE0U) {
+        if (i + 2U >= len ||
+            (s[i + 1U] & 0xC0U) != 0x80U ||
+            (s[i + 2U] & 0xC0U) != 0x80U) return false;
+        if (c == 0xE0U && s[i + 1U] < 0xA0U) return false; // overlong
+        if (c == 0xEDU && s[i + 1U] >= 0xA0U) return false; // UTF-16 surrogate
+        i += 3U;
+      } else if ((c & 0xF8U) == 0xF0U) {
+        if (i + 3U >= len ||
+            (s[i + 1U] & 0xC0U) != 0x80U ||
+            (s[i + 2U] & 0xC0U) != 0x80U ||
+            (s[i + 3U] & 0xC0U) != 0x80U) return false;
+        if (c == 0xF0U && s[i + 1U] < 0x90U) return false; // overlong
+        if (c > 0xF4U || (c == 0xF4U && s[i + 1U] >= 0x90U)) return false; // > U+10FFFF
+        i += 4U;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool readHead(uint8_t& outMajor, uint64_t& outArg) {
     if (!buf_ || pos_ >= len_) return false;
     const uint8_t ib = buf_[pos_++];
@@ -305,11 +344,13 @@ private:
     } else if (ai == 24U) {
       if (remaining() < 1U) return false;
       val = buf_[pos_++];
+      if ((major == 7U) ? (val < 32U) : (val < 24U)) return false;
     } else if (ai == 25U) {
       if (remaining() < 2U) return false;
       val = (static_cast<uint64_t>(buf_[pos_]) << 8) |
             static_cast<uint64_t>(buf_[pos_ + 1]);
       pos_ += 2;
+      if (major != 7U && val < 0x100ULL) return false;
     } else if (ai == 26U) {
       if (remaining() < 4U) return false;
       val = (static_cast<uint64_t>(buf_[pos_]) << 24) |
@@ -317,11 +358,13 @@ private:
             (static_cast<uint64_t>(buf_[pos_ + 2]) << 8) |
             static_cast<uint64_t>(buf_[pos_ + 3]);
       pos_ += 4;
+      if (major != 7U && val < 0x10000ULL) return false;
     } else { // ai == 27
       if (remaining() < 8U) return false;
       for (int i = 0; i < 8; ++i) {
         val = (val << 8) | static_cast<uint64_t>(buf_[pos_++]);
       }
+      if (major != 7U && val < 0x100000000ULL) return false;
     }
 
     outMajor = major;

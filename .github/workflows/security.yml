@@ -73,18 +73,41 @@ jobs:
       - name: Cppcheck (errors gate)
         run: |
           cppcheck --error-exitcode=1 --std=c++17 --language=c++ \
-            -DCPPCHECK --suppress=missingIncludeSystem --inline-suppr -I include include src tests
+            -DCPPCHECK -DARDUINO_ARCH_ESP32 -DCONFIG_TINYUSB_ENABLED=1 \
+            --suppress=missingIncludeSystem --inline-suppr -I include include src tests
 
       - name: Cppcheck (warnings report)
         run: |
           cppcheck --enable=warning,performance,portability --std=c++17 --language=c++ \
-            -DCPPCHECK --suppress=missingIncludeSystem --inline-suppr -I include include src tests || true
+            -DCPPCHECK -DARDUINO_ARCH_ESP32 -DCONFIG_TINYUSB_ENABLED=1 \
+            --suppress=missingIncludeSystem --inline-suppr -I include include src tests || true
 
       - name: Clang-Tidy (host tests report)
         run: |
           clang-tidy tests/test_ctaphid.cpp tests/test_skey_core.cpp tests/test_fido_ctap2.cpp \
             --checks='-*,bugprone-*,clang-analyzer-*,security-*' \
             -- -std=c++17 -Iinclude || true
+
+  firmware-build:
+    name: Firmware Build (esp32s3-n16r8)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          restore-keys: pio-${{ runner.os }}-
+
+      - name: Install PlatformIO and build esp32s3-n16r8
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/pio-venv
+          /tmp/pio-venv/bin/pip install --no-cache-dir platformio
+          /tmp/pio-venv/bin/pio run -e esp32s3-n16r8
 
   semgrep:
     name: Semgrep OSS SAST

@@ -314,7 +314,7 @@ input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(56,189,248,.16)
 <script>
 let device = null, itfNum = -1, epIn = -1, epOut = -1;
 let sessionToken = '', pinArr = [], accounts = [], fidoData = null;
-let readLoopActive = false, pendingResolvers = [], rpcQueue = Promise.resolve(), rxBuf = '';
+let readLoopActive = false, connGen = 0, pendingResolvers = [], rpcQueue = Promise.resolve(), rxBuf = '';
 let devUtc = 0, devTz = 0, clockTimer = null, revTimers = {};
 const td = new TextDecoder(), te = new TextEncoder();
 
@@ -383,7 +383,8 @@ async function connectUsb(){
     document.getElementById('btnLogout').classList.remove('hidden');
     rxBuf = '';
     readLoopActive = true;
-    startReadLoop();
+    const myGen = ++connGen;
+    startReadLoop(myGen, device);
     const info = await rpc({ cmd: 'info' });
     updateApModeUi(!!info.apFixed);
     if(info.locked){
@@ -392,25 +393,21 @@ async function connectUsb(){
     pinArr = []; updPin();
     showView('viewPin');
   }catch(e){
-    readLoopActive = false;
-    if(device && device.opened){ try{ await device.close(); }catch(_){} }
-    device = null;
+    await resetDisconnectedState('連線失敗');
     document.getElementById('connErr').textContent = e.message || '連線失敗';
   }
 }
 
-async function startReadLoop(){
-  while(readLoopActive && device && device.opened){
+async function startReadLoop(gen, dev){
+  while(readLoopActive && gen === connGen && device === dev && dev && dev.opened){
     try{
-      const res = await device.transferIn(epIn, 64);
+      const res = await dev.transferIn(epIn, 64);
+      if(gen !== connGen || device !== dev) break;
       if(res.data && res.data.byteLength > 0){
         rxBuf += td.decode(res.data, { stream: true });
         if(rxBuf.length > 65536){
-          rxBuf = '';
-          readLoopActive = false;
-          while(pendingResolvers.length) pendingResolvers.shift().reject(new Error('裝置回傳資料異常，已中斷連線'));
           toast('裝置回傳資料異常，已中斷連線', 'err', 4000);
-          try{ if(device && device.opened) await device.close(); }catch(_){}
+          await resetDisconnectedState('裝置回傳資料異常，已中斷連線');
           break;
         }
         let idx;
@@ -426,10 +423,9 @@ async function startReadLoop(){
         }
       }
     }catch(e){
+      if(gen !== connGen || device !== dev) break;
       if(readLoopActive) toast('USB 連線已中斷', 'err');
-      readLoopActive = false;
-      rxBuf = '';
-      while(pendingResolvers.length) pendingResolvers.shift().reject(e || new Error('USB 連線已中斷'));
+      await resetDisconnectedState('USB 連線已中斷');
       break;
     }
   }
@@ -468,6 +464,7 @@ async function rpcUnlocked(payload, timeoutMs = 5000){
     clearTimeout(timer);
     const i = pendingResolvers.indexOf(entry);
     if(i >= 0) pendingResolvers.splice(i, 1);
+    resetDisconnectedState('USB 傳輸中斷，已重設連線');
     throw e;
   }
   return p;
@@ -773,6 +770,7 @@ async function saveAccount(){
   else toast('儲存失敗：' + (r.err || 'unknown'), 'err');
 }
 async function resetDisconnectedState(msg){
+  connGen++;
   readLoopActive = false; sessionToken = ''; clearInterval(clockTimer);
   while(pendingResolvers.length) pendingResolvers.shift().reject(new Error(msg || '已中斷連線'));
   const dev = device; device = null;
