@@ -991,6 +991,7 @@ static bool validateApWifiPassword(const String& pw) {
   if (!skey::isPrintableAscii(std::string(pw.c_str()))) return false;
   // QR Version 3-L (53B) 扣除 "WIFI:S:SKey-Admin;T:WPA;P:" + ";;" 後最多容納 25B 轉義後密碼
   String esc = escapeWifiQr(pw.c_str());
+  ScopedStringWipe wipeEsc{esc};
   return esc.length() <= 25;
 }
 
@@ -1450,9 +1451,11 @@ static uint8_t                        g_cryptoPostCode   = 0;
 
 class Esp32FidoStore : public skey::fido::IFidoStore {
 public:
-  static constexpr size_t MAX_RK_SLOTS = 64;
-  static constexpr size_t RK_PT_LEN    = 357;
-  static constexpr size_t RK_FILE_LEN  = 1 + 12 + RK_PT_LEN + 16; // 386
+  static constexpr size_t MAX_RK_SLOTS   = 64;
+  static constexpr size_t RK_V1_PT_LEN   = 357;
+  static constexpr size_t RK_V1_FILE_LEN = 1 + 12 + RK_V1_PT_LEN + 16; // 386
+  static constexpr size_t RK_V2_PT_LEN   = 32 + 32 + 32 + 64 + 1 + 1 + (skey::fido::FIDO_MAX_RP_ID_LEN + 1) + 65 + 65; // 548
+  static constexpr size_t RK_V2_FILE_LEN = 1 + 12 + RK_V2_PT_LEN + 16; // 577
 
   bool getMasterSecret(uint8_t out[32]) override {
     ScopedFsLock lock;
@@ -2442,7 +2445,14 @@ private:
         FidoRkMeta m = {};
         memcpy(m.credId, tmp.credId, 32);
         m.hmacSecret = tmp.hmacSecret;
-        strncpy(m.rpId, tmp.rpId, sizeof(m.rpId) - 1);
+        size_t tmpRpLen = strlen(tmp.rpId);
+        if (tmpRpLen >= sizeof(m.rpId)) {
+          snprintf(m.rpId, sizeof(m.rpId), "..%s",
+                   tmp.rpId + (tmpRpLen - (sizeof(m.rpId) - 3)));
+        } else {
+          memcpy(m.rpId, tmp.rpId, tmpRpLen);
+          m.rpId[tmpRpLen] = '\0';
+        }
         strncpy(m.userName, tmp.userName, sizeof(m.userName) - 1);
         strncpy(m.userDisplayName, tmp.userDisplayName, sizeof(m.userDisplayName) - 1);
         cachedRkMeta_.push_back(m);
@@ -2480,7 +2490,7 @@ private:
   bool writeSlotToPathLocked(const char* finalPath, const char* tmpPath,
                              uint8_t slot, const uint8_t rkKey[32],
                              const skey::fido::ResidentKeyRecord& rec) {
-    uint8_t pt[RK_PT_LEN] = {0};
+    uint8_t pt[RK_V2_PT_LEN] = {0};
     size_t off = 0;
     memcpy(pt + off, rec.rpIdHash, 32); off += 32;
     memcpy(pt + off, rec.credId, 32);   off += 32;
@@ -2488,18 +2498,18 @@ private:
     memcpy(pt + off, rec.userId, 64);   off += 64;
     pt[off++] = rec.userIdLen;
     pt[off++] = static_cast<uint8_t>((rec.credProtect & 0x07U) | (rec.hmacSecret ? 0x80U : 0x00U));
-    memcpy(pt + off, rec.rpId, 65);            off += 65;
-    memcpy(pt + off, rec.userName, 65);        off += 65;
-    memcpy(pt + off, rec.userDisplayName, 65); off += 65;
+    memcpy(pt + off, rec.rpId, sizeof(rec.rpId)); off += sizeof(rec.rpId);
+    memcpy(pt + off, rec.userName, 65);           off += 65;
+    memcpy(pt + off, rec.userDisplayName, 65);    off += 65;
 
-    uint8_t fileBuf[RK_FILE_LEN] = {0};
-    fileBuf[0] = 0x01;
+    uint8_t fileBuf[RK_V2_FILE_LEN] = {0};
+    fileBuf[0] = 0x02;
     esp_fill_random(fileBuf + 1, 12);
-    uint8_t aad[3] = {'R', 'K', slot};
+    uint8_t aad[4] = {'R', 'K', slot, 0x02};
 
     bool ok = g_fidoCrypto.aes256GcmEncrypt(
         rkKey, fileBuf + 1, aad, sizeof(aad),
-        pt, RK_PT_LEN, fileBuf + 13, fileBuf + 13 + RK_PT_LEN);
+        pt, RK_V2_PT_LEN, fileBuf + 13, fileBuf + 13 + RK_V2_PT_LEN);
     skey::secureZero(pt, sizeof(pt));
     if (!ok) return false;
 
@@ -2536,21 +2546,34 @@ private:
     char path[24];
     slotPath(slot, path, sizeof(path));
     File f = LittleFS.open(path, "r");
-    if (!f || f.size() != RK_FILE_LEN) {
+    size_t sz = f ? static_cast<size_t>(f.size()) : 0;
+    if (!f || (sz != RK_V2_FILE_LEN && sz != RK_V1_FILE_LEN)) {
       if (f) f.close();
       return false;
     }
-    uint8_t fileBuf[RK_FILE_LEN] = {0};
-    size_t rd = f.read(fileBuf, sizeof(fileBuf));
+    uint8_t fileBuf[RK_V2_FILE_LEN] = {0};
+    size_t rd = f.read(fileBuf, sz);
     f.close();
-    if (rd != sizeof(fileBuf) || fileBuf[0] != 0x01) return false;
+    bool isV2 = (sz == RK_V2_FILE_LEN && fileBuf[0] == 0x02);
+    bool isV1 = (sz == RK_V1_FILE_LEN && fileBuf[0] == 0x01);
+    if (rd != sz || (!isV2 && !isV1)) {
+      skey::secureZero(fileBuf, sizeof(fileBuf));
+      return false;
+    }
 
-    uint8_t aad[3] = {'R', 'K', slot};
-    uint8_t pt[RK_PT_LEN] = {0};
+    uint8_t aadV2[4] = {'R', 'K', slot, 0x02};
+    uint8_t aadV1[3] = {'R', 'K', slot};
+    uint8_t pt[RK_V2_PT_LEN] = {0};
+    size_t ptLen = isV2 ? RK_V2_PT_LEN : RK_V1_PT_LEN;
     bool ok = g_fidoCrypto.aes256GcmDecrypt(
-        rkKey, fileBuf + 1, aad, sizeof(aad),
-        fileBuf + 13, RK_PT_LEN, fileBuf + 13 + RK_PT_LEN, pt);
-    if (!ok) return false;
+        rkKey, fileBuf + 1,
+        isV2 ? aadV2 : aadV1, isV2 ? sizeof(aadV2) : sizeof(aadV1),
+        fileBuf + 13, ptLen, fileBuf + 13 + ptLen, pt);
+    skey::secureZero(fileBuf, sizeof(fileBuf));
+    if (!ok) {
+      skey::secureZero(pt, sizeof(pt));
+      return false;
+    }
 
     size_t off = 0;
     memcpy(outRec.rpIdHash, pt + off, 32); off += 32;
@@ -2562,10 +2585,18 @@ private:
     outRec.credProtect = cpByte & 0x07U;
     if (outRec.credProtect < 1 || outRec.credProtect > 3) outRec.credProtect = 1;
     outRec.hmacSecret  = (cpByte & 0x80U) != 0;
-    memcpy(outRec.rpId, pt + off, 65);            off += 65;
+    memset(outRec.rpId, 0, sizeof(outRec.rpId));
+    if (isV2) {
+      memcpy(outRec.rpId, pt + off, sizeof(outRec.rpId));
+      off += sizeof(outRec.rpId);
+      outRec.rpId[sizeof(outRec.rpId) - 1] = '\0';
+    } else {
+      memcpy(outRec.rpId, pt + off, 65);
+      off += 65;
+      outRec.rpId[64] = '\0';
+    }
     memcpy(outRec.userName, pt + off, 65);        off += 65;
     memcpy(outRec.userDisplayName, pt + off, 65); off += 65;
-    outRec.rpId[64] = '\0';
     outRec.userName[64] = '\0';
     outRec.userDisplayName[64] = '\0';
     skey::secureZero(pt, sizeof(pt));
@@ -3276,6 +3307,7 @@ void drawConfig() {
       char l1[15];
       strncpy(l1, wifiPassword, 14); l1[14] = '\0';
       u8g2.drawStr(24, 40, l1);
+      skey::secureZero(l1, sizeof(l1));
       u8g2.drawStr(24, 51, wifiPassword + 14);
     }
 
@@ -5587,10 +5619,7 @@ static void handleWebUsbLoop() {
         rec.hmacSecret = req["hmac"] | false;
         const char* rpIdRaw = req["rpId"] | "";
         size_t rpIdRawLen = strlen(rpIdRaw);
-        if (rpIdRawLen >= sizeof(rec.rpId)) {
-          snprintf(rec.rpId, sizeof(rec.rpId), "..%s",
-                   rpIdRaw + (rpIdRawLen - (sizeof(rec.rpId) - 3)));
-        } else {
+        if (rpIdRawLen <= skey::fido::FIDO_MAX_RP_ID_LEN) {
           memcpy(rec.rpId, rpIdRaw, rpIdRawLen);
           rec.rpId[rpIdRawLen] = '\0';
         }
@@ -5714,6 +5743,11 @@ static void handleWebUsbLoop() {
         currentAccIdx = oldIdx;
         ok = false;
       }
+    }
+    if (fidoCleanupFailed) {
+      // 重啟前持續封鎖 CTAP2，避免 150ms 視窗內寫入的 PIN / signcnt 被開機 roll-forward 清除
+      g_fidoBusyExternal = true;
+      setFidoPromptAllowed(false);
     }
     resetWebUsbRestoreState();
     if (fidoCleanupFailed) {
@@ -6570,7 +6604,7 @@ void loop() {
         auto target = (sysEditBackupVal == 1)
                           ? skey::fido::BackupPolicy::EXPORTABLE_SEED
                           : skey::fido::BackupPolicy::HARDWARE_BOUND;
-        bool ok = (target == g_fidoStore.getBackupPolicy()) || g_fidoStore.setBackupPolicy(target);
+        bool ok = g_fidoStore.setBackupPolicy(target);
         sysMenuEditing = false;
         feedback(ok ? 100 : 300, ok ? 0x00FF00 : 0xFF0000);
       } else if (e.val == KEY_VAL_BACK) {

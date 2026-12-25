@@ -117,10 +117,10 @@ struct ResidentKeyRecord {
   uint8_t rpIdHash[32]        = {0};
   uint8_t credId[32]          = {0};
   uint8_t privKey[32]         = {0};
-  uint8_t userId[64]          = {0};
-  uint8_t userIdLen           = 0;
-  char    rpId[65]            = {0};
-  char    userName[65]        = {0};
+  uint8_t userId[64]                      = {0};
+  uint8_t userIdLen                       = 0;
+  char    rpId[FIDO_MAX_RP_ID_LEN + 1]    = {0};
+  char    userName[65]                    = {0};
   char    userDisplayName[65] = {0};
   uint8_t credProtect         = 1;
   bool    hmacSecret          = false;
@@ -1396,7 +1396,8 @@ private:
           memcpy(rec.privKey, privKey, 32);
           memcpy(rec.userId, userIdPtr, userIdLen);
           rec.userIdLen = static_cast<uint8_t>(userIdLen);
-          copyTailTruncated(rec.rpId, sizeof(rec.rpId), rpIdPtr, rpIdLen);
+          memcpy(rec.rpId, rpIdPtr, rpIdLen);
+          rec.rpId[rpIdLen] = '\0';
           copyTruncated(rec.userName, sizeof(rec.userName), userNamePtr, userNameLen);
           copyTruncated(rec.userDisplayName, sizeof(rec.userDisplayName), userDispPtr, userDispLen);
           rec.credProtect = credProtect;

@@ -1675,7 +1675,7 @@ static void testSecurityHardening() {
     assert(resp[0] == CTAP2_ERR_INVALID_PARAMETER);
   }
 
-  // 17. >64B RP IDs are tail-truncated (preserving registrable domain suffix for OLED WYSIWYS)
+  // 17. >64B RP IDs keep full rpId in RK record (for backup round-trip) and tail-truncate on OLED prompt
   {
     const char* longRp = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.accounts.google.com.evil.example";
     assert(strlen(longRp) > 64);
@@ -1691,11 +1691,12 @@ static void testSecurityHardening() {
     uint8_t longRpHash[32] = {0};
     assert(crypto.sha256(reinterpret_cast<const uint8_t*>(longRp), strlen(longRp), longRpHash));
     assert(store.findResidentKeyByCredId(longRpHash, longCred.data(), longCred.size(), storedLong));
-    assert(strncmp(storedLong.rpId, "..", 2) == 0);
-    size_t slen = strlen(storedLong.rpId);
+    assert(strcmp(storedLong.rpId, longRp) == 0);
+    assert(strncmp(prompt.lastRp, "..", 2) == 0);
+    size_t plen = strlen(prompt.lastRp);
     const char* suffix = ".evil.example";
-    assert(slen >= strlen(suffix) &&
-           strcmp(storedLong.rpId + slen - strlen(suffix), suffix) == 0);
+    assert(plen >= strlen(suffix) &&
+           strcmp(prompt.lastRp + plen - strlen(suffix), suffix) == 0);
     storedLong.wipeSecrets();
   }
 

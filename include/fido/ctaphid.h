@@ -407,7 +407,7 @@ private:
           return;
         }
         sendResponse(cid, CMD_CBOR, cborResp_, respLen);
-        wipe(cborResp_, respLen);
+        wipe(cborResp_, sizeof(cborResp_));
         return;
       }
 
