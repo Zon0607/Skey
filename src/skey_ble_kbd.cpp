@@ -219,7 +219,7 @@ bool skeyBleKbdStart() {
     NimBLEDevice::deinit(true);
     return false;
   }
-  g_bleServer->setCallbacks(&g_serverCallbacks);
+  g_bleServer->setCallbacks(&g_serverCallbacks, false);
 
   g_bleHid = new NimBLEHIDDevice(g_bleServer);
   g_bleHid->manufacturer()->setValue("SKey");
@@ -267,6 +267,7 @@ void skeyBleKbdStop() {
   g_cachedBondCount = NimBLEDevice::getNumBonds();
   // clearAll=true 釋放 NimBLE/BT 佔用 RAM，確保 Wi-Fi AP 可正常啟動
   NimBLEDevice::deinit(true);
+  delete g_bleHid;
   g_bleServer = nullptr;
   g_bleHid = nullptr;
   g_inputReport = nullptr;
