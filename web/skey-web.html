@@ -314,7 +314,7 @@ input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(56,189,248,.16)
 <script>
 let device = null, itfNum = -1, epIn = -1, epOut = -1;
 let sessionToken = '', pinArr = [], accounts = [], fidoData = null;
-let readLoopActive = false, pendingResolvers = [], rxBuf = '';
+let readLoopActive = false, pendingResolvers = [], rpcQueue = Promise.resolve(), rxBuf = '';
 let devUtc = 0, devTz = 0, clockTimer = null, revTimers = {};
 const td = new TextDecoder(), te = new TextEncoder();
 
@@ -430,7 +430,14 @@ async function startReadLoop(){
   }
 }
 
-async function rpc(payload, timeoutMs = 5000){
+function rpc(payload, timeoutMs = 5000){
+  const run = () => rpcUnlocked(payload, timeoutMs);
+  const next = rpcQueue.then(run, run);
+  rpcQueue = next.catch(()=>{});
+  return next;
+}
+
+async function rpcUnlocked(payload, timeoutMs = 5000){
   if(!device || !device.opened) throw new Error('USB 未連線');
   if(sessionToken && !payload.tok) payload.tok = sessionToken;
   const bytes = te.encode(JSON.stringify(payload) + '\n');
@@ -857,7 +864,12 @@ async function encryptBackupEnvelope(payloadObj, password){
   const aad = te.encode('SKeyBackup-v3');
   const key = await deriveBackupKey(password, salt, iters, ['encrypt']);
   const pt = te.encode(JSON.stringify(payloadObj));
-  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, pt));
+  let ct;
+  try{
+    ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, pt));
+  }finally{
+    pt.fill(0);
+  }
   return {
     format: 'skey-backup-v3',
     kdf: 'PBKDF2-SHA256',

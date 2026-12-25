@@ -1771,27 +1771,44 @@ public:
 
     uint8_t pendingHash[32] = {0};
     uint8_t phase = 0;
+    uint32_t targetRgen = 0;
     bool hasPendingHash = false;
+    bool hasTargetRgen = false;
     File pf = LittleFS.open(kPendingPath, "r");
     if (pf && pf.read(pendingHash, 32) == 32) {
       hasPendingHash = true;
       uint8_t p = 0;
       if (pf.read(&p, 1) == 1) phase = p;
+      uint8_t rgenBuf[4] = {0};
+      if (pf.read(rgenBuf, 4) == 4) {
+        targetRgen = static_cast<uint32_t>(rgenBuf[0]) |
+                     (static_cast<uint32_t>(rgenBuf[1]) << 8) |
+                     (static_cast<uint32_t>(rgenBuf[2]) << 16) |
+                     (static_cast<uint32_t>(rgenBuf[3]) << 24);
+        hasTargetRgen = (targetRgen != 0U);
+      }
     }
     if (pf) pf.close();
 
     if (hasPendingHash) {
       uint8_t curSeed[32] = {0};
       uint8_t curHash[32] = {0};
+      uint32_t curRgen = 0;
       Preferences prefs;
-      if (prefs.begin("skey_fido", true) && prefs.getBytes("msecret", curSeed, 32) == 32) {
-        g_fidoCrypto.sha256(curSeed, 32, curHash);
+      if (prefs.begin("skey_fido", true)) {
+        if (prefs.getBytes("msecret", curSeed, 32) == 32) {
+          g_fidoCrypto.sha256(curSeed, 32, curHash);
+        }
+        curRgen = prefs.getUInt("rgen", 0U);
       }
       prefs.end();
       skey::secureZero(curSeed, sizeof(curSeed));
 
-      // 若 NVS 仍為舊 seed，代表還原在 NVS 提交前中斷，將舊 RK 復原回 /fido/rk
-      if (memcmp(curHash, pendingHash, 32) == 0) {
+      bool seedChanged = (memcmp(curHash, pendingHash, 32) != 0);
+      bool nvsCommitted = seedChanged || (hasTargetRgen && curRgen == targetRgen);
+
+      // 若 NVS 尚未提交（seed 未變且 rgen 未匹配），將舊 RK 復原回 /fido/rk
+      if (!nvsCommitted) {
         if (!LittleFS.exists("/fido")) LittleFS.mkdir("/fido");
         if (!LittleFS.exists("/fido/rk")) LittleFS.mkdir("/fido/rk");
         char path[24], bakPath[28];
@@ -1812,9 +1829,10 @@ public:
           }
         }
       } else {
-        // NVS msecret 已原子切換為新 seed：冪等補齊剩餘 NVS 欄位（bkpol/signcnt/清舊 PIN）
+        // NVS msecret/rgen 已原子提交：冪等補齊剩餘 NVS 欄位（bkpol/signcnt/清舊 PIN）
         Preferences prefs;
         if (prefs.begin("skey_fido", false)) {
+          if (hasTargetRgen) prefs.putUInt("rgen", targetRgen);
           prefs.putUChar("bkpol", 1U);
           prefs.putUInt("signcnt", 0U);
           if (prefs.isKey("pinSet"))  prefs.remove("pinSet");
@@ -1849,22 +1867,25 @@ public:
 
     // 備份目前 NVS 狀態（供失敗回滾）
     uint8_t oldSeed[32] = {0}, oldPinHash[32] = {0};
-    bool oldHasSeed = false, oldHasBkPol = false, oldHasSignCnt = false;
+    bool oldHasSeed = false, oldHasBkPol = false, oldHasSignCnt = false, oldHasRgen = false;
     bool oldHasPinSet = false, oldPinSet = false, oldHasPinHash = false, oldHasPinRet = false;
     uint8_t oldBkPol = 0, oldPinRet = 0;
-    uint32_t oldSignCnt = 0;
+    uint32_t oldSignCnt = 0, oldRgen = 0;
     {
       Preferences prefs;
       if (prefs.begin("skey_fido", true)) {
         oldHasSeed = (prefs.getBytes("msecret", oldSeed, 32) == 32);
         if (prefs.isKey("bkpol")) { oldBkPol = prefs.getUChar("bkpol", 0); oldHasBkPol = true; }
         if (prefs.isKey("signcnt")) { oldSignCnt = prefs.getUInt("signcnt", 0); oldHasSignCnt = true; }
+        if (prefs.isKey("rgen")) { oldRgen = prefs.getUInt("rgen", 0); oldHasRgen = true; }
         if (prefs.isKey("pinSet")) { oldPinSet = prefs.getBool("pinSet", false); oldHasPinSet = true; }
         oldHasPinHash = (prefs.getBytes("pinHash", oldPinHash, 32) == 32);
         if (prefs.isKey("pinRet")) { oldPinRet = prefs.getUChar("pinRet", 0); oldHasPinRet = true; }
         prefs.end();
       }
     }
+    uint32_t targetRgen = oldRgen + 1U;
+    if (targetRgen == 0U) targetRgen = 1U;
 
     auto wipeOld = [&]() {
       skey::secureZero(oldSeed, sizeof(oldSeed));
@@ -1881,8 +1902,16 @@ public:
       }
     }
     auto writePendingMarker = [&](uint8_t phaseByte) -> bool {
+      uint8_t rgenBuf[4] = {
+        static_cast<uint8_t>(targetRgen & 0xFFU),
+        static_cast<uint8_t>((targetRgen >> 8) & 0xFFU),
+        static_cast<uint8_t>((targetRgen >> 16) & 0xFFU),
+        static_cast<uint8_t>((targetRgen >> 24) & 0xFFU)
+      };
       File pf = LittleFS.open(kPendingPath, "w");
-      bool ok = pf && (pf.write(pendingHash, 32) == 32) && (pf.write(&phaseByte, 1) == 1);
+      bool ok = pf && (pf.write(pendingHash, 32) == 32) &&
+                (pf.write(&phaseByte, 1) == 1) &&
+                (pf.write(rgenBuf, 4) == 4);
       if (pf) pf.close();
       return ok;
     };
@@ -1957,11 +1986,12 @@ public:
       ++movedNew;
     }
 
-    // 3. 所有新 RK 就定位後才原子覆寫 msecret（絕不先 prefs.clear()，避免斷電遺失舊 seed）
+    // 3. 所有新 RK 就定位後才原子覆寫 msecret 與 rgen（絕不先 prefs.clear()，避免斷電遺失舊 seed）
     Preferences prefs;
     bool prefOk = prefs.begin("skey_fido", false);
     if (prefOk) {
-      prefOk = (prefs.putBytes("msecret", seed, 32) == 32);
+      prefOk = (prefs.putBytes("msecret", seed, 32) == 32) &&
+               (prefs.putUInt("rgen", targetRgen) == sizeof(uint32_t));
       if (prefOk) {
         prefOk = (prefs.putUChar("bkpol", 1U) == 1U) &&
                  (prefs.putUInt("signcnt", 0U) == sizeof(uint32_t));
@@ -1972,6 +2002,8 @@ public:
       if (!prefOk) {
         if (oldHasSeed) prefs.putBytes("msecret", oldSeed, 32);
         else if (prefs.isKey("msecret")) prefs.remove("msecret");
+        if (oldHasRgen) prefs.putUInt("rgen", oldRgen);
+        else if (prefs.isKey("rgen")) prefs.remove("rgen");
         if (oldHasBkPol) prefs.putUChar("bkpol", oldBkPol);
         else if (prefs.isKey("bkpol")) prefs.remove("bkpol");
         if (oldHasSignCnt) prefs.putUInt("signcnt", oldSignCnt);
@@ -2193,7 +2225,6 @@ private:
       LittleFS.remove(tmpPath);
       return false;
     }
-    if (LittleFS.exists(finalPath)) LittleFS.remove(finalPath);
     if (!LittleFS.rename(tmpPath, finalPath)) {
       LittleFS.remove(tmpPath);
       return false;
@@ -2364,6 +2395,7 @@ static void fidoTaskMain(void*) {
 
   uint8_t pkt[skey::fido::CTAPHID_PACKET_SIZE] = {0};
   while (true) {
+    bool got = skeyFidoUsbReceivePacket(pkt, 50);
     if (g_fidoClearAuthPending) {
       g_fidoClearAuthPending = false;
       g_fidoClearCachesPending = false;
@@ -2372,8 +2404,8 @@ static void fidoTaskMain(void*) {
       g_fidoClearCachesPending = false;
       g_ctap2.clearSessionCaches();
     }
-    bool got = skeyFidoUsbReceivePacket(pkt, 50);
-    g_ctapHid.setBusy(webServerRunning || g_fidoBusyExternal || g_webUsbPromptActive || webUsbRestoreFido);
+    g_ctapHid.setBusy(webServerRunning || g_fidoBusyExternal || g_webUsbPromptActive ||
+                      webUsbRestoreFido || g_fidoClearAuthPending);
     uint32_t nowMs = (uint32_t)millis();
     g_ctap2.tick(nowMs);
     if (got) {
@@ -4997,7 +5029,7 @@ static void handleWebUsbLoop() {
       resp["ok"] = false; resp["err"] = "hw_bound";
       sendWebUsbJson(resp); return;
     }
-    if (g_fidoPromptState.active || webServerRunning || currentMode != MODE_BROWSE) {
+    if (isFidoPromptActive() || webServerRunning || currentMode != MODE_BROWSE) {
       resp["ok"] = false; resp["err"] = "busy";
       sendWebUsbJson(resp); return;
     }
@@ -5268,16 +5300,19 @@ static void handleWebUsbLoop() {
       sendWebUsbJson(resp); return;
     }
     bool ok = true;
+    std::vector<Account> oldAcc;
+    int oldIdx = currentAccIdx;
+    bool accCommitted = false;
     if (webUsbRestoreAccounts) {
-      std::vector<Account> oldAcc = accounts;
-      int oldIdx = currentAccIdx;
+      oldAcc = accounts;
       for (auto& a : webUsbRestoreAccStage) {
         a.id = allocateAccountId();
       }
       accounts = webUsbRestoreAccStage;
       if (currentAccIdx >= (int)accounts.size()) currentAccIdx = max(0, (int)accounts.size() - 1);
-      bool saved = saveAccounts();
-      if (!saved) {
+      if (saveAccounts()) {
+        accCommitted = true;
+      } else {
         accounts = oldAcc;
         currentAccIdx = oldIdx;
         ok = false;
@@ -5286,6 +5321,11 @@ static void handleWebUsbLoop() {
     if (ok && webUsbRestoreFido) {
       ok = g_fidoStore.commitRestoreFido(webUsbRestoreSeed, webUsbRestoreRkCount);
       g_fidoClearAuthPending = true;
+      if (!ok && accCommitted) {
+        accounts = std::move(oldAcc);
+        currentAccIdx = oldIdx;
+        saveAccounts();
+      }
     }
     resetWebUsbRestoreState();
     if (ok) {

@@ -1038,7 +1038,10 @@ private:
         return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_INVALID);
       }
 
-      store_.setPinRetries(PIN_MAX_RETRIES);
+      if (!store_.setPinRetries(PIN_MAX_RETRIES)) {
+        shared.wipe();
+        return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      }
       pinPowerCycleRetries_ = PIN_PWR_MAX_RETRIES;
 
       clearPinToken();
@@ -1203,7 +1206,9 @@ private:
             if (!r.readText(okk, okl) || !r.readBool(val)) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
             if (CborReader::textEquals(okk, okl, "rk")) optRk = val;
             else if (CborReader::textEquals(okk, okl, "uv")) optUv = val;
-            else if (CborReader::textEquals(okk, okl, "up")) optUpInvalid = true;
+            else if (CborReader::textEquals(okk, okl, "up")) {
+              if (!val) optUpInvalid = true;
+            }
             else return writeStatus(resp, outRespLen, CTAP2_ERR_UNSUPPORTED_OPTION);
           }
           break;
@@ -1398,6 +1403,7 @@ private:
                                const uint8_t clientDataHash[32],
                                uint8_t flags, uint32_t signCount,
                                bool includeUser,
+                               bool includeUserDetails,
                                const uint8_t* userId, uint8_t userIdLen,
                                const char* userName, const char* userDisp,
                                size_t numCredentials,
@@ -1448,8 +1454,8 @@ private:
     // 4: user (Canonical: "id" len 2 < "name" len 4 < "displayName" len 11)
     if (includeUser) {
       size_t uFields = 1;
-      bool hasName = (userName && userName[0] != '\0');
-      bool hasDisp = (userDisp && userDisp[0] != '\0');
+      bool hasName = includeUserDetails && (userName && userName[0] != '\0');
+      bool hasDisp = includeUserDetails && (userDisp && userDisp[0] != '\0');
       if (hasName) uFields++;
       if (hasDisp) uFields++;
       w.writeUint(4);
@@ -1793,6 +1799,7 @@ private:
         clientDataHash,
         flags, signCount,
         includeUser,
+        uvVerified,
         firstMatch.userId, firstMatch.userIdLen,
         firstMatch.userName, firstMatch.userDisplayName,
         matchCount,
@@ -1849,7 +1856,7 @@ private:
           rk.rpIdHash, rk.credId, FIDO_RK_CRED_ID_LEN,
           rk.privKey, pendingCdh_,
           pendingFlags_, pendingSignCnt_,
-          includeUser, rk.userId, rk.userIdLen, rk.userName, rk.userDisplayName,
+          includeUser, uvFlag, rk.userId, rk.userIdLen, rk.userName, rk.userDisplayName,
           1);
       rk.wipeSecrets();
     } else if (cidLen == STATELESS_CRED_ID_LEN) {
@@ -1870,7 +1877,7 @@ private:
           pendingRpIdHash_, cidPtr, cidLen,
           priv, pendingCdh_,
           pendingFlags_, pendingSignCnt_,
-          false, nullptr, 0, nullptr, nullptr,
+          false, false, nullptr, 0, nullptr, nullptr,
           1);
       skey::secureZero(priv, sizeof(priv));
     } else {

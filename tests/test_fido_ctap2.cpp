@@ -32,6 +32,7 @@ struct MockStore : IFidoStore {
   uint8_t retries = PIN_MAX_RETRIES;
   size_t maxRk = 8;
   bool failSetPinRetries = false;
+  int failSetPinRetriesOnVal = -1;
   std::vector<ResidentKeyRecord> rks;
 
   MockStore() {
@@ -61,7 +62,7 @@ struct MockStore : IFidoStore {
   }
   uint8_t getPinRetries() const override { return retries; }
   bool setPinRetries(uint8_t r) override {
-    if (failSetPinRetries) return false;
+    if (failSetPinRetries || (failSetPinRetriesOnVal >= 0 && r == static_cast<uint8_t>(failSetPinRetriesOnVal))) return false;
     retries = r;
     return true;
   }
@@ -1325,7 +1326,59 @@ static void testSecurityHardening() {
     assert(store.retries == prevRetries);
     store.failSetPinRetries = false;
     pin.negotiate(crypto, engine, 2);
+    // Valid PIN must fail if resetting retries to PIN_MAX_RETRIES fails to persist
+    store.failSetPinRetriesOnVal = PIN_MAX_RETRIES;
+    assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 12615) == CTAP2_ERR_OTHER);
+    store.failSetPinRetriesOnVal = -1;
+    pin.negotiate(crypto, engine, 2);
     assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_GA, nullptr, 12620) == CTAP2_OK);
+  }
+
+  // 12b. MakeCredential accepts explicit options.up=true; rejects options.up=false
+  {
+    auto mp = pin.mac(crypto, pin.token, regCdh, 32);
+    auto upTrue = buildMakeCredReq("upopt.example.com", regCdh, u1, 4, "up@example.com", false,
+                                   nullptr, 0, &mp, 2, 0, -7, false, true);
+    assert(engine.handleCbor(1, upTrue.data(), upTrue.size(), resp, sizeof(resp), respLen, 12630));
+    assert(resp[0] == CTAP2_OK);
+
+    uint8_t buf[256];
+    CborWriter w(buf, sizeof(buf));
+    w.writeMapHeader(5);
+    w.writeUint(1); w.writeBytes(regCdh, 32);
+    w.writeUint(2); w.writeMapHeader(1); w.writeText("id"); w.writeText("upopt.example.com");
+    w.writeUint(3); w.writeMapHeader(2); w.writeText("id"); w.writeBytes(u1, 4); w.writeText("name"); w.writeText("up");
+    w.writeUint(4); w.writeArrayHeader(1); w.writeMapHeader(2); w.writeText("alg"); w.writeInt(-7); w.writeText("type"); w.writeText("public-key");
+    w.writeUint(7); w.writeMapHeader(1); w.writeText("up"); w.writeBool(false);
+    std::vector<uint8_t> upFalse = {CTAP2_CMD_MAKE_CREDENTIAL};
+    upFalse.insert(upFalse.end(), buf, buf + w.length());
+    assert(engine.handleCbor(1, upFalse.data(), upFalse.size(), resp, sizeof(resp), respLen, 12631));
+    assert(resp[0] == CTAP2_ERR_INVALID_OPTION);
+  }
+
+  // 12c. GetAssertion without UV (up=true, uv=false) on credProtect=1 RK omits user.name/displayName
+  {
+    auto gaNoUv = buildGetAssertionReq("example.com", gaCdh, nullptr, 0, false, true);
+    assert(engine.handleCbor(1, gaNoUv.data(), gaNoUv.size(), resp, sizeof(resp), respLen, 12640));
+    assert(resp[0] == CTAP2_OK);
+    CborReader r(resp + 1, respLen - 1);
+    size_t m = 0; assert(r.readMapHeader(m));
+    bool sawUser = false;
+    for (size_t i = 0; i < m; ++i) {
+      uint64_t k = 0; assert(r.readUint(k));
+      if (k == 4) {
+        size_t um = 0; assert(r.readMapHeader(um));
+        assert(um == 1);
+        const char* uk = nullptr; size_t ukl = 0;
+        assert(r.readText(uk, ukl) && CborReader::textEquals(uk, ukl, "id"));
+        const uint8_t* ub = nullptr; size_t ubl = 0;
+        assert(r.readBytes(ub, ubl) && ubl == 4);
+        sawUser = true;
+      } else {
+        assert(r.skipValue());
+      }
+    }
+    assert(sawUser);
   }
 
   // 13. Discoverable GetAssertion/GetNextAssertion returns all matching RKs (>8) with valid signatures
