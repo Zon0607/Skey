@@ -1843,22 +1843,33 @@ public:
       if (!nvsCommitted) {
         if (!LittleFS.exists("/fido")) LittleFS.mkdir("/fido");
         if (!LittleFS.exists("/fido/rk")) LittleFS.mkdir("/fido/rk");
+        bool restoreOk = true;
         char path[24], bakPath[28];
         if (phase == 1U) {
           // Phase 1：所有舊 RK 皆已移入 /fido/rk_bak，先清空可能寫入一半的新檔再還原
           for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
             slotPath(i, path, sizeof(path));
-            if (LittleFS.exists(path)) LittleFS.remove(path);
+            if (LittleFS.exists(path) && !LittleFS.remove(path)) restoreOk = false;
           }
         }
-        if (LittleFS.exists("/fido/rk/tmp.enc")) LittleFS.remove("/fido/rk/tmp.enc");
+        if (LittleFS.exists("/fido/rk/tmp.enc") && !LittleFS.remove("/fido/rk/tmp.enc")) {
+          restoreOk = false;
+        }
         for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
           bakSlotPath(i, bakPath, sizeof(bakPath));
           slotPath(i, path, sizeof(path));
           if (LittleFS.exists(bakPath)) {
-            if (LittleFS.exists(path)) LittleFS.remove(path);
-            LittleFS.rename(bakPath, path);
+            if (LittleFS.exists(path) && !LittleFS.remove(path)) {
+              restoreOk = false;
+              continue;
+            }
+            if (!LittleFS.rename(bakPath, path)) restoreOk = false;
           }
+        }
+        if (!restoreOk) {
+          // 任一檔案還原失敗時保留 /fido/rk_bak 與 .pending，留待下次開機重試
+          invalidateRkCacheLocked();
+          return;
         }
       } else {
         // NVS msecret/rgen 已原子提交：冪等補齊剩餘 NVS 欄位（bkpol/signcnt/清舊 PIN）
@@ -1884,13 +1895,18 @@ public:
       // .pending 毀損或長度不足：保守將 /fido/rk_bak 補回空的 /fido/rk slot，避免永久遺失舊 Passkeys
       if (!LittleFS.exists("/fido")) LittleFS.mkdir("/fido");
       if (!LittleFS.exists("/fido/rk")) LittleFS.mkdir("/fido/rk");
+      bool restoreOk = true;
       char path[24], bakPath[28];
       for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
         bakSlotPath(i, bakPath, sizeof(bakPath));
         slotPath(i, path, sizeof(path));
         if (LittleFS.exists(bakPath) && !LittleFS.exists(path)) {
-          LittleFS.rename(bakPath, path);
+          if (!LittleFS.rename(bakPath, path)) restoreOk = false;
         }
+      }
+      if (!restoreOk) {
+        invalidateRkCacheLocked();
+        return;
       }
     }
     clearBackupDirLocked();
@@ -2023,25 +2039,32 @@ public:
     }
     if (LittleFS.exists("/fido/rk/tmp.enc")) LittleFS.remove("/fido/rk/tmp.enc");
 
-    auto rollbackRk = [&](size_t newCount) {
+    auto rollbackRk = [&](size_t newCount) -> bool {
+      bool ok = true;
       for (size_t j = 0; j < newCount; ++j) {
         slotPath(j, path, sizeof(path));
-        if (LittleFS.exists(path)) LittleFS.remove(path);
+        if (LittleFS.exists(path) && !LittleFS.remove(path)) ok = false;
       }
       for (size_t j = 0; j < MAX_RK_SLOTS; ++j) {
         if (movedToBak[j]) {
           bakSlotPath(j, bakPath, sizeof(bakPath));
           slotPath(j, path, sizeof(path));
-          LittleFS.rename(bakPath, path);
+          if (LittleFS.exists(path) && !LittleFS.remove(path)) {
+            ok = false;
+            continue;
+          }
+          if (!LittleFS.rename(bakPath, path)) ok = false;
         }
       }
+      return ok;
     };
 
     // 標記所有舊 RK 已備份完成（Phase 1）
     if (!writePendingMarker(1U)) {
-      rollbackRk(0);
-      clearBackupDirLocked();
-      clearImportDirLocked();
+      if (rollbackRk(0)) {
+        clearBackupDirLocked();
+        clearImportDirLocked();
+      }
       wipeOld();
       invalidateRkCacheLocked();
       return false;
@@ -2053,9 +2076,10 @@ public:
       impSlotPath(i, impPath, sizeof(impPath));
       slotPath(i, path, sizeof(path));
       if (!LittleFS.rename(impPath, path)) {
-        rollbackRk(movedNew);
-        clearBackupDirLocked();
-        clearImportDirLocked();
+        if (rollbackRk(movedNew)) {
+          clearBackupDirLocked();
+          clearImportDirLocked();
+        }
         wipeOld();
         invalidateRkCacheLocked();
         return false;
@@ -2068,6 +2092,7 @@ public:
     bool prefOk = prefs.begin("skey_fido", false);
     bool seedWritten = false;
     bool seedRestored = true;
+    bool rollbackOk = true;
     if (prefOk) {
       seedWritten = (prefs.putBytes("msecret", seed, 32) == 32);
       prefOk = seedWritten && (prefs.putUInt("rgen", targetRgen) == sizeof(uint32_t));
@@ -2084,26 +2109,32 @@ public:
                              ? (prefs.putBytes("msecret", oldSeed, 32) == 32)
                              : (!prefs.isKey("msecret") || prefs.remove("msecret"));
         }
-        if (oldHasRgen) prefs.putUInt("rgen", oldRgen);
-        else if (prefs.isKey("rgen")) prefs.remove("rgen");
-        if (oldHasBkPol) prefs.putUChar("bkpol", oldBkPol);
-        else if (prefs.isKey("bkpol")) prefs.remove("bkpol");
-        if (oldHasSignCnt) prefs.putUInt("signcnt", oldSignCnt);
-        else if (prefs.isKey("signcnt")) prefs.remove("signcnt");
-        if (oldHasPinSet) prefs.putBool("pinSet", oldPinSet);
-        else if (prefs.isKey("pinSet")) prefs.remove("pinSet");
-        if (oldHasPinHash) prefs.putBytes("pinHash", oldPinHash, 32);
-        else if (prefs.isKey("pinHash")) prefs.remove("pinHash");
-        if (oldHasPinRet) prefs.putUChar("pinRet", oldPinRet);
-        else if (prefs.isKey("pinRet")) prefs.remove("pinRet");
+        rollbackOk = seedRestored;
+        if (oldHasRgen) { if (prefs.putUInt("rgen", oldRgen) != sizeof(uint32_t)) rollbackOk = false; }
+        else if (prefs.isKey("rgen") && !prefs.remove("rgen")) rollbackOk = false;
+        if (oldHasBkPol) { if (prefs.putUChar("bkpol", oldBkPol) != 1U) rollbackOk = false; }
+        else if (prefs.isKey("bkpol") && !prefs.remove("bkpol")) rollbackOk = false;
+        if (oldHasSignCnt) { if (prefs.putUInt("signcnt", oldSignCnt) != sizeof(uint32_t)) rollbackOk = false; }
+        else if (prefs.isKey("signcnt") && !prefs.remove("signcnt")) rollbackOk = false;
+        if (oldHasPinSet) { if (prefs.putBool("pinSet", oldPinSet) != 1U) rollbackOk = false; }
+        else if (prefs.isKey("pinSet") && !prefs.remove("pinSet")) rollbackOk = false;
+        if (oldHasPinHash) { if (prefs.putBytes("pinHash", oldPinHash, 32) != 32) rollbackOk = false; }
+        else if (prefs.isKey("pinHash") && !prefs.remove("pinHash")) rollbackOk = false;
+        if (oldHasPinRet) { if (prefs.putUChar("pinRet", oldPinRet) != 1U) rollbackOk = false; }
+        else if (prefs.isKey("pinRet") && !prefs.remove("pinRet")) rollbackOk = false;
       }
       prefs.end();
     }
     if (!prefOk) {
-      if (seedRestored) {
-        rollbackRk(movedNew);
-        clearBackupDirLocked();
-        clearImportDirLocked();
+      if (rollbackOk) {
+        if (rollbackRk(movedNew)) {
+          clearBackupDirLocked();
+          clearImportDirLocked();
+        }
+      } else if (seedRestored) {
+        // msecret 已回滾至舊值但 bkpol/PIN 回滾失敗：停機防政策降級或 PIN 遺失
+        wipeOld();
+        showFatalError("FIDO NVS rollback");
       }
       // 若 msecret 已寫入新值且還原舊值失敗，保留新 RK 與 .pending 讓下次開機向前完成修復
       wipeOld();
@@ -2226,8 +2257,7 @@ private:
     cachedRkMeta_.clear();
     uint8_t rkKey[32] = {0};
     if (!deriveRkKeyLocked(rkKey)) {
-      cachedRkCount_ = 0;
-      cachedRkMetaValid_ = true;
+      // NVS 暫時讀取失敗不可寫死 cachedRkCount_ = 0，避免誤放行切換 BackupPolicy 清空憑證庫
       return;
     }
     skey::fido::ResidentKeyRecord tmp;
@@ -5318,8 +5348,19 @@ static void handleWebUsbLoop() {
       const char* pkHex  = req["privKey"] | "";
       const char* uidHex = req["userId"] | "";
       size_t uidHexLen = strlen(uidHex);
-      uint8_t cp = req["credProtect"] | (uint8_t)1;
-      if (cp < 1 || cp > 3) cp = 1;
+      uint8_t cp = 1;
+      if (!req["credProtect"].isNull()) {
+        if (!req["credProtect"].is<int>()) {
+          resp["ok"] = false; resp["err"] = "credProtect";
+          sendWebUsbJson(resp); return;
+        }
+        int cpVal = req["credProtect"].as<int>();
+        if (cpVal < 1 || cpVal > 3) {
+          resp["ok"] = false; resp["err"] = "credProtect";
+          sendWebUsbJson(resp); return;
+        }
+        cp = static_cast<uint8_t>(cpVal);
+      }
       skey::fido::ResidentKeyRecord rec;
       bool hexOk = hexToBytes(rphHex, rec.rpIdHash, 32) &&
                    hexToBytes(cidHex, rec.credId, 32) &&

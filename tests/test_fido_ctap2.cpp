@@ -1600,6 +1600,22 @@ static void testSecurityHardening() {
     uint8_t nextReq[1] = {CTAP2_CMD_GET_NEXT_ASSERTION};
     assert(engine.handleCbor(1, nextReq, 1, resp, sizeof(resp), respLen, wrappedGaNow));
     assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
+
+    // CredentialManagement enumeration cursor cleared when pinToken expires in tick()
+    pin.negotiate(crypto, engine, 2);
+    assert(pin.getToken(crypto, engine, "246810", PERM_CM, nullptr, 14100U) == CTAP2_OK);
+    auto cmBegin = buildCredMgmtReq(CM_CMD_ENUMERATE_RPS_BEGIN, {}, pin, crypto);
+    assert(engine.handleCbor(1, cmBegin.data(), cmBegin.size(), resp, sizeof(resp), respLen, 14105U));
+    assert(resp[0] == CTAP2_OK);
+    engine.tick(14100U + PIN_TOKEN_TTL_MS);
+    uint8_t cmNextBuf[16];
+    CborWriter cmnw(cmNextBuf, sizeof(cmNextBuf));
+    cmnw.writeMapHeader(1); cmnw.writeUint(1); cmnw.writeUint(CM_CMD_ENUMERATE_RPS_NEXT);
+    std::vector<uint8_t> cmNext = {CTAP2_CMD_CRED_MGMT};
+    cmNext.insert(cmNext.end(), cmNextBuf, cmNextBuf + cmnw.length());
+    assert(engine.handleCbor(1, cmNext.data(), cmNext.size(), resp, sizeof(resp), respLen,
+                             14100U + PIN_TOKEN_TTL_MS + 1U));
+    assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
   }
 
   // 16. Reject duplicate/out-of-order uint keys, duplicate COSE keys, and duplicate text keys

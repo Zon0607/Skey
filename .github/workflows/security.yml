@@ -73,13 +73,13 @@ jobs:
       - name: Cppcheck (errors gate)
         run: |
           cppcheck --error-exitcode=1 --std=c++17 --language=c++ \
-            -DCPPCHECK -DARDUINO_ARCH_ESP32 -DCONFIG_TINYUSB_ENABLED=1 \
+            -DCPPCHECK -DARDUINO_ARCH_ESP32 -DCONFIG_TINYUSB_ENABLED=1 -DCONFIG_TINYUSB_VENDOR_ENABLED=1 \
             --suppress=missingIncludeSystem --inline-suppr -I include include src tests
 
       - name: Cppcheck (warnings report)
         run: |
           cppcheck --enable=warning,performance,portability --std=c++17 --language=c++ \
-            -DCPPCHECK -DARDUINO_ARCH_ESP32 -DCONFIG_TINYUSB_ENABLED=1 \
+            -DCPPCHECK -DARDUINO_ARCH_ESP32 -DCONFIG_TINYUSB_ENABLED=1 -DCONFIG_TINYUSB_VENDOR_ENABLED=1 \
             --suppress=missingIncludeSystem --inline-suppr -I include include src tests || true
 
       - name: Clang-Tidy (host tests report)

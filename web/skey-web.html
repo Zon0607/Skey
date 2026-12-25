@@ -399,12 +399,13 @@ async function connectUsb(){
 }
 
 async function startReadLoop(gen, dev){
+  const rxTd = new TextDecoder();
   while(readLoopActive && gen === connGen && device === dev && dev && dev.opened){
     try{
       const res = await dev.transferIn(epIn, 64);
       if(gen !== connGen || device !== dev) break;
       if(res.data && res.data.byteLength > 0){
-        rxBuf += td.decode(res.data, { stream: true });
+        rxBuf += rxTd.decode(res.data, { stream: true });
         if(rxBuf.length > 65536){
           toast('裝置回傳資料異常，已中斷連線', 'err', 4000);
           await resetDisconnectedState('裝置回傳資料異常，已中斷連線');

@@ -418,6 +418,7 @@ private:
     pinTokenExpiryMs_ = 0;
     skey::secureZero(pinToken_, sizeof(pinToken_));
     skey::secureZero(pinTokenRpHash_, sizeof(pinTokenRpHash_));
+    clearCredMgmtState();
   }
 
   void clearPendingAssertions() {
@@ -2189,8 +2190,7 @@ private:
     }
 
     if (subCmd == CM_CMD_ENUMERATE_RPS_BEGIN) {
-      cmRpCount_ = 0;
-      cmRpIdx_ = 0;
+      clearCredMgmtState();
       size_t maxRk = store_.maxResidentKeys();
       if (maxRk > FIDO_MAX_CM_SLOTS) maxRk = FIDO_MAX_CM_SLOTS;
 
@@ -2254,8 +2254,7 @@ private:
         return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_AUTH_INVALID);
       }
 
-      cmCredCount_ = 0;
-      cmCredIdx_ = 0;
+      clearCredMgmtState();
       size_t maxRk = store_.maxResidentKeys();
       if (maxRk > FIDO_MAX_CM_SLOTS) maxRk = FIDO_MAX_CM_SLOTS;
       ResidentKeyRecord rec;
