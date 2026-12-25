@@ -1729,7 +1729,7 @@ static void testSecurityHardening() {
     muw.writeMapHeader(4);
     muw.writeUint(1); muw.writeBytes(regCdh, 32);
     muw.writeUint(2); muw.writeMapHeader(1); muw.writeText("id"); muw.writeText("example.com");
-    muw.writeUint(3); muw.writeMapHeader(2); mw.writeText("id"); muw.writeBytes(uLong, 4); muw.writeText("name"); muw.writeText(ctrlUser, sizeof(ctrlUser) - 1);
+    muw.writeUint(3); muw.writeMapHeader(2); muw.writeText("id"); muw.writeBytes(uLong, 4); muw.writeText("name"); muw.writeText(ctrlUser, sizeof(ctrlUser) - 1);
     muw.writeUint(4); muw.writeArrayHeader(1); muw.writeMapHeader(2); muw.writeText("alg"); muw.writeInt(-7); muw.writeText("type"); muw.writeText("public-key");
     std::vector<uint8_t> rCtrlUser = {CTAP2_CMD_MAKE_CREDENTIAL};
     rCtrlUser.insert(rCtrlUser.end(), mb, mb + muw.length());
