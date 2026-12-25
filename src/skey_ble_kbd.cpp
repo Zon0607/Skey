@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Zon0607
 
 #include "skey_ble_kbd.h"
+#include "skey_core.h"
 
 #include <Arduino.h>
 #include <NimBLEDevice.h>
@@ -84,8 +85,20 @@ static void clearPairStateLocked() {
   g_pairState.decision = -1;
 }
 
+static uint32_t bleRandomU32() {
+  return esp_random();
+}
+
+static inline bool isBleLinkTrusted(const ble_gap_conn_desc* desc) {
+  return desc &&
+         desc->sec_state.encrypted &&
+         desc->sec_state.authenticated &&
+         desc->sec_state.key_size == 16;
+}
+
 class SkeyBleLedCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* pCharacteristic) override {
+    if (!g_linkEncrypted) return;
     std::string val = pCharacteristic->getValue();
     if (!val.empty()) {
       g_bleHostLeds = static_cast<uint8_t>(val[0]);
@@ -100,9 +113,8 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
     (void)pServer;
     g_connHandle = desc->conn_handle;
     g_peerConnected = true;
-    // 已綁定裝置由 Central 主動送 LL_ENC_REQ 恢復加密；不在此呼叫 startSecurity 避免與重連競態
-    g_linkEncrypted = desc->sec_state.encrypted &&
-                      (desc->sec_state.authenticated || desc->sec_state.bonded);
+    // 已綁定裝置由 Central 主動送 LL_ENC_REQ 恢復加密；嚴格要求 MITM 認證與 128-bit 金鑰
+    g_linkEncrypted = isBleLinkTrusted(desc);
     g_bleHostLeds = 0;
   }
 
@@ -124,26 +136,37 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
     }
     portEXIT_CRITICAL(&g_bleMux);
 
-    if (desc->sec_state.encrypted &&
-        (desc->sec_state.authenticated || desc->sec_state.bonded)) {
+    if (isBleLinkTrusted(desc)) {
       g_linkEncrypted = true;
       g_cachedBondCount = NimBLEDevice::getNumBonds();
     } else {
       g_linkEncrypted = false;
-      // 安全驗證未通過（MITM/加密失敗），立即斷線防止未授權輸入
-      if (g_bleServer && desc->conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+      // 拒絕未通過 MITM / 128-bit LE SC 驗證的連線並清除其綁定（防 Just Works 劫持）
+      if (desc && desc->sec_state.bonded) {
+        NimBLEDevice::deleteBond(NimBLEAddress(desc->peer_id_addr));
+        g_cachedBondCount = NimBLEDevice::getNumBonds();
+      }
+      if (g_bleServer && desc && desc->conn_handle != BLE_HS_CONN_HANDLE_NONE) {
         g_bleServer->disconnect(desc->conn_handle);
       }
     }
   }
 
   uint32_t onPassKeyRequest() override {
-    if (g_pairAllowFn && !g_pairAllowFn()) {
-      return 0;
+    uint32_t pin = skey::randomIndex(1000000U, bleRandomU32);
+    if (!g_bleRunning || (g_pairAllowFn && !g_pairAllowFn())) {
+      uint16_t connH = g_connHandle;
+      if (g_bleServer && connH != BLE_HS_CONN_HANDLE_NONE) {
+        g_bleServer->disconnect(connH);
+      }
+      return pin; // 絕不回傳 0，避免未提示即以 000000 完成配對
     }
-    uint32_t pin = esp_random() % 1000000U;
     uint32_t nowMs = static_cast<uint32_t>(millis());
     portENTER_CRITICAL(&g_bleMux);
+    if (!g_bleRunning) {
+      portEXIT_CRITICAL(&g_bleMux);
+      return pin;
+    }
     uint32_t seq = ++g_pairState.seq;
     if (seq == 0) g_pairState.seq = 1;
     g_pairState.active = true;
@@ -156,7 +179,7 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
   }
 
   bool onConfirmPIN(uint32_t pin) override {
-    if (!g_bleRunning || !g_pairSem) return false;
+    if (!g_pairSem) return false;
     if (g_pairAllowFn && !g_pairAllowFn()) return false;
 
     // 清空殘留訊號量
@@ -165,6 +188,10 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
     uint32_t nowMs = static_cast<uint32_t>(millis());
     uint32_t mySeq = 0;
     portENTER_CRITICAL(&g_bleMux);
+    if (!g_bleRunning) {
+      portEXIT_CRITICAL(&g_bleMux);
+      return false;
+    }
     mySeq = ++g_pairState.seq;
     if (mySeq == 0) mySeq = ++g_pairState.seq;
     g_pairState.active = true;
@@ -253,9 +280,12 @@ bool skeyBleKbdStart() {
 }
 
 void skeyBleKbdStop() {
-  skeyBleKbdCancelPairPrompt();
-  if (!g_bleRunning) return;
+  portENTER_CRITICAL(&g_bleMux);
+  bool wasRunning = g_bleRunning;
   g_bleRunning = false;
+  portEXIT_CRITICAL(&g_bleMux);
+  skeyBleKbdCancelPairPrompt();
+  if (!wasRunning) return;
   g_peerConnected = false;
   g_linkEncrypted = false;
   g_bleHostLeds = 0;
@@ -358,14 +388,23 @@ bool skeyBleKbdSubmitPairDecision(uint32_t expectedSeq, bool approve) {
 
 void skeyBleKbdCancelPairPrompt() {
   bool wake = false;
+  bool disconnectPeer = false;
+  uint16_t connH = BLE_HS_CONN_HANDLE_NONE;
   portENTER_CRITICAL(&g_bleMux);
   if (g_pairState.active) {
     g_pairState.decision = 0;
     g_pairState.active = false;
     wake = g_pairState.needConfirm;
+    if (!g_pairState.needConfirm && !g_linkEncrypted) {
+      disconnectPeer = true;
+      connH = g_connHandle;
+    }
   }
   portEXIT_CRITICAL(&g_bleMux);
   if (wake && g_pairSem) {
     xSemaphoreGive(g_pairSem);
+  }
+  if (disconnectPeer && g_bleServer && connH != BLE_HS_CONN_HANDLE_NONE) {
+    g_bleServer->disconnect(connH);
   }
 }

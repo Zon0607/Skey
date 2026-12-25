@@ -882,10 +882,8 @@ void notePinFailure() {
     invalidateWebSession();
     invalidateWebUsbSession();
     setFidoPromptAllowed(false);
-    if (pinLocked) {
-      skeyBleKbdCancelPairPrompt();
-      skeyBleKbdStop();
-    }
+    skeyBleKbdCancelPairPrompt();
+    skeyBleKbdStop();
   }
 }
 
@@ -1261,8 +1259,8 @@ static bool isBleAutoTypeActive() {
   return cfg.bleKbdEnabled && skeyBleKbdIsConnected();
 }
 
-bool sendHidKeyboardReport(uint8_t modifiers, uint8_t keycode) {
-  if (isBleAutoTypeActive()) {
+bool sendHidKeyboardReport(uint8_t modifiers, uint8_t keycode, bool overBle) {
+  if (overBle) {
     return skeyBleKbdSendReport(modifiers, keycode);
   }
   if (!pHid) return false;
@@ -1279,41 +1277,40 @@ bool sendHidKeyboardReport(uint8_t modifiers, uint8_t keycode) {
   return false;
 }
 
-bool sendHidReleaseAll() {
-  return sendHidKeyboardReport(0, 0);
+bool sendHidReleaseAll(bool overBle) {
+  return sendHidKeyboardReport(0, 0, overBle);
 }
 
-bool sendHidKeyTap(uint8_t modifiers, uint8_t keycode, uint8_t postDelayMs) {
+bool sendHidKeyTap(uint8_t modifiers, uint8_t keycode, uint8_t postDelayMs, bool overBle) {
   if (modifiers != 0) {
-    if (!sendHidKeyboardReport(modifiers, 0)) {
-      sendHidReleaseAll();
+    if (!sendHidKeyboardReport(modifiers, 0, overBle)) {
+      sendHidReleaseAll(overBle);
       return false;
     }
     delay(KBD_SHIFT_PRE_MS);
   }
-  if (!sendHidKeyboardReport(modifiers, keycode)) {
-    sendHidReleaseAll();
+  if (!sendHidKeyboardReport(modifiers, keycode, overBle)) {
+    sendHidReleaseAll(overBle);
     return false;
   }
   delay(KBD_KEY_HOLD_MS);
   if (modifiers != 0) {
-    if (!sendHidKeyboardReport(modifiers, 0)) {
-      sendHidReleaseAll();
+    if (!sendHidKeyboardReport(modifiers, 0, overBle)) {
+      sendHidReleaseAll(overBle);
       return false;
     }
     delay(KBD_SHIFT_POST_MS);
   }
-  if (!sendHidReleaseAll()) return false;
+  if (!sendHidReleaseAll(overBle)) return false;
   if (postDelayMs > 0) delay(postDelayMs);
   return true;
 }
 
-bool sendStringReliable(const String& s, uint8_t charDelay = KBD_CHAR_DELAY_MS) {
+bool sendStringReliable(const String& s, uint8_t charDelay, bool overBle) {
   if (s.isEmpty() || !skey::isPrintableAscii(std::string(s.c_str()))) return false;
-  const bool overBle = isBleAutoTypeActive();
   if (overBle && charDelay < 25) charDelay = 25;
   delay(KBD_SETTLE_MS);
-  if (!sendHidReleaseAll()) return false;
+  if (!sendHidReleaseAll(overBle)) return false;
   delay(15);
   bool capsOn = overBle ? ((skeyBleKbdGetHostLeds() & LED_CAPSLOCK) != 0)
                         : ((hostHidLeds & LED_CAPSLOCK) != 0);
@@ -1321,22 +1318,22 @@ bool sendStringReliable(const String& s, uint8_t charDelay = KBD_CHAR_DELAY_MS) 
   for (unsigned int i = 0; i < n; ++i) {
     skey::HidKeyStroke stroke;
     if (!skey::asciiToHidKey(s[i], stroke, capsOn)) {
-      sendHidReleaseAll();
+      sendHidReleaseAll(overBle);
       return false;
     }
     int gapInt = (int)charDelay;
     if (i + 1U < n && s[i + 1U] == s[i]) {
       gapInt = min(255, gapInt + KBD_REPEAT_EXTRA_MS);
     }
-    if (!sendHidKeyTap(stroke.modifiers, stroke.keycode, (uint8_t)gapInt)) {
-      sendHidReleaseAll();
+    if (!sendHidKeyTap(stroke.modifiers, stroke.keycode, (uint8_t)gapInt, overBle)) {
+      sendHidReleaseAll(overBle);
       return false;
     }
   }
   return true;
 }
 
-bool sendTotpReliable(const String& code, uint8_t charDelay = KBD_TOTP_CHAR_DELAY_MS) {
+bool sendTotpReliable(const String& code, uint8_t charDelay, bool overBle) {
   if (code.isEmpty()) return false;
   unsigned int n = (unsigned int)code.length();
   for (unsigned int i = 0; i < n; ++i) {
@@ -1344,15 +1341,14 @@ bool sendTotpReliable(const String& code, uint8_t charDelay = KBD_TOTP_CHAR_DELA
   }
 
   delay(KBD_SETTLE_MS);
-  if (!sendHidReleaseAll()) return false;
+  if (!sendHidReleaseAll(overBle)) return false;
   delay(15);
 
-  const bool overBle = isBleAutoTypeActive();
   bool useKeypad = !overBle && ((hostHidLeds & LED_NUMLOCK) != 0);
   bool toggledNumLock = false;
   if (!overBle && !useKeypad && !numLockProbeFailed) {
-    if (!sendHidKeyTap(0, HID_KEY_NUM_LOCK, 0)) {
-      sendHidReleaseAll();
+    if (!sendHidKeyTap(0, HID_KEY_NUM_LOCK, 0, false)) {
+      sendHidReleaseAll(false);
       return false;
     }
     unsigned long waitStart = millis();
@@ -1376,7 +1372,7 @@ bool sendTotpReliable(const String& code, uint8_t charDelay = KBD_TOTP_CHAR_DELA
     bool mapped = useKeypad ? skey::digitToHidKeypadKey(code[i], stroke)
                             : skey::asciiToHidKey(code[i], stroke, false);
     if (!mapped) {
-      sendHidReleaseAll();
+      sendHidReleaseAll(overBle);
       allOk = false;
       break;
     }
@@ -1384,15 +1380,15 @@ bool sendTotpReliable(const String& code, uint8_t charDelay = KBD_TOTP_CHAR_DELA
     if (i + 1U < n && code[i + 1U] == code[i]) {
       gapInt = min(255, gapInt + KBD_REPEAT_EXTRA_MS);
     }
-    if (!sendHidKeyTap(stroke.modifiers, stroke.keycode, (uint8_t)gapInt)) {
-      sendHidReleaseAll();
+    if (!sendHidKeyTap(stroke.modifiers, stroke.keycode, (uint8_t)gapInt, overBle)) {
+      sendHidReleaseAll(overBle);
       allOk = false;
       break;
     }
   }
 
   if (toggledNumLock) {
-    sendHidKeyTap(0, HID_KEY_NUM_LOCK, 15);
+    sendHidKeyTap(0, HID_KEY_NUM_LOCK, 15, false);
   }
   return allOk;
 }
@@ -6026,9 +6022,10 @@ static void handleWebUsbLoop() {
 void performFactoryWipe() {
   g_fidoBusyExternal = true;
   setFidoPromptAllowed(false);
+  cfg.bleKbdEnabled = false;
   if (webServerRunning) stopWebServer();
-  skeyBleKbdClearBonds();
   skeyBleKbdStop();
+  skeyBleKbdClearBonds();
   {
     ScopedFidoOpLock opLock;
     ScopedFsLock lock;
@@ -6484,6 +6481,10 @@ void loop() {
     pinLockUntil = 0;
     pinLockEndEpoch = 0;
     saveFailCounts();
+    if (cfg.bleKbdEnabled && cfg.isInitialized && !pinLocked && !rcWipePending &&
+        !webServerRunning && !skeyBleKbdIsRunning()) {
+      skeyBleKbdStart();
+    }
     markOledDirty();
   }
   if (!rcTimeLocked && rcLockUntil != 0) {
@@ -6796,13 +6797,14 @@ void loop() {
         if (!accounts.empty() && currentAccIdx >= 0 && currentAccIdx < (int)accounts.size()) {
           Account& acc = accounts[currentAccIdx];
           fillDoneLabel = decrypt(acc.lb);
+          const bool overBle = isBleAutoTypeActive();
           switch (activeFill) {
             case FILL_PW_ONLY: {
               String pw = decrypt(acc.pw);
               ScopedStringWipe wipePw{pw};
               if (!pw.isEmpty() &&
-                  sendStringReliable(pw) &&
-                  sendHidKeyTap(0, HID_KEY_ENTER, KBD_CHAR_DELAY_MS)) {
+                  sendStringReliable(pw, KBD_CHAR_DELAY_MS, overBle) &&
+                  sendHidKeyTap(0, HID_KEY_ENTER, KBD_CHAR_DELAY_MS, overBle)) {
                 fillOk = true;
               } else {
                 feedback(200, 0xFF0000);
@@ -6817,11 +6819,11 @@ void loop() {
               if (!un.isEmpty() && !pw.isEmpty() &&
                   skey::isPrintableAscii(std::string(un.c_str())) &&
                   skey::isPrintableAscii(std::string(pw.c_str())) &&
-                  sendStringReliable(un) &&
-                  sendHidKeyTap(0, HID_KEY_ENTER, 0)) {
+                  sendStringReliable(un, KBD_CHAR_DELAY_MS, overBle) &&
+                  sendHidKeyTap(0, HID_KEY_ENTER, 0, overBle)) {
                 delay(KBD_ENTER_DELAY_MS);
-                if (sendStringReliable(pw) &&
-                    sendHidKeyTap(0, HID_KEY_ENTER, KBD_CHAR_DELAY_MS)) {
+                if (sendStringReliable(pw, KBD_CHAR_DELAY_MS, overBle) &&
+                    sendHidKeyTap(0, HID_KEY_ENTER, KBD_CHAR_DELAY_MS, overBle)) {
                   fillOk = true;
                 } else {
                   feedback(200, 0xFF0000);
@@ -6839,11 +6841,11 @@ void loop() {
               if (!un.isEmpty() && !pw.isEmpty() &&
                   skey::isPrintableAscii(std::string(un.c_str())) &&
                   skey::isPrintableAscii(std::string(pw.c_str())) &&
-                  sendStringReliable(un) &&
-                  sendHidKeyTap(0, HID_KEY_TAB, 0)) {
+                  sendStringReliable(un, KBD_CHAR_DELAY_MS, overBle) &&
+                  sendHidKeyTap(0, HID_KEY_TAB, 0, overBle)) {
                 delay(KBD_TAB_DELAY_MS);
-                if (sendStringReliable(pw) &&
-                    sendHidKeyTap(0, HID_KEY_ENTER, KBD_CHAR_DELAY_MS)) {
+                if (sendStringReliable(pw, KBD_CHAR_DELAY_MS, overBle) &&
+                    sendHidKeyTap(0, HID_KEY_ENTER, KBD_CHAR_DELAY_MS, overBle)) {
                   fillOk = true;
                 } else {
                   feedback(200, 0xFF0000);
@@ -6861,8 +6863,8 @@ void loop() {
               uint32_t ep = rtcEpochNow(true);
               bool ok = (ep > 0) && makeTotpCode(sc, ep, code);
               if (ok &&
-                  sendTotpReliable(code, KBD_TOTP_CHAR_DELAY_MS) &&
-                  sendHidKeyTap(0, HID_KEY_ENTER, KBD_CHAR_DELAY_MS)) {
+                  sendTotpReliable(code, KBD_TOTP_CHAR_DELAY_MS, overBle) &&
+                  sendHidKeyTap(0, HID_KEY_ENTER, KBD_CHAR_DELAY_MS, overBle)) {
                 fillOk = true;
               } else {
                 feedback(200, 0xFF0000);
