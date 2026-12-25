@@ -1921,7 +1921,8 @@ public:
     invalidateRkCacheLocked();
   }
 
-  bool commitRestoreFido(const uint8_t seed[32], size_t stagedCount) {
+  bool commitRestoreFido(const uint8_t seed[32], size_t stagedCount, bool* outCommitted = nullptr) {
+    if (outCommitted) *outCommitted = false;
     if (!seed || stagedCount > MAX_RK_SLOTS) return false;
     ScopedFsLock lock;
     static constexpr const char* kPendingPath = "/fido/rk_bak/.pending";
@@ -2164,14 +2165,18 @@ public:
         // rgen 已回滾至舊值但 msecret 或 bkpol/PIN 回滾失敗：停機防不一致狀態或政策降級
         wipeOld();
         showFatalError("FIDO NVS rollback");
+      } else {
+        // rgen=targetRgen 與 msecret=newSeed 已寫入但後續 NVS 欄位未完成：停機待下次開機向前補齊
+        wipeOld();
+        showFatalError("FIDO NVS pending");
       }
-      // 若 rgen 仍為 targetRgen（且保留 msecret=newSeed），保留新 RK 與 .pending 讓下次開機向前完成修復
       wipeOld();
       invalidateRkCacheLocked();
       return false;
     }
 
-    // 4. 先移除 .pending 標記再清除備份與暫存目錄；NVS 已提交故無論清理結果皆清 RAM 快取
+    // 4. 先移除 .pending 標記再清除備份與暫存目錄；NVS 已提交故標記 outCommitted 並清 RAM 快取
+    if (outCommitted) *outCommitted = true;
     g_fidoClearAuthPending = true;
     bool pendingRemoved = !LittleFS.exists(kPendingPath) || LittleFS.remove(kPendingPath);
     bool bakCleared = clearBackupDirLocked();
@@ -2311,10 +2316,12 @@ private:
       return;
     }
     skey::fido::ResidentKeyRecord tmp;
+    size_t existingFiles = 0;
     char path[24];
     for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
       slotPath(i, path, sizeof(path));
       if (!LittleFS.exists(path)) continue;
+      ++existingFiles;
       if (readSlotLocked(static_cast<uint8_t>(i), rkKey, tmp)) {
         FidoRkMeta m = {};
         memcpy(m.credId, tmp.credId, 32);
@@ -2327,7 +2334,7 @@ private:
       }
     }
     skey::secureZero(rkKey, sizeof(rkKey));
-    cachedRkCount_ = static_cast<int8_t>(cachedRkMeta_.size());
+    cachedRkCount_ = static_cast<int8_t>(existingFiles);
     cachedRkMetaValid_ = true;
   }
 
@@ -5399,12 +5406,17 @@ static void handleWebUsbLoop() {
       const char* uidHex = req["userId"] | "";
       size_t uidHexLen = strlen(uidHex);
       uint8_t cp = 1;
-      if (!req["credProtect"].isNull()) {
-        if (!req["credProtect"].is<int>()) {
+      bool hasCp = false;
+      JsonVariantConst cpVar;
+      for (JsonPairConst kv : req.as<JsonObjectConst>()) {
+        if (kv.key() == "credProtect") { hasCp = true; cpVar = kv.value(); break; }
+      }
+      if (hasCp) {
+        if (!cpVar.is<int>()) {
           resp["ok"] = false; resp["err"] = "credProtect";
           sendWebUsbJson(resp); return;
         }
-        int cpVal = req["credProtect"].as<int>();
+        int cpVal = cpVar.as<int>();
         if (cpVal < 1 || cpVal > 3) {
           resp["ok"] = false; resp["err"] = "credProtect";
           sendWebUsbJson(resp); return;
@@ -5519,10 +5531,14 @@ static void handleWebUsbLoop() {
       }
     }
     bool rollbackFailed = false;
+    bool fidoCommitted = false;
+    bool fidoCleanupFailed = false;
     if (ok && webUsbRestoreFido) {
-      ok = g_fidoStore.commitRestoreFido(webUsbRestoreSeed, webUsbRestoreRkCount);
+      ok = g_fidoStore.commitRestoreFido(webUsbRestoreSeed, webUsbRestoreRkCount, &fidoCommitted);
       g_fidoClearAuthPending = true;
-      if (!ok && accCommitted) {
+      if (!ok && fidoCommitted) {
+        fidoCleanupFailed = true;
+      } else if (!ok && accCommitted) {
         accounts = std::move(oldAcc);
         currentAccIdx = oldIdx;
         if (!saveAccounts()) {
@@ -5532,6 +5548,14 @@ static void handleWebUsbLoop() {
       }
     }
     resetWebUsbRestoreState();
+    if (fidoCleanupFailed) {
+      markOledDirty();
+      resp["ok"] = false; resp["err"] = "cleanup";
+      sendWebUsbJson(resp);
+      delay(150);
+      ESP.restart();
+      return;
+    }
     if (ok) {
       markOledDirty();
       feedback(80, 0x00FF00);
