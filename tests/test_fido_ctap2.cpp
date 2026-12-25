@@ -325,7 +325,7 @@ struct HostPinSession {
   }
 
   uint8_t getToken(MbedTlsFidoCrypto& crypto, Ctap2Engine& engine,
-                   const char* pin, uint8_t perms = 0, const char* rpId = nullptr,
+                   const char* pin, uint64_t perms = 0, const char* rpId = nullptr,
                    uint32_t nowMs = 500) {
     uint8_t digest[32] = {0};
     assert(crypto.sha256(reinterpret_cast<const uint8_t*>(pin), strlen(pin), digest));

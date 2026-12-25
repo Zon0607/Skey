@@ -73,12 +73,12 @@ jobs:
       - name: Cppcheck (errors gate)
         run: |
           cppcheck --error-exitcode=1 --std=c++17 --language=c++ \
-            --suppress=missingIncludeSystem --inline-suppr -I include include src tests
+            -U__has_include --suppress=missingIncludeSystem --inline-suppr -I include include src tests
 
       - name: Cppcheck (warnings report)
         run: |
           cppcheck --enable=warning,performance,portability --std=c++17 --language=c++ \
-            --suppress=missingIncludeSystem --inline-suppr -I include include src tests || true
+            -U__has_include --suppress=missingIncludeSystem --inline-suppr -I include include src tests || true
 
       - name: Clang-Tidy (host tests report)
         run: |
