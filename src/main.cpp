@@ -1839,6 +1839,11 @@ public:
         }
         hasCurSeed = true;
       }
+      if (!hasCurSeed && prefs.isKey("msecret")) {
+        skey::secureZero(curSeed, sizeof(curSeed));
+        prefs.end();
+        return false;
+      }
       curRgen = prefs.getUInt("rgen", 0U);
       prefs.end();
       skey::secureZero(curSeed, sizeof(curSeed));
@@ -2049,7 +2054,10 @@ public:
           }
         }
         if (rbOk) {
-          clearBackupDirLocked();
+          if (!clearBackupDirLocked()) {
+            wipeOld();
+            showFatalError("FIDO bak cleanup");
+          }
           clearImportDirLocked();
           wipeOld();
           invalidateRkCacheLocked();
@@ -2062,11 +2070,18 @@ public:
     }
     if (LittleFS.exists("/fido/rk/tmp.enc")) LittleFS.remove("/fido/rk/tmp.enc");
 
+    bool phase1Set = false;
     auto rollbackRk = [&](size_t newCount) -> bool {
       bool ok = true;
       for (size_t j = 0; j < newCount; ++j) {
         slotPath(j, path, sizeof(path));
         if (LittleFS.exists(path) && !LittleFS.remove(path)) ok = false;
+      }
+      if (!ok) return false;
+      if (phase1Set) {
+        // 先降回 phase 0 再將舊 RK 移出 /fido/rk_bak，避免回滾中途斷電被誤判為 phase 1 清空 /fido/rk
+        if (!writePendingMarker(0U)) return false;
+        phase1Set = false;
       }
       for (size_t j = 0; j < MAX_RK_SLOTS; ++j) {
         if (movedToBak[j]) {
@@ -2085,7 +2100,10 @@ public:
     // 標記所有舊 RK 已備份完成（Phase 1）
     if (!writePendingMarker(1U)) {
       if (rollbackRk(0)) {
-        clearBackupDirLocked();
+        if (!clearBackupDirLocked()) {
+          wipeOld();
+          showFatalError("FIDO bak cleanup");
+        }
         clearImportDirLocked();
         wipeOld();
         invalidateRkCacheLocked();
@@ -2094,6 +2112,7 @@ public:
       wipeOld();
       showFatalError("FIDO RK rollback");
     }
+    phase1Set = true;
 
     // 2. 將新 staged /fido/rk_imp/*.enc 移至 /fido/rk/*.enc
     size_t movedNew = 0;
@@ -2102,7 +2121,10 @@ public:
       slotPath(i, path, sizeof(path));
       if (!LittleFS.rename(impPath, path)) {
         if (rollbackRk(movedNew)) {
-          clearBackupDirLocked();
+          if (!clearBackupDirLocked()) {
+            wipeOld();
+            showFatalError("FIDO bak cleanup");
+          }
           clearImportDirLocked();
           wipeOld();
           invalidateRkCacheLocked();
@@ -2165,7 +2187,10 @@ public:
     if (!prefOk) {
       if (metaRestored && rgenRestored && seedRestored) {
         if (rollbackRk(movedNew)) {
-          clearBackupDirLocked();
+          if (!clearBackupDirLocked()) {
+            wipeOld();
+            showFatalError("FIDO bak cleanup");
+          }
           clearImportDirLocked();
         } else {
           wipeOld();
@@ -3103,9 +3128,11 @@ void drawConfig() {
     u8g2.drawBox(26, 0, 66, 64);
     QRCode q; uint8_t qd[qrcode_getBufferSize(3)];
     String escPw = escapeWifiQr(wifiPassword);
+    ScopedStringWipe wipeEsc{escPw};
     char qrBuf[72];
     snprintf(qrBuf, sizeof(qrBuf), "WIFI:S:SKey-Admin;T:WPA;P:%s;;", escPw.c_str());
     qrcode_initText(&q, qd, 3, 0, qrBuf);
+    skey::secureZero(qrBuf, sizeof(qrBuf));
     int scale = 2;
     int offX = 30;
     int offY = 3;
