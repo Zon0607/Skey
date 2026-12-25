@@ -29,7 +29,7 @@ jobs:
 
       - name: Block leaked SKEY_HIL_TEST hooks
         run: |
-          if git grep -n 'SKEY_HIL_TEST' -- ':!.github/workflows/security.yml' ':!.gemini/styleguide.md'; then
+          if git grep -n 'SKEY_HIL_TEST' -- ':!.github/workflows/security.yml' ':!.gemini/styleguide.md' ':!docs/REVIEW_WORKFLOW.md' ':!.agents/skills/skey-pr-review/SKILL.md'; then
             echo "::error::SKEY_HIL_TEST test hook detected in repository!"
             exit 1
           fi
@@ -46,11 +46,11 @@ jobs:
       - name: Run host C++ unit tests
         run: |
           set -euo pipefail
-          g++ -std=c++17 -Wall -Wextra -Iinclude tests/test_ctaphid.cpp -o /tmp/test_ctaphid
+          g++ -std=c++17 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude tests/test_ctaphid.cpp -o /tmp/test_ctaphid
           /tmp/test_ctaphid
-          g++ -std=c++17 -Wall -Wextra -Iinclude tests/test_skey_core.cpp -lmbedcrypto -o /tmp/test_skey_core
+          g++ -std=c++17 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude tests/test_skey_core.cpp -lmbedcrypto -o /tmp/test_skey_core
           /tmp/test_skey_core
-          g++ -std=c++17 -Wall -Wextra -Iinclude tests/test_fido_ctap2.cpp -lmbedcrypto -o /tmp/test_fido_ctap2
+          g++ -std=c++17 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude tests/test_fido_ctap2.cpp -lmbedcrypto -o /tmp/test_fido_ctap2
           /tmp/test_fido_ctap2
 
       - name: Run skey_check.py selftest
@@ -110,6 +110,8 @@ jobs:
             --config p/javascript \
             --config p/security-audit \
             --exclude .pio \
+            --severity ERROR \
+            --error \
             --sarif \
             --output semgrep.sarif
 
