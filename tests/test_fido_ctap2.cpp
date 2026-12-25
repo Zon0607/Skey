@@ -1698,6 +1698,43 @@ static void testSecurityHardening() {
     assert(plen >= strlen(suffix) &&
            strcmp(prompt.lastRp + plen - strlen(suffix), suffix) == 0);
     storedLong.wipeSecrets();
+
+    // Embedded NUL / control chars in rpId or user fields must be rejected
+    const char nulRp[] = "github.com\0.attacker.invalid";
+    const size_t nulRpLen = sizeof(nulRp) - 1;
+    uint8_t mb[256];
+    CborWriter mw(mb, sizeof(mb));
+    mw.writeMapHeader(4);
+    mw.writeUint(1); mw.writeBytes(regCdh, 32);
+    mw.writeUint(2); mw.writeMapHeader(1); mw.writeText("id"); mw.writeText(nulRp, nulRpLen);
+    mw.writeUint(3); mw.writeMapHeader(2); mw.writeText("id"); mw.writeBytes(uLong, 4); mw.writeText("name"); mw.writeText("a@b");
+    mw.writeUint(4); mw.writeArrayHeader(1); mw.writeMapHeader(2); mw.writeText("alg"); mw.writeInt(-7); mw.writeText("type"); mw.writeText("public-key");
+    std::vector<uint8_t> rNulMc = {CTAP2_CMD_MAKE_CREDENTIAL};
+    rNulMc.insert(rNulMc.end(), mb, mb + mw.length());
+    assert(engine.handleCbor(1, rNulMc.data(), rNulMc.size(), resp, sizeof(resp), respLen, 15020U));
+    assert(resp[0] == CTAP2_ERR_INVALID_PARAMETER);
+
+    uint8_t gb[128];
+    CborWriter gw(gb, sizeof(gb));
+    gw.writeMapHeader(2);
+    gw.writeUint(1); gw.writeText(nulRp, nulRpLen);
+    gw.writeUint(2); gw.writeBytes(gaCdh, 32);
+    std::vector<uint8_t> rNulGa = {CTAP2_CMD_GET_ASSERTION};
+    rNulGa.insert(rNulGa.end(), gb, gb + gw.length());
+    assert(engine.handleCbor(1, rNulGa.data(), rNulGa.size(), resp, sizeof(resp), respLen, 15021U));
+    assert(resp[0] == CTAP2_ERR_INVALID_PARAMETER);
+
+    const char ctrlUser[] = "alice\0evil";
+    CborWriter muw(mb, sizeof(mb));
+    muw.writeMapHeader(4);
+    muw.writeUint(1); muw.writeBytes(regCdh, 32);
+    muw.writeUint(2); muw.writeMapHeader(1); muw.writeText("id"); muw.writeText("example.com");
+    muw.writeUint(3); muw.writeMapHeader(2); mw.writeText("id"); muw.writeBytes(uLong, 4); muw.writeText("name"); muw.writeText(ctrlUser, sizeof(ctrlUser) - 1);
+    muw.writeUint(4); muw.writeArrayHeader(1); muw.writeMapHeader(2); muw.writeText("alg"); muw.writeInt(-7); muw.writeText("type"); muw.writeText("public-key");
+    std::vector<uint8_t> rCtrlUser = {CTAP2_CMD_MAKE_CREDENTIAL};
+    rCtrlUser.insert(rCtrlUser.end(), mb, mb + muw.length());
+    assert(engine.handleCbor(1, rCtrlUser.data(), rCtrlUser.size(), resp, sizeof(resp), respLen, 15022U));
+    assert(resp[0] == CTAP2_ERR_INVALID_PARAMETER);
   }
 
   printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window, lock/perms/proto/excludeList, fail-closed retries, >8 discoverable RKs, multi-match allowList, proactive tick expiry, strict CBOR maps, tail-truncated RP IDs)\n");

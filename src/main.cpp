@@ -517,6 +517,7 @@ bool isValidTotpSecret(const String& s) {
 
 String normalizeTotpSecret(const String& s) {
   std::string norm = skey::normalizeTotpSecretStr(std::string(s.c_str()));
+  skey::ScopedStdStringWipe wipeNorm{norm};
   return String(norm.c_str());
 }
 
@@ -4616,8 +4617,8 @@ static bool checkWebUsbExportAuth() {
   return true;
 }
 
-static void resetWebUsbRestoreState() {
-  if (webUsbRestoreFido) {
+static void resetWebUsbRestoreState(bool discardFs = true) {
+  if (discardFs && webUsbRestoreFido) {
     g_fidoStore.abortRestoreFido();
   }
   webUsbRestoreActive = false;
@@ -5207,7 +5208,15 @@ static void handleWebUsbLoop() {
         resp["ok"] = false; resp["err"] = "busy";
       } else {
         const char* userHint = target->userDisplayName[0] ? target->userDisplayName : target->userName;
-        if (!promptWebUsbPhysicalConfirm("DELETE PASSKEY?", target->rpId, userHint, 30000)) {
+        char rpDisp[22];
+        size_t rpLen = strlen(target->rpId);
+        if (rpLen > 21) {
+          snprintf(rpDisp, sizeof(rpDisp), "..%s", target->rpId + (rpLen - 19));
+        } else {
+          memcpy(rpDisp, target->rpId, rpLen);
+          rpDisp[rpLen] = '\0';
+        }
+        if (!promptWebUsbPhysicalConfirm("DELETE PASSKEY?", rpDisp, userHint, 30000)) {
           resp["ok"] = false; resp["err"] = "denied";
         } else if (!g_fidoStore.deleteResidentKeyByCredId(cid, sizeof(cid))) {
           resp["ok"] = false; resp["err"] = "not_found";
@@ -5629,7 +5638,7 @@ static void handleWebUsbLoop() {
         bool keyOk = g_fidoCrypto.p256PublicFromPrivate(rec.privKey, pubX, pubY);
         skey::secureZero(pubX, sizeof(pubX));
         skey::secureZero(pubY, sizeof(pubY));
-        bool rpValid = (rpIdRawLen >= 1 && rpIdRawLen <= 253);
+        bool rpValid = (rpIdRawLen >= 1 && rpIdRawLen <= skey::fido::FIDO_MAX_RP_ID_LEN);
         for (size_t i = 0; rpValid && i < rpIdRawLen; ++i) {
           unsigned char c = static_cast<unsigned char>(rpIdRaw[i]);
           if (c <= 0x20U || c > 0x7EU) rpValid = false;
@@ -5749,7 +5758,7 @@ static void handleWebUsbLoop() {
       g_fidoBusyExternal = true;
       setFidoPromptAllowed(false);
     }
-    resetWebUsbRestoreState();
+    resetWebUsbRestoreState(!fidoCleanupFailed);
     if (fidoCleanupFailed) {
       markOledDirty();
       resp["ok"] = false; resp["err"] = "cleanup";

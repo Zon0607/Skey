@@ -427,6 +427,25 @@ private:
     dst[2 + tailLen] = '\0';
   }
 
+  static bool isValidRpId(const char* s, size_t len) {
+    if (!s || len == 0 || len > FIDO_MAX_RP_ID_LEN) return false;
+    for (size_t i = 0; i < len; ++i) {
+      unsigned char c = static_cast<unsigned char>(s[i]);
+      if (c <= 0x20U || c > 0x7EU) return false;
+    }
+    return true;
+  }
+
+  static bool hasNoControlChars(const char* s, size_t len) {
+    if (len == 0) return true;
+    if (!s) return false;
+    for (size_t i = 0; i < len; ++i) {
+      unsigned char c = static_cast<unsigned char>(s[i]);
+      if (c < 0x20U || c == 0x7FU) return false;
+    }
+    return true;
+  }
+
   static uint8_t mapUpError(UpResult r) {
     return (r == UpResult::CANCELLED) ? CTAP2_ERR_KEEPALIVE_CANCEL
                                       : CTAP2_ERR_OPERATION_DENIED;
@@ -1089,7 +1108,7 @@ private:
           shared.wipe();
           return writeStatus(resp, outRespLen, CTAP2_ERR_UNAUTHORIZED_PERMISSION);
         }
-        if (hasRpId && (rpIdLen == 0 || rpIdLen > FIDO_MAX_RP_ID_LEN)) {
+        if (hasRpId && !isValidRpId(rpIdPtr, rpIdLen)) {
           shared.wipe();
           return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_PARAMETER);
         }
@@ -1329,6 +1348,11 @@ private:
     if (clientDataHashLen != 32 || rpIdLen == 0 || rpIdLen > FIDO_MAX_RP_ID_LEN ||
         userIdLen == 0 || userIdLen > FIDO_MAX_USER_ID_LEN) {
       return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_LENGTH);
+    }
+    if (!isValidRpId(rpIdPtr, rpIdLen) ||
+        !hasNoControlChars(userNamePtr, userNameLen) ||
+        !hasNoControlChars(userDispPtr, userDispLen)) {
+      return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_PARAMETER);
     }
     if (optUpInvalid) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_OPTION);
     if (!hasEs256) return writeStatus(resp, outRespLen, CTAP2_ERR_UNSUPPORTED_ALGORITHM);
@@ -1691,6 +1715,9 @@ private:
     if (!rpIdPtr || !clientDataHash) return writeStatus(resp, outRespLen, CTAP2_ERR_MISSING_PARAMETER);
     if (rpIdLen == 0 || rpIdLen > FIDO_MAX_RP_ID_LEN || clientDataHashLen != 32) {
       return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_LENGTH);
+    }
+    if (!isValidRpId(rpIdPtr, rpIdLen)) {
+      return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_PARAMETER);
     }
     if (!optUp && (optUv || hasHmacSecretReq)) {
       return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_OPTION);
@@ -2368,6 +2395,10 @@ private:
       }
       if (!credId.ptr || !hasUser || !userId || userIdLen == 0 || userIdLen > FIDO_MAX_USER_ID_LEN) {
         return writeStatus(resp, outRespLen, CTAP2_ERR_MISSING_PARAMETER);
+      }
+      if (!hasNoControlChars(userName, userNameLen) ||
+          !hasNoControlChars(userDisp, userDispLen)) {
+        return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_PARAMETER);
       }
       char nameBuf[65] = {0}, dispBuf[65] = {0};
       copyTruncated(nameBuf, sizeof(nameBuf), userName, userNameLen);
