@@ -1041,15 +1041,15 @@ private:
       }
       uint8_t pinDigest[32] = {0};
       uint8_t pinRecord[32] = {0};
-      bool ok = crypto_.sha256(pinPtr, pinLen, pinDigest) &&
-                computePinRecord(pinDigest, pinRecord) &&
-                store_.setPinHashRecord(pinRecord, PIN_MAX_RETRIES);
+      bool hashReady = crypto_.sha256(pinPtr, pinLen, pinDigest) &&
+                       computePinRecord(pinDigest, pinRecord);
+      bool ok = hashReady && store_.setPinHashRecord(pinRecord, PIN_MAX_RETRIES);
       skey::secureZero(plainPin, sizeof(plainPin));
       skey::secureZero(pinDigest, sizeof(pinDigest));
       skey::secureZero(pinRecord, sizeof(pinRecord));
+      if (hashReady) clearPinToken(); // setPinHashRecord 可能已寫入新 pinHash，部分失敗亦須作廢舊 token
       if (!ok) return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
       pinPowerCycleRetries_ = PIN_PWR_MAX_RETRIES;
-      clearPinToken();
       return writeStatus(resp, outRespLen, CTAP2_OK);
     }
 

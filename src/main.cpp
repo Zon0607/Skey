@@ -1795,10 +1795,10 @@ public:
     return ok;
   }
 
-  void recoverInterruptedRestore() {
+  bool recoverInterruptedRestore() {
     ScopedFsLock lock;
     static constexpr const char* kPendingPath = "/fido/rk_bak/.pending";
-    if (!LittleFS.exists(kPendingPath)) return;
+    if (!LittleFS.exists(kPendingPath)) return true;
 
     uint8_t pendingHash[32] = {0};
     uint8_t phase = 0;
@@ -1829,13 +1829,13 @@ public:
       Preferences prefs;
       if (!prefs.begin("skey_fido", true)) {
         // NVS 讀取失敗時不可誤判為已提交或刪除 /fido/rk_bak，留待下次開機重試
-        return;
+        return false;
       }
       if (prefs.getBytes("msecret", curSeed, 32) == 32) {
         if (!g_fidoCrypto.sha256(curSeed, 32, curHash)) {
           skey::secureZero(curSeed, sizeof(curSeed));
           prefs.end();
-          return;
+          return false;
         }
         hasCurSeed = true;
       }
@@ -1876,14 +1876,14 @@ public:
         if (!restoreOk) {
           // 任一檔案還原失敗時保留 /fido/rk_bak 與 .pending，留待下次開機重試
           invalidateRkCacheLocked();
-          return;
+          return false;
         }
       } else {
         // NVS msecret/rgen 已原子提交：冪等補齊剩餘 NVS 欄位（bkpol/signcnt/清舊 PIN）
         Preferences prefs;
         if (!prefs.begin("skey_fido", false)) {
           invalidateRkCacheLocked();
-          return;
+          return false;
         }
         bool ok = true;
         if (hasTargetRgen) ok = ok && (prefs.putUInt("rgen", targetRgen) == sizeof(uint32_t));
@@ -1895,7 +1895,7 @@ public:
         prefs.end();
         if (!ok) {
           invalidateRkCacheLocked();
-          return;
+          return false;
         }
       }
     } else {
@@ -1913,12 +1913,13 @@ public:
       }
       if (!restoreOk) {
         invalidateRkCacheLocked();
-        return;
+        return false;
       }
     }
-    clearBackupDirLocked();
+    bool cleaned = clearBackupDirLocked();
     clearImportDirLocked();
     invalidateRkCacheLocked();
+    return cleaned;
   }
 
   bool commitRestoreFido(const uint8_t seed[32], size_t stagedCount, bool* outCommitted = nullptr) {
@@ -1926,6 +1927,10 @@ public:
     if (!seed || stagedCount > MAX_RK_SLOTS) return false;
     ScopedFsLock lock;
     static constexpr const char* kPendingPath = "/fido/rk_bak/.pending";
+    if (LittleFS.exists(kPendingPath)) {
+      clearImportDirLocked();
+      return false; // 尚有未完成的還原備份，禁止覆寫 /fido/rk_bak
+    }
     if (!LittleFS.exists("/fido")) LittleFS.mkdir("/fido");
     if (!LittleFS.exists("/fido/rk")) LittleFS.mkdir("/fido/rk");
     if (!LittleFS.exists("/fido/rk_bak")) LittleFS.mkdir("/fido/rk_bak");
@@ -1954,7 +1959,7 @@ public:
     // 備份目前 NVS 狀態（供失敗回滾）
     uint8_t oldSeed[32] = {0}, oldPinHash[32] = {0};
     bool oldHasSeed = false, oldHasBkPol = false, oldHasSignCnt = false, oldHasRgen = false;
-    bool oldHasPinSet = false, oldPinSet = false, oldHasPinHash = false, oldHasPinRet = false;
+    bool oldHasPinSet = false, oldPinSet = false, oldHasPinHash = false, oldPinHashKeyExists = false, oldHasPinRet = false;
     uint8_t oldBkPol = 0, oldPinRet = 0;
     uint32_t oldSignCnt = 0, oldRgen = 0;
     {
@@ -1968,6 +1973,7 @@ public:
       if (prefs.isKey("signcnt")) { oldSignCnt = prefs.getUInt("signcnt", 0); oldHasSignCnt = true; }
       if (prefs.isKey("rgen")) { oldRgen = prefs.getUInt("rgen", 0); oldHasRgen = true; }
       if (prefs.isKey("pinSet")) { oldPinSet = prefs.getBool("pinSet", false); oldHasPinSet = true; }
+      oldPinHashKeyExists = prefs.isKey("pinHash");
       oldHasPinHash = (prefs.getBytes("pinHash", oldPinHash, 32) == 32);
       if (prefs.isKey("pinRet")) { oldPinRet = prefs.getUChar("pinRet", 0); oldHasPinRet = true; }
       prefs.end();
@@ -1979,7 +1985,7 @@ public:
       skey::secureZero(oldSeed, sizeof(oldSeed));
       skey::secureZero(oldPinHash, sizeof(oldPinHash));
     };
-    if (!oldHasSeed) {
+    if (!oldHasSeed || (oldPinSet && oldPinHashKeyExists && !oldHasPinHash)) {
       wipeOld();
       clearImportDirLocked();
       return false;
@@ -2045,10 +2051,12 @@ public:
         if (rbOk) {
           clearBackupDirLocked();
           clearImportDirLocked();
+          wipeOld();
+          invalidateRkCacheLocked();
+          return false;
         }
         wipeOld();
-        invalidateRkCacheLocked();
-        return false;
+        showFatalError("FIDO RK rollback");
       }
       movedToBak[i] = true;
     }
@@ -2079,10 +2087,12 @@ public:
       if (rollbackRk(0)) {
         clearBackupDirLocked();
         clearImportDirLocked();
+        wipeOld();
+        invalidateRkCacheLocked();
+        return false;
       }
       wipeOld();
-      invalidateRkCacheLocked();
-      return false;
+      showFatalError("FIDO RK rollback");
     }
 
     // 2. 將新 staged /fido/rk_imp/*.enc 移至 /fido/rk/*.enc
@@ -2094,10 +2104,12 @@ public:
         if (rollbackRk(movedNew)) {
           clearBackupDirLocked();
           clearImportDirLocked();
+          wipeOld();
+          invalidateRkCacheLocked();
+          return false;
         }
         wipeOld();
-        invalidateRkCacheLocked();
-        return false;
+        showFatalError("FIDO RK rollback");
       }
       ++movedNew;
     }
@@ -2107,9 +2119,9 @@ public:
     bool prefOk = prefs.begin("skey_fido", false);
     bool seedWritten = false;
     bool rgenWritten = false;
+    bool metaRestored = true;
     bool rgenRestored = true;
     bool seedRestored = true;
-    bool rollbackOk = true;
     if (prefOk) {
       seedWritten = (prefs.putBytes("msecret", seed, 32) == 32);
       if (seedWritten) {
@@ -2124,66 +2136,63 @@ public:
         if (prefOk && prefs.isKey("pinRet"))  prefOk = prefs.remove("pinRet");
       }
       if (!prefOk) {
-        // 先回滾 rgen 再回滾 msecret，避免 msecret=oldSeed 卻留下 rgen=targetRgen 導致重開機誤向前提交
-        if (rgenWritten) {
+        // 先回滾 metadata (bkpol/signcnt/PIN)，全部成功才回滾 rgen 與 msecret，防止舊 HARDWARE_BOUND seed 被降級
+        if (seedWritten && rgenWritten) {
+          if (oldHasBkPol) { if (prefs.putUChar("bkpol", oldBkPol) != 1U) metaRestored = false; }
+          else if (prefs.isKey("bkpol") && !prefs.remove("bkpol")) metaRestored = false;
+          if (oldHasSignCnt) { if (prefs.putUInt("signcnt", oldSignCnt) != sizeof(uint32_t)) metaRestored = false; }
+          else if (prefs.isKey("signcnt") && !prefs.remove("signcnt")) metaRestored = false;
+          if (oldHasPinSet) { if (prefs.putBool("pinSet", oldPinSet) != 1U) metaRestored = false; }
+          else if (prefs.isKey("pinSet") && !prefs.remove("pinSet")) metaRestored = false;
+          if (oldHasPinHash) { if (prefs.putBytes("pinHash", oldPinHash, 32) != 32) metaRestored = false; }
+          else if (prefs.isKey("pinHash") && !prefs.remove("pinHash")) metaRestored = false;
+          if (oldHasPinRet) { if (prefs.putUChar("pinRet", oldPinRet) != 1U) metaRestored = false; }
+          else if (prefs.isKey("pinRet") && !prefs.remove("pinRet")) metaRestored = false;
+        }
+        if (metaRestored && rgenWritten) {
           rgenRestored = oldHasRgen
                              ? (prefs.putUInt("rgen", oldRgen) == sizeof(uint32_t))
                              : (!prefs.isKey("rgen") || prefs.remove("rgen"));
         }
-        if (seedWritten) {
-          if (rgenRestored) {
-            seedRestored = oldHasSeed
-                               ? (prefs.putBytes("msecret", oldSeed, 32) == 32)
-                               : (!prefs.isKey("msecret") || prefs.remove("msecret"));
-          } else {
-            seedRestored = false; // 保留 msecret=newSeed 與 rgen=targetRgen 讓重開機一致向前完成修復
-          }
-        }
-        rollbackOk = rgenRestored && seedRestored;
-        if (rgenRestored && seedRestored) {
-          if (oldHasBkPol) { if (prefs.putUChar("bkpol", oldBkPol) != 1U) rollbackOk = false; }
-          else if (prefs.isKey("bkpol") && !prefs.remove("bkpol")) rollbackOk = false;
-          if (oldHasSignCnt) { if (prefs.putUInt("signcnt", oldSignCnt) != sizeof(uint32_t)) rollbackOk = false; }
-          else if (prefs.isKey("signcnt") && !prefs.remove("signcnt")) rollbackOk = false;
-          if (oldHasPinSet) { if (prefs.putBool("pinSet", oldPinSet) != 1U) rollbackOk = false; }
-          else if (prefs.isKey("pinSet") && !prefs.remove("pinSet")) rollbackOk = false;
-          if (oldHasPinHash) { if (prefs.putBytes("pinHash", oldPinHash, 32) != 32) rollbackOk = false; }
-          else if (prefs.isKey("pinHash") && !prefs.remove("pinHash")) rollbackOk = false;
-          if (oldHasPinRet) { if (prefs.putUChar("pinRet", oldPinRet) != 1U) rollbackOk = false; }
-          else if (prefs.isKey("pinRet") && !prefs.remove("pinRet")) rollbackOk = false;
+        if (metaRestored && rgenRestored && seedWritten) {
+          seedRestored = oldHasSeed
+                             ? (prefs.putBytes("msecret", oldSeed, 32) == 32)
+                             : (!prefs.isKey("msecret") || prefs.remove("msecret"));
         }
       }
       prefs.end();
     }
     if (!prefOk) {
-      if (rgenRestored && rollbackOk) {
+      if (metaRestored && rgenRestored && seedRestored) {
         if (rollbackRk(movedNew)) {
           clearBackupDirLocked();
           clearImportDirLocked();
+        } else {
+          wipeOld();
+          showFatalError("FIDO RK rollback");
         }
-      } else if (rgenRestored) {
-        // rgen 已回滾至舊值但 msecret 或 bkpol/PIN 回滾失敗：停機防不一致狀態或政策降級
-        wipeOld();
-        showFatalError("FIDO NVS rollback");
-      } else {
-        // rgen=targetRgen 與 msecret=newSeed 已寫入但後續 NVS 欄位未完成：停機待下次開機向前補齊
+      } else if (!metaRestored || !rgenRestored) {
+        // 保留 msecret=newSeed、rgen=targetRgen、新 RK 與 .pending，停機待下次開機一致向前完成修復
         wipeOld();
         showFatalError("FIDO NVS pending");
+      } else {
+        // metadata 與 rgen 已回滾但 msecret 回滾失敗：停機防不一致狀態
+        wipeOld();
+        showFatalError("FIDO NVS rollback");
       }
       wipeOld();
       invalidateRkCacheLocked();
       return false;
     }
 
-    // 4. 先移除 .pending 標記再清除備份與暫存目錄；NVS 已提交故標記 outCommitted 並清 RAM 快取
+    // 4. 先清 /fido/rk_bak 舊檔再移除 .pending（確保若斷電仍可由 roll-forward 完成清理）
     if (outCommitted) *outCommitted = true;
     g_fidoClearAuthPending = true;
-    bool pendingRemoved = !LittleFS.exists(kPendingPath) || LittleFS.remove(kPendingPath);
     bool bakCleared = clearBackupDirLocked();
     clearImportDirLocked();
     wipeOld();
     invalidateRkCacheLocked();
-    return pendingRemoved && bakCleared;
+    return bakCleared;
   }
 
   void abortRestoreFido() {
@@ -2255,10 +2264,11 @@ private:
       bakSlotPath(i, bakPath, sizeof(bakPath));
       if (LittleFS.exists(bakPath) && !LittleFS.remove(bakPath)) ok = false;
     }
-    if (LittleFS.exists("/fido/rk_bak/.pending") && !LittleFS.remove("/fido/rk_bak/.pending")) {
+    if (LittleFS.exists("/fido/rk_bak/.pending.tmp") && !LittleFS.remove("/fido/rk_bak/.pending.tmp")) {
       ok = false;
     }
-    if (LittleFS.exists("/fido/rk_bak/.pending.tmp") && !LittleFS.remove("/fido/rk_bak/.pending.tmp")) {
+    // 僅在所有備份檔都已清除後才移除 .pending 標記，避免孤立的舊 RK 殘留於 flash
+    if (ok && LittleFS.exists("/fido/rk_bak/.pending") && !LittleFS.remove("/fido/rk_bak/.pending")) {
       ok = false;
     }
     return ok;
@@ -5577,16 +5587,17 @@ void performFactoryWipe() {
   if (webServerRunning) stopWebServer();
   {
     ScopedFsLock lock;
-    if (!LittleFS.format()) showFatalError("FS wipe failed");
+    // 先清 FIDO NVS，避免失敗時裝置已清 config/vault 而重開機誤進 MODE_FIRST_BOOT 卻殘留舊 FIDO seed/PIN
     Preferences prefs;
-    if (!prefs.begin("skey", false)) showFatalError("NVS wipe failed");
-    bool cleared = prefs.clear();
-    prefs.end();
-    if (!cleared) showFatalError("NVS clear failed");
     if (!prefs.begin("skey_fido", false)) showFatalError("FIDO NVS wipe failed");
     bool fidoCleared = prefs.clear();
     prefs.end();
     if (!fidoCleared) showFatalError("FIDO NVS clear fail");
+    if (!prefs.begin("skey", false)) showFatalError("NVS wipe failed");
+    bool cleared = prefs.clear();
+    prefs.end();
+    if (!cleared) showFatalError("NVS clear failed");
+    if (!LittleFS.format()) showFatalError("FS wipe failed");
   }
   skey::secureZero(deviceMasterKey, sizeof(deviceMasterKey));
   skey::secureZero(aesKey, sizeof(aesKey));
@@ -5628,7 +5639,7 @@ void setup() {
     showFatalError(postErr);
   }
   g_cryptoPostPassed = true;
-  g_fidoStore.recoverInterruptedRestore();
+  if (!g_fidoStore.recoverInterruptedRestore()) showFatalError("FIDO recovery");
   if (!g_fidoStore.ensureInitialized()) showFatalError("FIDO NVS init err");
 
   initDeviceKey();
