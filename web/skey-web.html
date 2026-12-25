@@ -428,6 +428,8 @@ async function startReadLoop(){
     }catch(e){
       if(readLoopActive) toast('USB 連線已中斷', 'err');
       readLoopActive = false;
+      rxBuf = '';
+      while(pendingResolvers.length) pendingResolvers.shift().reject(e || new Error('USB 連線已中斷'));
       break;
     }
   }
@@ -454,6 +456,7 @@ async function rpcUnlocked(payload, timeoutMs = 5000){
       const i = pendingResolvers.indexOf(entry);
       if(i >= 0) pendingResolvers.splice(i, 1);
       reject(new Error('裝置回應逾時'));
+      resetDisconnectedState('裝置回應逾時，已重設連線');
     }, timeoutMs);
     pendingResolvers.push(entry);
   });
@@ -769,12 +772,11 @@ async function saveAccount(){
   if(r.ok){ closeModal(); await loadAccounts(); toast(idStr ? '已更新帳號' : '已新增帳號', 'ok'); }
   else toast('儲存失敗：' + (r.err || 'unknown'), 'err');
 }
-async function logout(){
-  try{ if(device && device.opened && sessionToken) await rpc({ cmd: 'logout' }); }catch(_){}
+async function resetDisconnectedState(msg){
   readLoopActive = false; sessionToken = ''; clearInterval(clockTimer);
-  while(pendingResolvers.length) pendingResolvers.shift().reject(new Error('已中斷連線'));
-  try{ if(device && device.opened) await device.close(); }catch(_){}
-  device = null;
+  while(pendingResolvers.length) pendingResolvers.shift().reject(new Error(msg || '已中斷連線'));
+  const dev = device; device = null;
+  try{ if(dev && dev.opened) await dev.close(); }catch(_){}
   closeModal();
   accounts = []; fidoData = null; parsedBackup = null;
   rxBuf = ''; pinArr = []; updPin();
@@ -795,6 +797,10 @@ async function logout(){
   document.getElementById('connPill').className = 'pill';
   ['btnSync','btnLogout','clockPill'].forEach(i=>document.getElementById(i).classList.add('hidden'));
   showView('viewConnect');
+}
+async function logout(){
+  try{ if(device && device.opened && sessionToken) await rpc({ cmd: 'logout' }); }catch(_){}
+  await resetDisconnectedState('已中斷連線');
 }
 let parsedBackup = null;
 
@@ -1054,7 +1060,7 @@ async function applyBackup(){
       }
     }
     toast('請在 SKey 裝置上按 K3 確認還原...', 'ok', 10000);
-    const cr = await rpc({ cmd: 'backup_restore_commit' }, 35000);
+    const cr = await rpc({ cmd: 'backup_restore_commit' }, 45000);
     restoreStarted = false;
     if(!cr.ok){
       if(cr.err === 'denied') throw new Error('已在裝置端取消或逾時，未寫入還原資料');

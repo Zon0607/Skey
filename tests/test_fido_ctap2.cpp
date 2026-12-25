@@ -1552,7 +1552,36 @@ static void testSecurityHardening() {
     assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
   }
 
-  printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window, lock/perms/proto/excludeList, fail-closed retries, >8 discoverable RKs, multi-match allowList)\n");
+  // 15. Proactive tick() expiration prevents 24.85-day signed int32 wraparound re-validation
+  {
+    pin.negotiate(crypto, engine, 2);
+    assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 13000) == CTAP2_OK);
+    auto gaPinTick = pin.mac(crypto, pin.token, gaCdh, 32);
+    auto gaTickReq = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                          false, true, &gaPinTick, 2);
+    engine.tick(13000U + PIN_TOKEN_TTL_MS - 1U);
+    assert(engine.handleCbor(1, gaTickReq.data(), gaTickReq.size(), resp, sizeof(resp), respLen,
+                             13000U + PIN_TOKEN_TTL_MS - 1U));
+    assert(resp[0] == CTAP2_OK);
+
+    engine.tick(13000U + PIN_TOKEN_TTL_MS);
+    uint32_t wrappedPinNow = 13000U + PIN_TOKEN_TTL_MS + 0x80000000UL;
+    assert(engine.handleCbor(1, gaTickReq.data(), gaTickReq.size(), resp, sizeof(resp), respLen,
+                             wrappedPinNow));
+    assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
+
+    // Multi-match GetNextAssertion queue cleared proactively by tick()
+    auto gaManyTick = buildGetAssertionReq("many.example.com", gaCdh, nullptr, 0, false, true);
+    assert(engine.handleCbor(1, gaManyTick.data(), gaManyTick.size(), resp, sizeof(resp), respLen, 14000U));
+    assert(resp[0] == CTAP2_OK);
+    engine.tick(14000U + NEXT_ASSERT_TTL_MS);
+    uint32_t wrappedGaNow = 14000U + NEXT_ASSERT_TTL_MS + 0x80000000UL;
+    uint8_t nextReq[1] = {CTAP2_CMD_GET_NEXT_ASSERTION};
+    assert(engine.handleCbor(1, nextReq, 1, resp, sizeof(resp), respLen, wrappedGaNow));
+    assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
+  }
+
+  printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window, lock/perms/proto/excludeList, fail-closed retries, >8 discoverable RKs, multi-match allowList, proactive tick expiry)\n");
 }
 
 int main(int argc, char** argv) {

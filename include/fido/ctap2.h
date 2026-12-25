@@ -256,8 +256,15 @@ public:
   }
 
   // 追蹤開機後 10 秒 Reset 視窗（防止 millis() 49.7 天回捲後重新開啟 Reset）
+  // 並主動清除已逾期的 pinToken / GetNextAssertion 暫存（防 RAM 殘留與 24.85 天號誌回捲誤判）
   void tick(uint32_t nowMs) {
     if (nowMs > RESET_WINDOW_MS) resetWindowClosed_ = true;
+    if (pinTokenValid_ && static_cast<int32_t>(pinTokenExpiryMs_ - nowMs) <= 0) {
+      clearPinToken();
+    }
+    if (pendingCount_ > 0 && static_cast<int32_t>(pendingExpiry_ - nowMs) <= 0) {
+      clearPendingAssertions();
+    }
   }
 
   // 清除待續傳的 GetNextAssertion 與 CredentialManagement 列舉快取（不重置重試鎖定）

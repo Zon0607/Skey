@@ -819,6 +819,7 @@ void notePinSuccess() {
 
 void invalidateWebSession();
 static void invalidateWebUsbSession();
+static void cancelActiveFidoPrompt();
 
 void notePinFailure() {
   pinFailCount++;
@@ -829,6 +830,7 @@ void notePinFailure() {
   if (lockMs > 0 || pinLocked) {
     invalidateWebSession();
     invalidateWebUsbSession();
+    cancelActiveFidoPrompt();
   }
 }
 
@@ -1445,22 +1447,25 @@ public:
   }
 
   bool setBackupPolicy(skey::fido::BackupPolicy p) {
-    {
-      ScopedFsLock lock;
-      if (getBackupPolicyLocked() == p) return true;
-      if (residentKeyCountLocked() > 0) return false; // 僅空憑證庫允許切換備份語意
-    }
-    // 切換策略必須輪換 msecret 並清 signcnt/PIN，防止匯出切換前既有的 HARDWARE_BOUND stateless 金鑰
-    if (!resetAll()) return false;
+    g_fidoBusyExternal = true;
     bool ok = false;
     {
       ScopedFsLock lock;
-      Preferences prefs;
-      if (!prefs.begin("skey_fido", false)) return false;
-      ok = (prefs.putUChar("bkpol", static_cast<uint8_t>(p)) == 1U);
-      prefs.end();
+      if (getBackupPolicyLocked() == p) {
+        ok = true;
+      } else if (residentKeyCountLocked() > 0) {
+        ok = false; // 僅空憑證庫允許切換備份語意
+      } else if (resetAllLocked()) {
+        // 切換策略必須輪換 msecret 並清 signcnt/PIN，防止匯出切換前既有的 HARDWARE_BOUND stateless 金鑰
+        g_fidoClearAuthPending = true;
+        Preferences prefs;
+        if (prefs.begin("skey_fido", false)) {
+          ok = (prefs.putUChar("bkpol", static_cast<uint8_t>(p)) == 1U);
+          prefs.end();
+        }
+      }
     }
-    if (ok) g_fidoClearAuthPending = true;
+    g_fidoBusyExternal = false;
     return ok;
   }
 
@@ -1845,14 +1850,21 @@ public:
       } else {
         // NVS msecret/rgen 已原子提交：冪等補齊剩餘 NVS 欄位（bkpol/signcnt/清舊 PIN）
         Preferences prefs;
-        if (prefs.begin("skey_fido", false)) {
-          if (hasTargetRgen) prefs.putUInt("rgen", targetRgen);
-          prefs.putUChar("bkpol", 1U);
-          prefs.putUInt("signcnt", 0U);
-          if (prefs.isKey("pinSet"))  prefs.remove("pinSet");
-          if (prefs.isKey("pinHash")) prefs.remove("pinHash");
-          if (prefs.isKey("pinRet"))  prefs.remove("pinRet");
-          prefs.end();
+        if (!prefs.begin("skey_fido", false)) {
+          invalidateRkCacheLocked();
+          return;
+        }
+        bool ok = true;
+        if (hasTargetRgen) ok = ok && (prefs.putUInt("rgen", targetRgen) == sizeof(uint32_t));
+        ok = ok && (prefs.putUChar("bkpol", 1U) == 1U);
+        ok = ok && (prefs.putUInt("signcnt", 0U) == sizeof(uint32_t));
+        if (ok && prefs.isKey("pinSet"))  ok = prefs.remove("pinSet");
+        if (ok && prefs.isKey("pinHash")) ok = prefs.remove("pinHash");
+        if (ok && prefs.isKey("pinRet"))  ok = prefs.remove("pinRet");
+        prefs.end();
+        if (!ok) {
+          invalidateRkCacheLocked();
+          return;
         }
       }
     } else {
@@ -1891,6 +1903,17 @@ public:
       }
     }
 
+    // 確保 "skey_fido" namespace 與 msecret 存在，避免全新／已抹除裝置讀取失敗導致 pendingHash 全 0
+    {
+      uint8_t initSeed[32] = {0};
+      bool ready = getMasterSecretLocked(initSeed);
+      skey::secureZero(initSeed, sizeof(initSeed));
+      if (!ready) {
+        clearImportDirLocked();
+        return false;
+      }
+    }
+
     // 備份目前 NVS 狀態（供失敗回滾）
     uint8_t oldSeed[32] = {0}, oldPinHash[32] = {0};
     bool oldHasSeed = false, oldHasBkPol = false, oldHasSignCnt = false, oldHasRgen = false;
@@ -1899,16 +1922,18 @@ public:
     uint32_t oldSignCnt = 0, oldRgen = 0;
     {
       Preferences prefs;
-      if (prefs.begin("skey_fido", true)) {
-        oldHasSeed = (prefs.getBytes("msecret", oldSeed, 32) == 32);
-        if (prefs.isKey("bkpol")) { oldBkPol = prefs.getUChar("bkpol", 0); oldHasBkPol = true; }
-        if (prefs.isKey("signcnt")) { oldSignCnt = prefs.getUInt("signcnt", 0); oldHasSignCnt = true; }
-        if (prefs.isKey("rgen")) { oldRgen = prefs.getUInt("rgen", 0); oldHasRgen = true; }
-        if (prefs.isKey("pinSet")) { oldPinSet = prefs.getBool("pinSet", false); oldHasPinSet = true; }
-        oldHasPinHash = (prefs.getBytes("pinHash", oldPinHash, 32) == 32);
-        if (prefs.isKey("pinRet")) { oldPinRet = prefs.getUChar("pinRet", 0); oldHasPinRet = true; }
-        prefs.end();
+      if (!prefs.begin("skey_fido", true)) {
+        clearImportDirLocked();
+        return false;
       }
+      oldHasSeed = (prefs.getBytes("msecret", oldSeed, 32) == 32);
+      if (prefs.isKey("bkpol")) { oldBkPol = prefs.getUChar("bkpol", 0); oldHasBkPol = true; }
+      if (prefs.isKey("signcnt")) { oldSignCnt = prefs.getUInt("signcnt", 0); oldHasSignCnt = true; }
+      if (prefs.isKey("rgen")) { oldRgen = prefs.getUInt("rgen", 0); oldHasRgen = true; }
+      if (prefs.isKey("pinSet")) { oldPinSet = prefs.getBool("pinSet", false); oldHasPinSet = true; }
+      oldHasPinHash = (prefs.getBytes("pinHash", oldPinHash, 32) == 32);
+      if (prefs.isKey("pinRet")) { oldPinRet = prefs.getUChar("pinRet", 0); oldHasPinRet = true; }
+      prefs.end();
     }
     uint32_t targetRgen = oldRgen + 1U;
     if (targetRgen == 0U) targetRgen = 1U;
@@ -1917,6 +1942,11 @@ public:
       skey::secureZero(oldSeed, sizeof(oldSeed));
       skey::secureZero(oldPinHash, sizeof(oldPinHash));
     };
+    if (!oldHasSeed) {
+      wipeOld();
+      clearImportDirLocked();
+      return false;
+    }
 
     clearBackupDirLocked();
     uint8_t pendingHash[32] = {0};
@@ -2084,6 +2114,11 @@ public:
 
   bool resetAll() override {
     ScopedFsLock lock;
+    return resetAllLocked();
+  }
+
+private:
+  bool resetAllLocked() {
     char path[24];
     for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
       slotPath(i, path, sizeof(path));
@@ -2105,8 +2140,6 @@ public:
     prefs.end();
     return cleared;
   }
-
-private:
   static void slotPath(size_t slot, char* buf, size_t bufLen) {
     snprintf(buf, bufLen, "/fido/rk/%02u.enc", static_cast<unsigned>(slot));
   }
@@ -4214,6 +4247,7 @@ void initWebServerRoutes() {
 
 void startWebServer() {
   if (webServerRunning) return;
+  cancelActiveFidoPrompt();
   if (cfg.apFixedMode) {
     String decPw = cfg.apFixedPwEnc[0] ? decrypt(String(cfg.apFixedPwEnc)) : String("");
     ScopedStringWipe wp{decPw};
@@ -5422,10 +5456,10 @@ void performFactoryWipe() {
     bool cleared = prefs.clear();
     prefs.end();
     if (!cleared) showFatalError("NVS clear failed");
-    if (prefs.begin("skey_fido", false)) {
-      prefs.clear();
-      prefs.end();
-    }
+    if (!prefs.begin("skey_fido", false)) showFatalError("FIDO NVS wipe failed");
+    bool fidoCleared = prefs.clear();
+    prefs.end();
+    if (!fidoCleared) showFatalError("FIDO NVS clear fail");
   }
   skey::secureZero(deviceMasterKey, sizeof(deviceMasterKey));
   skey::secureZero(aesKey, sizeof(aesKey));
@@ -5631,6 +5665,11 @@ void loop() {
   static bool fidoWaitRelease = false;
   FidoPromptSnapshot fidoSnap;
   snapshotFidoPrompt(fidoSnap);
+  bool fidoBlocked = pinLocked || rcWipePending || isLockActive(pinLockUntil, millis());
+  if (fidoSnap.active && fidoBlocked) {
+    cancelActiveFidoPrompt();
+    fidoSnap.active = false;
+  }
   if (fidoSnap.active && (currentMode != MODE_FIDO_PROMPT || fidoSnap.seq != fidoDrawnSeq)) {
     if (currentMode != MODE_FIDO_PROMPT) fidoReturnMode = currentMode;
     currentMode = MODE_FIDO_PROMPT;
@@ -5651,7 +5690,7 @@ void loop() {
 
   if (currentMode == MODE_FIDO_PROMPT) {
     if (!fidoSnap.active) {
-      currentMode = fidoReturnMode;
+      currentMode = pinLocked ? MODE_PIN_LOCKED : fidoReturnMode;
       lastDrawnMode = -1;
       markOledDirty();
       return;
