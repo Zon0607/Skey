@@ -43,6 +43,11 @@ static const uint8_t kFidoReportDescriptor[34] = {
 };
 
 static constexpr size_t   kFidoPktSize    = 64;
+
+static inline void wipeBuf(void* p, size_t n) {
+  volatile uint8_t* z = static_cast<volatile uint8_t*>(p);
+  for (size_t i = 0; i < n; ++i) z[i] = 0;
+}
 static constexpr size_t   kRxQueueDepth   = 16;
 static constexpr size_t   kTxQueueDepth   = 32;
 static constexpr uint8_t  kInvalidItfNum  = 0xFF;
@@ -195,11 +200,11 @@ static bool ctaphid_control_xfer_cb(uint8_t rhport, uint8_t stage,
                                  ? request->wLength
                                  : kFidoPktSize;
             memcpy(pkt, s_ctrlRxBuf, copyLen);
-            volatile uint8_t* z = s_ctrlRxBuf;
-            for (size_t i = 0; i < sizeof(s_ctrlRxBuf); ++i) z[i] = 0;
+            wipeBuf(s_ctrlRxBuf, sizeof(s_ctrlRxBuf));
             if (xQueueSend(s_rxQueue, pkt, 0) == pdTRUE) {
               s_rxCount = s_rxCount + 1;
             }
+            wipeBuf(pkt, sizeof(pkt));
           }
           return true;
         }
@@ -220,9 +225,11 @@ static bool ctaphid_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t resul
       uint8_t pkt[kFidoPktSize] = {0};
       size_t copyLen = (xferred_bytes < kFidoPktSize) ? xferred_bytes : kFidoPktSize;
       memcpy(pkt, s_rxDmaBuf, copyLen);
+      wipeBuf(s_rxDmaBuf, sizeof(s_rxDmaBuf));
       if (xQueueSend(s_rxQueue, pkt, 0) == pdTRUE) {
         s_rxCount = s_rxCount + 1;
       }
+      wipeBuf(pkt, sizeof(pkt));
     }
     if (s_mounted && s_epOut != 0) {
       usbd_edpt_xfer(rhport, s_epOut, s_rxDmaBuf, kFidoPktSize);

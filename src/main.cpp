@@ -226,6 +226,21 @@ static volatile bool webServerRunning     = false;
 // FIDO2 CTAPHID M0 狀態
 static volatile bool g_fidoWinkPending    = false;
 static SemaphoreHandle_t g_fsMutex        = nullptr;
+static SemaphoreHandle_t g_fidoOpMutex    = nullptr; // 鎖順序：g_fidoOpMutex -> g_fsMutex -> g_fidoPromptMux
+
+struct ScopedFidoOpLock {
+  bool locked = false;
+  ScopedFidoOpLock() {
+    if (g_fidoOpMutex) {
+      locked = (xSemaphoreTake(g_fidoOpMutex, portMAX_DELAY) == pdTRUE);
+    }
+  }
+  ~ScopedFidoOpLock() {
+    if (locked && g_fidoOpMutex) {
+      xSemaphoreGive(g_fidoOpMutex);
+    }
+  }
+};
 
 struct ScopedFsLock {
   bool locked = false;
@@ -1130,10 +1145,10 @@ void loadAccounts() {
   }
 }
 
-bool saveAccounts() {
+bool saveAccountsListTo(const std::vector<Account>& list, const char* finalPath, const char* tmpPath) {
   JsonDocument doc;
   JsonArray arr = doc.to<JsonArray>();
-  for (auto& a : accounts) {
+  for (const auto& a : list) {
     JsonObject o = arr.add<JsonObject>();
     o["id"] = a.id;
     o["lb"] = a.lb;
@@ -1141,7 +1156,11 @@ bool saveAccounts() {
     o["un"] = a.un;
     o["pw"] = a.pw;
   }
-  return writeJsonAtomic("/vault.json", "/vault.tmp", doc);
+  return writeJsonAtomic(finalPath, tmpPath, doc);
+}
+
+bool saveAccounts() {
+  return saveAccountsListTo(accounts, "/vault.json", "/vault.tmp");
 }
 
 // ============================================================
@@ -1388,6 +1407,16 @@ static void setFidoPromptAllowed(bool allowed) {
   portEXIT_CRITICAL(&g_fidoPromptMux);
 }
 
+struct ScopedFidoBusy {
+  ScopedFidoBusy() {
+    g_fidoBusyExternal = true;
+    setFidoPromptAllowed(false);
+  }
+  ~ScopedFidoBusy() {
+    g_fidoBusyExternal = false;
+  }
+};
+
 static bool isFidoPromptActive() {
   portENTER_CRITICAL(&g_fidoPromptMux);
   bool active = g_fidoPromptState.active;
@@ -1449,7 +1478,8 @@ public:
   }
 
   bool setBackupPolicy(skey::fido::BackupPolicy p) {
-    g_fidoBusyExternal = true;
+    ScopedFidoBusy busyGuard;
+    ScopedFidoOpLock opLock;
     bool ok = false;
     {
       ScopedFsLock lock;
@@ -1470,7 +1500,6 @@ public:
         }
       }
     }
-    g_fidoBusyExternal = false;
     return ok;
   }
 
@@ -1878,6 +1907,7 @@ public:
             if (!LittleFS.rename(bakPath, path)) restoreOk = false;
           }
         }
+        if (!discardPendingVaultLocked()) restoreOk = false;
         if (!restoreOk) {
           // 任一檔案還原失敗時保留 /fido/rk_bak 與 .pending，留待下次開機重試
           invalidateRkCacheLocked();
@@ -1898,7 +1928,7 @@ public:
         if (ok && prefs.isKey("pinHash")) ok = prefs.remove("pinHash");
         if (ok && prefs.isKey("pinRet"))  ok = prefs.remove("pinRet");
         prefs.end();
-        if (!ok) {
+        if (!ok || !applyPendingVaultLocked()) {
           invalidateRkCacheLocked();
           return false;
         }
@@ -1916,6 +1946,7 @@ public:
           if (!LittleFS.rename(bakPath, path)) restoreOk = false;
         }
       }
+      if (!discardPendingVaultLocked()) restoreOk = false;
       if (!restoreOk) {
         invalidateRkCacheLocked();
         return false;
@@ -1930,6 +1961,8 @@ public:
   bool commitRestoreFido(const uint8_t seed[32], size_t stagedCount, bool* outCommitted = nullptr) {
     if (outCommitted) *outCommitted = false;
     if (!seed || stagedCount > MAX_RK_SLOTS) return false;
+    ScopedFidoBusy busyGuard;
+    ScopedFidoOpLock opLock;
     ScopedFsLock lock;
     static constexpr const char* kPendingPath = "/fido/rk_bak/.pending";
     if (LittleFS.exists(kPendingPath)) {
@@ -2059,6 +2092,7 @@ public:
             showFatalError("FIDO bak cleanup");
           }
           clearImportDirLocked();
+          (void)discardPendingVaultLocked();
           wipeOld();
           invalidateRkCacheLocked();
           return false;
@@ -2105,6 +2139,7 @@ public:
           showFatalError("FIDO bak cleanup");
         }
         clearImportDirLocked();
+        (void)discardPendingVaultLocked();
         wipeOld();
         invalidateRkCacheLocked();
         return false;
@@ -2126,6 +2161,7 @@ public:
             showFatalError("FIDO bak cleanup");
           }
           clearImportDirLocked();
+          (void)discardPendingVaultLocked();
           wipeOld();
           invalidateRkCacheLocked();
           return false;
@@ -2192,6 +2228,7 @@ public:
             showFatalError("FIDO bak cleanup");
           }
           clearImportDirLocked();
+          (void)discardPendingVaultLocked();
         } else {
           wipeOld();
           showFatalError("FIDO RK rollback");
@@ -2210,19 +2247,21 @@ public:
       return false;
     }
 
-    // 4. 先清 /fido/rk_bak 舊檔再移除 .pending（確保若斷電仍可由 roll-forward 完成清理）
+    // 4. 先套用 /vault.restore，再清 /fido/rk_bak 舊檔並最後移除 .pending（確保若斷電仍可由 roll-forward 完成修復）
     if (outCommitted) *outCommitted = true;
     g_fidoClearAuthPending = true;
-    bool bakCleared = clearBackupDirLocked();
+    bool vaultOk = applyPendingVaultLocked();
+    bool bakCleared = vaultOk ? clearBackupDirLocked() : false;
     clearImportDirLocked();
     wipeOld();
     invalidateRkCacheLocked();
-    return bakCleared;
+    return vaultOk && bakCleared;
   }
 
   void abortRestoreFido() {
     ScopedFsLock lock;
     clearImportDirLocked();
+    (void)discardPendingVaultLocked();
   }
 
   bool resetAll() override {
@@ -2231,6 +2270,18 @@ public:
   }
 
 private:
+  static constexpr const char* kVaultRestorePath = "/vault.restore";
+
+  static bool applyPendingVaultLocked() {
+    if (!LittleFS.exists(kVaultRestorePath)) return true;
+    if (LittleFS.exists("/vault.json") && !LittleFS.remove("/vault.json")) return false;
+    return LittleFS.rename(kVaultRestorePath, "/vault.json");
+  }
+
+  static bool discardPendingVaultLocked() {
+    return !LittleFS.exists(kVaultRestorePath) || LittleFS.remove(kVaultRestorePath);
+  }
+
   bool resetAllLocked() {
     Preferences prefs;
     if (!prefs.begin("skey_fido", false)) return false;
@@ -2244,6 +2295,7 @@ private:
       fsOk = false;
     }
     clearImportDirLocked();
+    if (!discardPendingVaultLocked()) fsOk = false;
     if (!clearBackupDirLocked()) fsOk = false;
     invalidateRkCacheLocked();
     if (!fsOk) {
@@ -2501,6 +2553,7 @@ public:
     uint32_t mySeq = 0;
     portENTER_CRITICAL(&g_fidoPromptMux);
     if (!g_fidoPromptAllowed.load() || g_webUsbPromptActive.load() ||
+        g_fidoBusyExternal.load() || webUsbRestoreFido.load() ||
         !cfg.isInitialized || pinLocked || rcWipePending || webServerRunning ||
         isLockActive(pinLockUntil, startMs)) {
       portEXIT_CRITICAL(&g_fidoPromptMux);
@@ -2589,6 +2642,18 @@ static skey::fido::Ctap2Engine g_ctap2(g_fidoCrypto, g_fidoStore, g_fidoPrompt);
 
 static bool fidoCborCb(uint32_t cid, const uint8_t* req, size_t reqLen,
                        uint8_t* resp, size_t maxResp, size_t& outRespLen, void*) {
+  ScopedFidoOpLock opLock;
+  if (g_fidoClearAuthPending) {
+    g_fidoClearAuthPending = false;
+    g_fidoClearCachesPending = false;
+    g_ctap2.clearAuthAndSessionCaches();
+  } else if (g_fidoClearCachesPending) {
+    g_fidoClearCachesPending = false;
+    g_ctap2.clearSessionCaches();
+  }
+  if (webServerRunning || g_fidoBusyExternal || g_webUsbPromptActive || webUsbRestoreFido) {
+    return false;
+  }
   uint32_t nowMs = static_cast<uint32_t>(millis());
   g_ctap2.setLocked(!cfg.isInitialized || pinLocked || rcWipePending ||
                     isLockActive(pinLockUntil, nowMs));
@@ -2818,8 +2883,13 @@ void drawFidoPrompt(const FidoPromptSnapshot& snap) {
   u8g2.drawHLine(0, 13, 128);
 
   char rpDisp[22];
-  strncpy(rpDisp, snap.rpId, sizeof(rpDisp) - 1);
-  rpDisp[sizeof(rpDisp) - 1] = '\0';
+  size_t rpLen = strlen(snap.rpId);
+  if (rpLen > 21) {
+    snprintf(rpDisp, sizeof(rpDisp), "..%s", snap.rpId + (rpLen - 19));
+  } else {
+    strncpy(rpDisp, snap.rpId, sizeof(rpDisp) - 1);
+    rpDisp[sizeof(rpDisp) - 1] = '\0';
+  }
   u8g2.setFont(u8g2_font_6x10_tf);
   int rw = u8g2.getStrWidth(rpDisp);
   u8g2.drawStr((rw < 126) ? (128 - rw) / 2 : 1, 29, rpDisp);
@@ -3141,6 +3211,7 @@ void drawConfig() {
       for (uint8_t x = 0; x < q.size; x++)
         if (qrcode_getModule(&q, x, y))
           u8g2.drawBox(offX + x * scale, offY + y * scale, scale, scale);
+    skey::secureZero(qd, sizeof(qd));
     u8g2.setDrawColor(1);
     u8g2.setFont(u8g2_font_4x6_tf);
     u8g2.drawStr(2, 10, "WiFi");
@@ -4330,6 +4401,11 @@ void handleWebApPw() {
     } else {
       server.sendHeader("Location", "/manage?msg=ap_saved", true);
     }
+    server.send(302, "text/plain", "");
+    return;
+  }
+  if (mode != "fix") {
+    server.sendHeader("Location", "/manage?err=ap_pw", true);
     server.send(302, "text/plain", "");
     return;
   }
@@ -5549,39 +5625,52 @@ static void handleWebUsbLoop() {
       sendWebUsbJson(resp); return;
     }
     bool ok = true;
-    std::vector<Account> oldAcc;
-    int oldIdx = currentAccIdx;
-    bool accCommitted = false;
-    if (webUsbRestoreAccounts) {
-      oldAcc = accounts;
+    bool rollbackFailed = false;
+    bool fidoCommitted = false;
+    bool fidoCleanupFailed = false;
+    if (webUsbRestoreFido) {
+      // 合併還原時先將 Vault 寫入 /vault.restore，綁定 commitRestoreFido() 的 .pending 提交點避免 split-brain
+      if (webUsbRestoreAccounts) {
+        for (auto& a : webUsbRestoreAccStage) {
+          a.id = allocateAccountId();
+        }
+        ok = saveAccountsListTo(webUsbRestoreAccStage, "/vault.restore", "/vault.tmp");
+      } else {
+        ScopedFsLock lock;
+        if (LittleFS.exists("/vault.restore") && !LittleFS.remove("/vault.restore")) {
+          ok = false;
+        }
+      }
+      if (ok) {
+        ok = g_fidoStore.commitRestoreFido(webUsbRestoreSeed, webUsbRestoreRkCount, &fidoCommitted);
+        g_fidoClearAuthPending = true;
+        if (ok) {
+          if (webUsbRestoreAccounts) {
+            accounts = std::move(webUsbRestoreAccStage);
+            if (currentAccIdx >= (int)accounts.size()) currentAccIdx = max(0, (int)accounts.size() - 1);
+          }
+        } else if (fidoCommitted) {
+          fidoCleanupFailed = true;
+        } else {
+          ScopedFsLock lock;
+          if (LittleFS.exists("/vault.restore")) LittleFS.remove("/vault.restore");
+        }
+      } else {
+        ScopedFsLock lock;
+        if (LittleFS.exists("/vault.restore")) LittleFS.remove("/vault.restore");
+      }
+    } else if (webUsbRestoreAccounts) {
+      std::vector<Account> oldAcc = accounts;
+      int oldIdx = currentAccIdx;
       for (auto& a : webUsbRestoreAccStage) {
         a.id = allocateAccountId();
       }
       accounts = webUsbRestoreAccStage;
       if (currentAccIdx >= (int)accounts.size()) currentAccIdx = max(0, (int)accounts.size() - 1);
-      if (saveAccounts()) {
-        accCommitted = true;
-      } else {
-        accounts = oldAcc;
-        currentAccIdx = oldIdx;
-        ok = false;
-      }
-    }
-    bool rollbackFailed = false;
-    bool fidoCommitted = false;
-    bool fidoCleanupFailed = false;
-    if (ok && webUsbRestoreFido) {
-      ok = g_fidoStore.commitRestoreFido(webUsbRestoreSeed, webUsbRestoreRkCount, &fidoCommitted);
-      g_fidoClearAuthPending = true;
-      if (!ok && fidoCommitted) {
-        fidoCleanupFailed = true;
-      } else if (!ok && accCommitted) {
+      if (!saveAccounts()) {
         accounts = std::move(oldAcc);
         currentAccIdx = oldIdx;
-        if (!saveAccounts()) {
-          loadAccounts();
-          rollbackFailed = true;
-        }
+        ok = false;
       }
     }
     resetWebUsbRestoreState();
@@ -5613,6 +5702,7 @@ void performFactoryWipe() {
   setFidoPromptAllowed(false);
   if (webServerRunning) stopWebServer();
   {
+    ScopedFidoOpLock opLock;
     ScopedFsLock lock;
     // 先清 FIDO NVS，避免失敗時裝置已清 config/vault 而重開機誤進 MODE_FIRST_BOOT 卻殘留舊 FIDO seed/PIN
     Preferences prefs;
@@ -5657,6 +5747,8 @@ void setup() {
   if (!LittleFS.begin(true)) showFatalError("LittleFS failed");
   g_fsMutex = xSemaphoreCreateMutex();
   if (!g_fsMutex) showFatalError("FS mutex failed");
+  g_fidoOpMutex = xSemaphoreCreateMutex();
+  if (!g_fidoOpMutex) showFatalError("FIDO mutex failed");
 
   auto postRc = skey::fido::runCryptoSelfTest(g_fidoCrypto);
   g_cryptoPostCode = static_cast<uint8_t>(postRc);
