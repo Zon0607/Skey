@@ -100,10 +100,10 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
     (void)pServer;
     g_connHandle = desc->conn_handle;
     g_peerConnected = true;
-    g_linkEncrypted = false;
+    // 已綁定裝置由 Central 主動送 LL_ENC_REQ 恢復加密；不在此呼叫 startSecurity 避免與重連競態
+    g_linkEncrypted = desc->sec_state.encrypted &&
+                      (desc->sec_state.authenticated || desc->sec_state.bonded);
     g_bleHostLeds = 0;
-    // 主動啟動安全配對／加密（若已綁定則直接恢復加密）
-    NimBLEDevice::startSecurity(desc->conn_handle);
   }
 
   void onDisconnect(NimBLEServer* pServer, ble_gap_conn_desc* desc) override {
@@ -114,9 +114,7 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
     g_linkEncrypted = false;
     g_bleHostLeds = 0;
     skeyBleKbdCancelPairPrompt();
-    if (g_bleRunning) {
-      NimBLEDevice::startAdvertising();
-    }
+    // NimBLEServer::m_advertiseOnDisconnect 預設為 true，返回後會自動重啟廣播
   }
 
   void onAuthenticationComplete(ble_gap_conn_desc* desc) override {
@@ -126,7 +124,8 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
     }
     portEXIT_CRITICAL(&g_bleMux);
 
-    if (desc->sec_state.encrypted && desc->sec_state.authenticated) {
+    if (desc->sec_state.encrypted &&
+        (desc->sec_state.authenticated || desc->sec_state.bonded)) {
       g_linkEncrypted = true;
       g_cachedBondCount = NimBLEDevice::getNumBonds();
     } else {
@@ -224,7 +223,7 @@ bool skeyBleKbdStart() {
   g_bleHid = new NimBLEHIDDevice(g_bleServer);
   g_bleHid->manufacturer()->setValue("SKey");
   g_bleHid->pnp(0x02, 0x303A, 0x40B1, 0x0310);
-  g_bleHid->hidInfo(0x00, 0x01);
+  g_bleHid->hidInfo(0x00, 0x03); // RemoteWake (bit0) | NormallyConnectable (bit1)
   g_bleHid->reportMap(const_cast<uint8_t*>(kBleKeyboardReportMap),
                       static_cast<uint16_t>(sizeof(kBleKeyboardReportMap)));
 
@@ -240,6 +239,8 @@ bool skeyBleKbdStart() {
   pAdv->setAppearance(HID_KEYBOARD);
   pAdv->addServiceUUID(g_bleHid->hidService()->getUUID());
   pAdv->setScanResponse(true);
+  pAdv->setMinPreferred(0x06);
+  pAdv->setMaxPreferred(0x12);
   pAdv->start();
 
   g_peerConnected = false;

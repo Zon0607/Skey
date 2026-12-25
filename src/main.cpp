@@ -3151,6 +3151,10 @@ void drawBrowse(uint32_t totpEpoch) {
   if (totpEpoch == 0) {
     u8g2.setFont(u8g2_font_6x10_tf);
     u8g2.drawStr(18, 46, "RTC Read Error");
+    if (btOn) {
+      u8g2.setFont(u8g2_font_4x6_tf);
+      u8g2.drawStr(98, 59, btConn ? "BT" : "bt");
+    }
     if (fidoOnly) {
       u8g2.setFont(u8g2_font_4x6_tf);
       u8g2.drawStr(42, 60, "FIDO-Only");
@@ -3176,6 +3180,10 @@ void drawBrowse(uint32_t totpEpoch) {
     } else {
       u8g2.setFont(u8g2_font_6x10_tf);
       u8g2.drawStr(21, 46, secret.isEmpty() ? "No TOTP Key" : "Invalid TOTP Key");
+      if (btOn) {
+        u8g2.setFont(u8g2_font_4x6_tf);
+        u8g2.drawStr(98, 59, btConn ? "BT" : "bt");
+      }
       if (fidoOnly) {
         u8g2.setFont(u8g2_font_4x6_tf);
         u8g2.drawStr(42, 60, "FIDO-Only");
@@ -6170,6 +6178,15 @@ void loop() {
     recordActivity();
     wakeOled();
     feedback(120, 0x00AAFF);
+  }
+  static bool lastBleConn = false;
+  static bool lastBleRun  = false;
+  bool curBleConn = skeyBleKbdIsConnected();
+  bool curBleRun  = skeyBleKbdIsRunning();
+  if (curBleConn != lastBleConn || curBleRun != lastBleRun) {
+    lastBleConn = curBleConn;
+    lastBleRun = curBleRun;
+    markOledDirty();
   }
 
   if (currentMode == MODE_CONFIG || currentMode == MODE_WEB_CONNECTED) {
