@@ -367,7 +367,14 @@ private:
   static void copyTruncated(char* dst, size_t dstSize, const char* src, size_t srcLen) {
     if (!dst || dstSize == 0) return;
     size_t n = (srcLen < dstSize - 1) ? srcLen : (dstSize - 1);
-    if (src && n > 0) memcpy(dst, src, n);
+    if (src && n > 0) {
+      if (srcLen >= dstSize) {
+        while (n > 0 && (static_cast<uint8_t>(src[n]) & 0xC0U) == 0x80U) {
+          --n;
+        }
+      }
+      memcpy(dst, src, n);
+    }
     dst[n] = '\0';
   }
 
@@ -561,7 +568,7 @@ private:
     return ok;
   }
 
-  uint8_t verifyPinUvToken(uint8_t proto, const uint8_t* param, size_t paramLen,
+  uint8_t verifyPinUvToken(uint64_t proto, const uint8_t* param, size_t paramLen,
                            const uint8_t* clientDataHash, uint8_t neededPerm,
                            const uint8_t rpIdHash[32], uint32_t nowMs) {
     if (proto != 1 && proto != 2) return CTAP2_ERR_PIN_AUTH_INVALID;
@@ -967,6 +974,17 @@ private:
         return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_INVALID);
       }
 
+      // 舊 PIN 已驗證通過：立即重置重試次數，避免後續新 PIN 違反政策反而扣光重試
+      {
+        uint8_t oldRetries = static_cast<uint8_t>(retries + 1U);
+        if (!store_.setPinRetries(PIN_MAX_RETRIES) && !store_.setPinRetries(PIN_MAX_RETRIES)) {
+          store_.setPinRetries(oldRetries);
+          shared.wipe();
+          return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+        }
+        pinPowerCycleRetries_ = PIN_PWR_MAX_RETRIES;
+      }
+
       uint8_t plainPin[128] = {0};
       size_t plainLen = 0;
       bool decOk = (newPinEncLen <= sizeof(plainPin) + 16U) &&
@@ -1038,9 +1056,13 @@ private:
         return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_INVALID);
       }
 
-      if (!store_.setPinRetries(PIN_MAX_RETRIES)) {
-        shared.wipe();
-        return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      {
+        uint8_t oldRetries = static_cast<uint8_t>(retries + 1U);
+        if (!store_.setPinRetries(PIN_MAX_RETRIES) && !store_.setPinRetries(PIN_MAX_RETRIES)) {
+          store_.setPinRetries(oldRetries);
+          shared.wipe();
+          return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+        }
       }
       pinPowerCycleRetries_ = PIN_PWR_MAX_RETRIES;
 
@@ -1244,7 +1266,7 @@ private:
     bool uvVerified = false;
     if (pinParam != nullptr) {
       if (!store_.hasPin()) return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_NOT_SET);
-      uint8_t authRc = verifyPinUvToken(static_cast<uint8_t>(pinProto), pinParam, pinParamLen,
+      uint8_t authRc = verifyPinUvToken(pinProto, pinParam, pinParamLen,
                                         clientDataHash, PERM_MC, rpIdHash, nowMs);
       if (authRc != CTAP2_OK) return writeStatus(resp, outRespLen, authRc);
       uvVerified = true;
@@ -1594,7 +1616,7 @@ private:
     bool uvVerified = false;
     if (pinParam != nullptr) {
       if (!store_.hasPin()) return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_NOT_SET);
-      uint8_t authRc = verifyPinUvToken(static_cast<uint8_t>(pinProto), pinParam, pinParamLen,
+      uint8_t authRc = verifyPinUvToken(pinProto, pinParam, pinParamLen,
                                         clientDataHash, PERM_GA, rpIdHash, nowMs);
       if (authRc != CTAP2_OK) return writeStatus(resp, outRespLen, authRc);
       uvVerified = true;

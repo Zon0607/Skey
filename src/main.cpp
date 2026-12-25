@@ -26,6 +26,7 @@
 #endif
 
 #include <Arduino.h>
+#include <atomic>
 #include <Wire.h>
 #include <RTClib.h>
 #include <U8g2lib.h>
@@ -1344,11 +1345,11 @@ struct FidoPromptSnapshot {
 
 static portMUX_TYPE          g_fidoPromptMux = portMUX_INITIALIZER_UNLOCKED;
 static FidoPromptState       g_fidoPromptState;
-static volatile bool         g_fidoClearCachesPending = false;
-static volatile bool         g_fidoClearAuthPending   = false;
-static volatile bool         g_fidoBusyExternal       = false;
-static volatile bool         g_webUsbPromptActive     = false;
-static volatile bool         webUsbRestoreFido        = false;
+static std::atomic<bool>     g_fidoClearCachesPending{false};
+static std::atomic<bool>     g_fidoClearAuthPending{false};
+static std::atomic<bool>     g_fidoBusyExternal{false};
+static std::atomic<bool>     g_webUsbPromptActive{false};
+static std::atomic<bool>     webUsbRestoreFido{false};
 static skey::fido::CtapHid   g_ctapHid;
 
 static void snapshotFidoPrompt(FidoPromptSnapshot& out) {
@@ -1444,13 +1445,22 @@ public:
   }
 
   bool setBackupPolicy(skey::fido::BackupPolicy p) {
-    ScopedFsLock lock;
-    if (residentKeyCountLocked() > 0) return false; // 僅空憑證庫允許切換備份語意
-    Preferences prefs;
-    if (!prefs.begin("skey_fido", false)) return false;
-    uint8_t val = static_cast<uint8_t>(p);
-    bool ok = (prefs.putUChar("bkpol", val) == 1U);
-    prefs.end();
+    {
+      ScopedFsLock lock;
+      if (getBackupPolicyLocked() == p) return true;
+      if (residentKeyCountLocked() > 0) return false; // 僅空憑證庫允許切換備份語意
+    }
+    // 切換策略必須輪換 msecret 並清 signcnt/PIN，防止匯出切換前既有的 HARDWARE_BOUND stateless 金鑰
+    if (!resetAll()) return false;
+    bool ok = false;
+    {
+      ScopedFsLock lock;
+      Preferences prefs;
+      if (!prefs.begin("skey_fido", false)) return false;
+      ok = (prefs.putUChar("bkpol", static_cast<uint8_t>(p)) == 1U);
+      prefs.end();
+    }
+    if (ok) g_fidoClearAuthPending = true;
     return ok;
   }
 
@@ -1794,17 +1804,21 @@ public:
       uint8_t curSeed[32] = {0};
       uint8_t curHash[32] = {0};
       uint32_t curRgen = 0;
+      bool hasCurSeed = false;
       Preferences prefs;
-      if (prefs.begin("skey_fido", true)) {
-        if (prefs.getBytes("msecret", curSeed, 32) == 32) {
-          g_fidoCrypto.sha256(curSeed, 32, curHash);
-        }
-        curRgen = prefs.getUInt("rgen", 0U);
+      if (!prefs.begin("skey_fido", true)) {
+        // NVS 讀取失敗時不可誤判為已提交或刪除 /fido/rk_bak，留待下次開機重試
+        return;
       }
+      if (prefs.getBytes("msecret", curSeed, 32) == 32) {
+        g_fidoCrypto.sha256(curSeed, 32, curHash);
+        hasCurSeed = true;
+      }
+      curRgen = prefs.getUInt("rgen", 0U);
       prefs.end();
       skey::secureZero(curSeed, sizeof(curSeed));
 
-      bool seedChanged = (memcmp(curHash, pendingHash, 32) != 0);
+      bool seedChanged = hasCurSeed && (memcmp(curHash, pendingHash, 32) != 0);
       bool nvsCommitted = seedChanged || (hasTargetRgen && curRgen == targetRgen);
 
       // 若 NVS 尚未提交（seed 未變且 rgen 未匹配），將舊 RK 復原回 /fido/rk
@@ -1839,6 +1853,18 @@ public:
           if (prefs.isKey("pinHash")) prefs.remove("pinHash");
           if (prefs.isKey("pinRet"))  prefs.remove("pinRet");
           prefs.end();
+        }
+      }
+    } else {
+      // .pending 毀損或長度不足：保守將 /fido/rk_bak 補回空的 /fido/rk slot，避免永久遺失舊 Passkeys
+      if (!LittleFS.exists("/fido")) LittleFS.mkdir("/fido");
+      if (!LittleFS.exists("/fido/rk")) LittleFS.mkdir("/fido/rk");
+      char path[24], bakPath[28];
+      for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+        bakSlotPath(i, bakPath, sizeof(bakPath));
+        slotPath(i, path, sizeof(path));
+        if (LittleFS.exists(bakPath) && !LittleFS.exists(path)) {
+          LittleFS.rename(bakPath, path);
         }
       }
     }
@@ -1902,18 +1928,26 @@ public:
       }
     }
     auto writePendingMarker = [&](uint8_t phaseByte) -> bool {
+      static constexpr const char* kPendingTmpPath = "/fido/rk_bak/.pending.tmp";
       uint8_t rgenBuf[4] = {
         static_cast<uint8_t>(targetRgen & 0xFFU),
         static_cast<uint8_t>((targetRgen >> 8) & 0xFFU),
         static_cast<uint8_t>((targetRgen >> 16) & 0xFFU),
         static_cast<uint8_t>((targetRgen >> 24) & 0xFFU)
       };
-      File pf = LittleFS.open(kPendingPath, "w");
+      File pf = LittleFS.open(kPendingTmpPath, "w");
       bool ok = pf && (pf.write(pendingHash, 32) == 32) &&
                 (pf.write(&phaseByte, 1) == 1) &&
                 (pf.write(rgenBuf, 4) == 4);
-      if (pf) pf.close();
-      return ok;
+      if (pf) {
+        pf.flush();
+        pf.close();
+      }
+      if (!ok || !LittleFS.rename(kPendingTmpPath, kPendingPath)) {
+        if (LittleFS.exists(kPendingTmpPath)) LittleFS.remove(kPendingTmpPath);
+        return false;
+      }
+      return true;
     };
     if (!writePendingMarker(0U)) {
       if (LittleFS.exists(kPendingPath)) LittleFS.remove(kPendingPath);
@@ -1989,9 +2023,11 @@ public:
     // 3. 所有新 RK 就定位後才原子覆寫 msecret 與 rgen（絕不先 prefs.clear()，避免斷電遺失舊 seed）
     Preferences prefs;
     bool prefOk = prefs.begin("skey_fido", false);
+    bool seedWritten = false;
+    bool seedRestored = true;
     if (prefOk) {
-      prefOk = (prefs.putBytes("msecret", seed, 32) == 32) &&
-               (prefs.putUInt("rgen", targetRgen) == sizeof(uint32_t));
+      seedWritten = (prefs.putBytes("msecret", seed, 32) == 32);
+      prefOk = seedWritten && (prefs.putUInt("rgen", targetRgen) == sizeof(uint32_t));
       if (prefOk) {
         prefOk = (prefs.putUChar("bkpol", 1U) == 1U) &&
                  (prefs.putUInt("signcnt", 0U) == sizeof(uint32_t));
@@ -2000,8 +2036,11 @@ public:
         if (prefOk && prefs.isKey("pinRet"))  prefOk = prefs.remove("pinRet");
       }
       if (!prefOk) {
-        if (oldHasSeed) prefs.putBytes("msecret", oldSeed, 32);
-        else if (prefs.isKey("msecret")) prefs.remove("msecret");
+        if (seedWritten) {
+          seedRestored = oldHasSeed
+                             ? (prefs.putBytes("msecret", oldSeed, 32) == 32)
+                             : (!prefs.isKey("msecret") || prefs.remove("msecret"));
+        }
         if (oldHasRgen) prefs.putUInt("rgen", oldRgen);
         else if (prefs.isKey("rgen")) prefs.remove("rgen");
         if (oldHasBkPol) prefs.putUChar("bkpol", oldBkPol);
@@ -2018,9 +2057,12 @@ public:
       prefs.end();
     }
     if (!prefOk) {
-      rollbackRk(movedNew);
-      clearBackupDirLocked();
-      clearImportDirLocked();
+      if (seedRestored) {
+        rollbackRk(movedNew);
+        clearBackupDirLocked();
+        clearImportDirLocked();
+      }
+      // 若 msecret 已寫入新值且還原舊值失敗，保留新 RK 與 .pending 讓下次開機向前完成修復
       wipeOld();
       invalidateRkCacheLocked();
       return false;
@@ -2287,14 +2329,18 @@ public:
                                            const char* rpId, const char* userName,
                                            uint32_t timeoutMs) override {
     if (!cfg.isInitialized || pinLocked || rcWipePending ||
-        webServerRunning || g_webUsbPromptActive ||
-        currentMode != MODE_BROWSE) {
+        isLockActive(pinLockUntil, millis()) ||
+        webServerRunning || currentMode != MODE_BROWSE) {
       return skey::fido::UpResult::DENIED;
     }
 
     uint32_t startMs = static_cast<uint32_t>(millis());
     uint32_t mySeq = 0;
     portENTER_CRITICAL(&g_fidoPromptMux);
+    if (g_webUsbPromptActive.load()) {
+      portEXIT_CRITICAL(&g_fidoPromptMux);
+      return skey::fido::UpResult::DENIED;
+    }
     mySeq = ++g_fidoPromptState.seq;
     if (mySeq == 0) mySeq = ++g_fidoPromptState.seq;
     strncpy(g_fidoPromptState.rpId, rpId ? rpId : "", sizeof(g_fidoPromptState.rpId) - 1);
@@ -2378,9 +2424,10 @@ static skey::fido::Ctap2Engine g_ctap2(g_fidoCrypto, g_fidoStore, g_fidoPrompt);
 
 static bool fidoCborCb(uint32_t cid, const uint8_t* req, size_t reqLen,
                        uint8_t* resp, size_t maxResp, size_t& outRespLen, void*) {
-  g_ctap2.setLocked(!cfg.isInitialized || pinLocked || rcWipePending);
-  return g_ctap2.handleCbor(cid, req, reqLen, resp, maxResp, outRespLen,
-                            static_cast<uint32_t>(millis()));
+  uint32_t nowMs = static_cast<uint32_t>(millis());
+  g_ctap2.setLocked(!cfg.isInitialized || pinLocked || rcWipePending ||
+                    isLockActive(pinLockUntil, nowMs));
+  return g_ctap2.handleCbor(cid, req, reqLen, resp, maxResp, outRespLen, nowMs);
 }
 
 static void fidoTaskMain(void*) {
@@ -4296,7 +4343,7 @@ static bool checkWebUsbSession(const char* tok) {
 static bool promptPhysicalConfirm(const char* title, const char* line1,
                                   const char* line2, uint32_t timeoutMs,
                                   bool forWebUsb) {
-  if (!cfg.isInitialized || pinLocked || rcWipePending || isFidoPromptActive()) {
+  if (!cfg.isInitialized || pinLocked || rcWipePending) {
     return false;
   }
   if (forWebUsb) {
@@ -4312,7 +4359,13 @@ static bool promptPhysicalConfirm(const char* title, const char* line1,
                      : webServerRunning;
   };
 
+  portENTER_CRITICAL(&g_fidoPromptMux);
+  if (g_fidoPromptState.active || g_webUsbPromptActive.load()) {
+    portEXIT_CRITICAL(&g_fidoPromptMux);
+    return false;
+  }
   g_webUsbPromptActive = true;
+  portEXIT_CRITICAL(&g_fidoPromptMux);
   recordActivity();
   wakeOled();
   feedback(80, 0x00AAFF);
@@ -4356,7 +4409,9 @@ static bool promptPhysicalConfirm(const char* title, const char* line1,
          digitalRead(PIN_K3) == LOW || digitalRead(PIN_K4) == LOW) {
     unsigned long elapsed = millis() - entryMs;
     if (!keepAlive() || elapsed >= timeoutMs) {
+      portENTER_CRITICAL(&g_fidoPromptMux);
       g_webUsbPromptActive = false;
+      portEXIT_CRITICAL(&g_fidoPromptMux);
       lastDrawnMode = -1;
       markOledDirty();
       recordActivity();
@@ -4410,7 +4465,9 @@ static bool promptPhysicalConfirm(const char* title, const char* line1,
     delay(15);
   }
 
+  portENTER_CRITICAL(&g_fidoPromptMux);
   g_webUsbPromptActive = false;
+  portEXIT_CRITICAL(&g_fidoPromptMux);
   lastDrawnMode = -1;
   markOledDirty();
   recordActivity();
@@ -5230,20 +5287,26 @@ static void handleWebUsbLoop() {
         rec.userIdLen = static_cast<uint8_t>(uidHexLen / 2);
         rec.credProtect = cp;
         rec.hmacSecret = req["hmac"] | false;
-        strncpy(rec.rpId, req["rpId"] | "", sizeof(rec.rpId) - 1);
+        const char* rpIdRaw = req["rpId"] | "";
+        size_t rpIdRawLen = strlen(rpIdRaw);
+        strncpy(rec.rpId, rpIdRaw, sizeof(rec.rpId) - 1);
         strncpy(rec.userName, req["userName"] | "", sizeof(rec.userName) - 1);
         strncpy(rec.userDisplayName, req["userDisp"] | "", sizeof(rec.userDisplayName) - 1);
         uint8_t pubX[32] = {0}, pubY[32] = {0};
         bool keyOk = g_fidoCrypto.p256PublicFromPrivate(rec.privKey, pubX, pubY);
         skey::secureZero(pubX, sizeof(pubX));
         skey::secureZero(pubY, sizeof(pubY));
-        bool rpValid = (rec.rpId[0] != '\0') && skey::isPrintableAscii(std::string(rec.rpId));
+        bool rpValid = (rpIdRawLen >= 1 && rpIdRawLen <= 253);
+        for (size_t i = 0; rpValid && i < rpIdRawLen; ++i) {
+          unsigned char c = static_cast<unsigned char>(rpIdRaw[i]);
+          if (c <= 0x20U || c > 0x7EU) rpValid = false;
+        }
         bool userValid = (rec.userName[0] == '\0' || skey::validateLabelUtf8(std::string(rec.userName), 64, 64)) &&
                          (rec.userDisplayName[0] == '\0' || skey::validateLabelUtf8(std::string(rec.userDisplayName), 64, 64));
-        bool rpHashOk = rpValid;
-        if (rpValid && strlen(rec.rpId) < 64) {
+        bool rpHashOk = false;
+        if (rpValid) {
           uint8_t calcRpHash[32] = {0};
-          rpHashOk = g_fidoCrypto.sha256(reinterpret_cast<const uint8_t*>(rec.rpId), strlen(rec.rpId), calcRpHash) &&
+          rpHashOk = g_fidoCrypto.sha256(reinterpret_cast<const uint8_t*>(rpIdRaw), rpIdRawLen, calcRpHash) &&
                      skey::ctEqual(calcRpHash, rec.rpIdHash, 32);
         }
         bool dupCred = false;
@@ -5318,13 +5381,17 @@ static void handleWebUsbLoop() {
         ok = false;
       }
     }
+    bool rollbackFailed = false;
     if (ok && webUsbRestoreFido) {
       ok = g_fidoStore.commitRestoreFido(webUsbRestoreSeed, webUsbRestoreRkCount);
       g_fidoClearAuthPending = true;
       if (!ok && accCommitted) {
         accounts = std::move(oldAcc);
         currentAccIdx = oldIdx;
-        saveAccounts();
+        if (!saveAccounts()) {
+          loadAccounts();
+          rollbackFailed = true;
+        }
       }
     }
     resetWebUsbRestoreState();
@@ -5333,7 +5400,7 @@ static void handleWebUsbLoop() {
       feedback(80, 0x00FF00);
       resp["ok"] = true;
     } else {
-      resp["ok"] = false; resp["err"] = "commit";
+      resp["ok"] = false; resp["err"] = rollbackFailed ? "rollback" : "commit";
     }
     sendWebUsbJson(resp);
     return;

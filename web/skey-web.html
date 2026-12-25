@@ -392,6 +392,9 @@ async function connectUsb(){
     pinArr = []; updPin();
     showView('viewPin');
   }catch(e){
+    readLoopActive = false;
+    if(device && device.opened){ try{ await device.close(); }catch(_){} }
+    device = null;
     document.getElementById('connErr').textContent = e.message || '連線失敗';
   }
 }

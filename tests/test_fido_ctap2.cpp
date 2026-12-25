@@ -1328,12 +1328,34 @@ static void testSecurityHardening() {
     assert(store.retries == prevRetries);
     store.failSetPinRetries = false;
     pin.negotiate(crypto, engine, 2);
-    // Valid PIN must fail if resetting retries to PIN_MAX_RETRIES fails to persist
+    // Valid PIN must fail if resetting retries to PIN_MAX_RETRIES fails to persist,
+    // and must restore the previous retry count (e.g. 1) instead of locking out at 0.
+    store.retries = 1;
     store.failSetPinRetriesOnVal = PIN_MAX_RETRIES;
     assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 12615) == CTAP2_ERR_OTHER);
+    assert(store.retries == 1);
     store.failSetPinRetriesOnVal = -1;
     pin.negotiate(crypto, engine, 2);
+    // Valid old PIN + policy-violating new PIN (<4 chars) must reset retries to PIN_MAX_RETRIES
+    assert(pin.changePin(crypto, engine, "246810", "12", 12617) == CTAP2_ERR_PIN_POLICY_VIOLATION);
+    assert(store.retries == PIN_MAX_RETRIES);
+    pin.negotiate(crypto, engine, 2);
     assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_GA, nullptr, 12620) == CTAP2_OK);
+    // pinProto=258 must NOT wrap to 2 via uint8_t truncation
+    auto mpWrap = pin.mac(crypto, pin.token, regCdh, 32);
+    uint8_t wb[320];
+    CborWriter ww(wb, sizeof(wb));
+    ww.writeMapHeader(6);
+    ww.writeUint(1); ww.writeBytes(regCdh, 32);
+    ww.writeUint(2); ww.writeMapHeader(1); ww.writeText("id"); ww.writeText("wrap.example.com");
+    ww.writeUint(3); ww.writeMapHeader(2); ww.writeText("id"); ww.writeBytes(u1, 4); ww.writeText("name"); ww.writeText("w");
+    ww.writeUint(4); ww.writeArrayHeader(1); ww.writeMapHeader(2); ww.writeText("alg"); ww.writeInt(-7); ww.writeText("type"); ww.writeText("public-key");
+    ww.writeUint(8); ww.writeBytes(mpWrap.data(), mpWrap.size());
+    ww.writeUint(9); ww.writeUint(258);
+    std::vector<uint8_t> wrapReq = {CTAP2_CMD_MAKE_CREDENTIAL};
+    wrapReq.insert(wrapReq.end(), wb, wb + ww.length());
+    assert(engine.handleCbor(1, wrapReq.data(), wrapReq.size(), resp, sizeof(resp), respLen, 12625));
+    assert(resp[0] == CTAP2_ERR_PIN_AUTH_INVALID);
   }
 
   // 12b. MakeCredential accepts explicit options.up=true; rejects options.up=false
