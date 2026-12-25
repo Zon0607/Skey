@@ -82,7 +82,8 @@ static constexpr int64_t COSE_ALG_ECDH_HKDF   = -25;
 
 static constexpr uint8_t  PIN_MAX_RETRIES     = 8;
 static constexpr uint8_t  PIN_PWR_MAX_RETRIES = 3;
-static constexpr uint32_t PIN_TOKEN_TTL_MS    = 300000UL;
+static constexpr uint32_t PIN_TOKEN_INITIAL_USE_MS = 30000UL;
+static constexpr uint32_t PIN_TOKEN_TTL_MS         = 300000UL;
 static constexpr uint32_t RESET_WINDOW_MS     = 10000UL;
 static constexpr uint32_t NEXT_ASSERT_TTL_MS  = 30000UL;
 
@@ -259,7 +260,7 @@ public:
   // 並主動清除已逾期的 pinToken / GetNextAssertion 暫存（防 RAM 殘留與 24.85 天號誌回捲誤判）
   void tick(uint32_t nowMs) {
     if (nowMs > RESET_WINDOW_MS) resetWindowClosed_ = true;
-    if (pinTokenValid_ && static_cast<int32_t>(pinTokenExpiryMs_ - nowMs) <= 0) {
+    if (pinTokenValid_ && isPinTokenExpired(nowMs)) {
       clearPinToken();
     }
     if (pendingCount_ > 0 && static_cast<int32_t>(pendingExpiry_ - nowMs) <= 0) {
@@ -335,9 +336,11 @@ private:
   uint8_t  pinToken_[32]         = {0};
   uint8_t  pinTokenProto_        = 2;
   uint8_t  pinTokenPerms_        = 0;
-  bool     pinTokenHasRp_        = false;
-  uint8_t  pinTokenRpHash_[32]   = {0};
-  uint32_t pinTokenExpiryMs_     = 0;
+  bool     pinTokenHasRp_           = false;
+  uint8_t  pinTokenRpHash_[32]      = {0};
+  bool     pinTokenInUse_           = false;
+  uint32_t pinTokenInitialExpiryMs_ = 0;
+  uint32_t pinTokenExpiryMs_        = 0;
 
   // GetNextAssertion queue (stores credIds only — no private keys kept in RAM)
   uint8_t          pendingRpIdHash_[32] = {0};
@@ -455,10 +458,28 @@ private:
     pinTokenValid_ = false;
     pinTokenPerms_ = 0;
     pinTokenHasRp_ = false;
+    pinTokenInUse_ = false;
+    pinTokenInitialExpiryMs_ = 0;
     pinTokenExpiryMs_ = 0;
     skey::secureZero(pinToken_, sizeof(pinToken_));
     skey::secureZero(pinTokenRpHash_, sizeof(pinTokenRpHash_));
     clearCredMgmtState();
+  }
+
+  bool isPinTokenExpired(uint32_t nowMs) const {
+    if (!pinTokenValid_) return true;
+    if (!pinTokenInUse_ && static_cast<int32_t>(pinTokenInitialExpiryMs_ - nowMs) <= 0) {
+      return true;
+    }
+    return static_cast<int32_t>(pinTokenExpiryMs_ - nowMs) <= 0;
+  }
+
+  void consumeUpPermissions() {
+    if (!pinTokenValid_) return;
+    pinTokenPerms_ &= static_cast<uint8_t>(~(PERM_MC | PERM_GA));
+    if (pinTokenPerms_ == 0) {
+      clearPinToken();
+    }
   }
 
   void clearPendingAssertions() {
@@ -642,7 +663,7 @@ private:
                            const uint8_t rpIdHash[32], uint32_t nowMs) {
     if (proto != 1 && proto != 2) return CTAP2_ERR_PIN_AUTH_INVALID;
     if (!pinTokenValid_) return CTAP2_ERR_PIN_TOKEN_EXPIRED;
-    if (static_cast<int32_t>(pinTokenExpiryMs_ - nowMs) <= 0) {
+    if (isPinTokenExpired(nowMs)) {
       clearPinToken();
       return CTAP2_ERR_PIN_TOKEN_EXPIRED;
     }
@@ -653,6 +674,11 @@ private:
     }
     if (!verifyMac(proto, pinToken_, clientDataHash, 32, param, paramLen)) {
       return CTAP2_ERR_PIN_AUTH_INVALID;
+    }
+    pinTokenInUse_ = true;
+    if (!pinTokenHasRp_) {
+      memcpy(pinTokenRpHash_, rpIdHash, 32);
+      pinTokenHasRp_ = true;
     }
     return CTAP2_OK;
   }
@@ -1049,8 +1075,14 @@ private:
       if (!pinMatch) {
         shared.wipe();
         rotateEcdhKey();
-        if (retries == 0) return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_BLOCKED);
-        if (pinPowerCycleRetries_ == 0) return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_AUTH_BLOCKED);
+        if (retries == 0) {
+          clearPinToken();
+          return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_BLOCKED);
+        }
+        if (pinPowerCycleRetries_ == 0) {
+          clearPinToken();
+          return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_AUTH_BLOCKED);
+        }
         return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_INVALID);
       }
 
@@ -1131,8 +1163,14 @@ private:
       if (!pinMatch) {
         shared.wipe();
         rotateEcdhKey();
-        if (retries == 0) return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_BLOCKED);
-        if (pinPowerCycleRetries_ == 0) return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_AUTH_BLOCKED);
+        if (retries == 0) {
+          clearPinToken();
+          return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_BLOCKED);
+        }
+        if (pinPowerCycleRetries_ == 0) {
+          clearPinToken();
+          return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_AUTH_BLOCKED);
+        }
         return writeStatus(resp, outRespLen, CTAP2_ERR_PIN_INVALID);
       }
 
@@ -1156,6 +1194,8 @@ private:
       pinTokenPerms_ = (subCmd == PIN_CMD_GET_PIN_TOKEN)
                            ? static_cast<uint8_t>(PERM_MC | PERM_GA)
                            : static_cast<uint8_t>(perms & 0xFFU);
+      pinTokenInUse_ = false;
+      pinTokenInitialExpiryMs_ = nowMs + PIN_TOKEN_INITIAL_USE_MS;
       pinTokenExpiryMs_ = nowMs + PIN_TOKEN_TTL_MS;
       if (subCmd == PIN_CMD_GET_TOKEN_WITH_PERMS && hasRpId) {
         if (!crypto_.sha256(reinterpret_cast<const uint8_t*>(rpIdPtr), rpIdLen, pinTokenRpHash_)) {
@@ -1380,8 +1420,9 @@ private:
     if (userDispPtr && userDispLen > 0) copyTruncated(userLabel, sizeof(userLabel), userDispPtr, userDispLen);
     else copyTruncated(userLabel, sizeof(userLabel), userNamePtr, userNameLen);
 
-    // CTAP2.1 §6.1：先確認 UP 再回報 excludeList
+    // CTAP2.1 §6.1：先確認 UP 再回報 excludeList；UP 完成後（核准或拒絕）立即清除 mc/ga 權限
     UpResult upRes = prompt_.requestUserPresence(cid, UpOp::REGISTER, rpLabel, userLabel, FIDO_UP_TIMEOUT_MS);
+    if (uvVerified) consumeUpPermissions();
     if (upRes != UpResult::APPROVED) return writeStatus(resp, outRespLen, mapUpError(upRes));
 
     uint8_t wrapKey[32] = {0};
@@ -1871,6 +1912,7 @@ private:
                               : ((!isStatelessMatch && firstMatch.userDisplayName[0])
                                      ? firstMatch.userDisplayName : "");
       UpResult upRes = prompt_.requestUserPresence(cid, UpOp::SIGN_IN, rpLabel, uHint, FIDO_UP_TIMEOUT_MS);
+      if (uvVerified) consumeUpPermissions();
       if (upRes != UpResult::APPROVED) {
         firstMatch.wipeSecrets();
         skey::secureZero(extraCredIds, sizeof(extraCredIds));
@@ -2038,7 +2080,7 @@ private:
     if (!pinParam) return CTAP2_ERR_PIN_REQUIRED;
     if (pinProto != 1 && pinProto != 2) return CTAP2_ERR_PIN_AUTH_INVALID;
     if (!pinTokenValid_) return CTAP2_ERR_PIN_TOKEN_EXPIRED;
-    if (static_cast<int32_t>(pinTokenExpiryMs_ - nowMs) <= 0) {
+    if (isPinTokenExpired(nowMs)) {
       clearPinToken();
       return CTAP2_ERR_PIN_TOKEN_EXPIRED;
     }
@@ -2056,6 +2098,7 @@ private:
     }
     bool ok = verifyMac(pinTokenProto_, pinToken_, msg, 1 + rawParamsLen, pinParam, pinParamLen);
     skey::secureZero(msg, 1 + rawParamsLen);
+    if (ok) pinTokenInUse_ = true;
     return ok ? CTAP2_OK : CTAP2_ERR_PIN_AUTH_INVALID;
   }
 

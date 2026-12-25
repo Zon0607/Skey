@@ -681,11 +681,17 @@ static void testCtap2M2AndM3(bool dumpVectors) {
   extractCredIdFromMakeResp(resp, respLen, 0xC5); // UP|UV|AT|ED (credProtect)
 
   // Duplicate (rpIdHash, userId1) overwrites existing RK (still count == 1, replaces keypair)
+  assert(host2.getToken(crypto, engine, "654321", PERM_MC | PERM_GA, rpId, 1205) == CTAP2_OK);
+  mcPinParam = host2.mac(crypto, host2.token, regCdh, 32);
+  rk1Req = buildMakeCredReq(rpId, regCdh, userId1, 8, "alice@webauthn.io", true,
+                            nullptr, 0, &mcPinParam, 2, 2);
   assert(engine.handleCbor(1, rk1Req.data(), rk1Req.size(), resp, sizeof(resp), respLen, 1210));
   assert(resp[0] == CTAP2_OK && store.rks.size() == 1);
   if (dumpVectors) printHex("RK_MAKE_CRED_RESP", resp, respLen);
 
   // Add 2nd user for same RP
+  assert(host2.getToken(crypto, engine, "654321", PERM_MC | PERM_GA, rpId, 1215) == CTAP2_OK);
+  mcPinParam = host2.mac(crypto, host2.token, regCdh, 32);
   auto rk2Req = buildMakeCredReq(rpId, regCdh, userId2, 8, "bob@webauthn.io", true,
                                  nullptr, 0, &mcPinParam, 2, 2);
   assert(engine.handleCbor(1, rk2Req.data(), rk2Req.size(), resp, sizeof(resp), respLen, 1220));
@@ -696,7 +702,8 @@ static void testCtap2M2AndM3(bool dumpVectors) {
   assert(engine.handleCbor(1, gaRkNoPin.data(), gaRkNoPin.size(), resp, sizeof(resp), respLen, 1230));
   assert(resp[0] == CTAP2_ERR_NO_CREDENTIALS);
 
-  // Wrong RP token rejected
+  // Wrong RP token rejected (fresh token scoped to rpId)
+  assert(host2.getToken(crypto, engine, "654321", PERM_GA, rpId, 1235) == CTAP2_OK);
   auto gaPinParam = host2.mac(crypto, host2.token, gaCdh, 32);
   auto gaWrongRpTok = buildGetAssertionReq("other.example", gaCdh, nullptr, 0, false, true, &gaPinParam, 2);
   assert(engine.handleCbor(1, gaWrongRpTok.data(), gaWrongRpTok.size(), resp, sizeof(resp), respLen, 1240));
@@ -715,10 +722,12 @@ static void testCtap2M2AndM3(bool dumpVectors) {
   assert(engine.handleCbor(1, nextReq, 1, resp, sizeof(resp), respLen, 1270));
   assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
 
-  // 5. Exportable Seed policy forces signCount = 0
+  // 5. Exportable Seed policy forces signCount = 0 (fresh token after prior UP consumed PERM_GA)
   store.policy = BackupPolicy::EXPORTABLE_SEED;
-  auto gaExp = buildGetAssertionReq(rpId, gaCdh, nullptr, 0, false, true, &gaPinParam, 2);
-  assert(engine.handleCbor(1, gaExp.data(), gaExp.size(), resp, sizeof(resp), respLen, 1280));
+  assert(host2.getToken(crypto, engine, "654321", PERM_GA, rpId, 1275) == CTAP2_OK);
+  gaPinParam = host2.mac(crypto, host2.token, gaCdh, 32);
+  auto gaExpReq = buildGetAssertionReq(rpId, gaCdh, nullptr, 0, false, true, &gaPinParam, 2);
+  assert(engine.handleCbor(1, gaExpReq.data(), gaExpReq.size(), resp, sizeof(resp), respLen, 1280));
   assert(resp[0] == CTAP2_OK && store.counter == 2); // counter NOT incremented
 
   // 6. authenticatorReset (10s window, sticky across millis() wraparound until power cycle)
@@ -860,11 +869,15 @@ static void testCtap2M4(bool dumpVectors) {
   auto cred1 = extractCredIdFromMakeResp(resp, respLen, 0xC5);
   if (dumpVectors) printHex("HS_MAKE_CRED_RESP", resp, respLen);
 
+  assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_GA, nullptr, 1105) == CTAP2_OK);
+  mcPin = pin.mac(crypto, pin.token, regCdh, 32);
   auto r2 = buildMakeCredReq("webauthn.io", regCdh, u2, 4, "bob@webauthn.io", true,
                              nullptr, 0, &mcPin, 2, 1, -7, false, false);
   assert(engine.handleCbor(1, r2.data(), r2.size(), resp, sizeof(resp), respLen, 1110));
   auto cred2 = extractCredIdFromMakeResp(resp, respLen, 0xC5);
 
+  assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_GA, nullptr, 1115) == CTAP2_OK);
+  mcPin = pin.mac(crypto, pin.token, regCdh, 32);
   auto r3 = buildMakeCredReq("github.com", regCdh, u3, 4, "dev@github.com", true,
                              nullptr, 0, &mcPin, 2, 1, -7, false, false);
   assert(engine.handleCbor(1, r3.data(), r3.size(), resp, sizeof(resp), respLen, 1120));
@@ -875,6 +888,7 @@ static void testCtap2M4(bool dumpVectors) {
   uint8_t salts[64];
   for (size_t i = 0; i < sizeof(salts); ++i) salts[i] = static_cast<uint8_t>(i + 1);
   HostPinSession hs2; hs2.negotiate(crypto, engine, 2);
+  assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 1195) == CTAP2_OK);
   auto gaPin = pin.mac(crypto, pin.token, gaCdh, 32);
 
   auto badHs = buildGetAssertionHmacReq("webauthn.io", gaCdh, cred1.data(), cred1.size(),
@@ -892,6 +906,8 @@ static void testCtap2M4(bool dumpVectors) {
 
   // Repeat with Protocol 1 and 32B single-salt -> first 32B matches dec1[0..31] when UV=true
   HostPinSession hs1; hs1.negotiate(crypto, engine, 1);
+  assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 1215) == CTAP2_OK);
+  gaPin = pin.mac(crypto, pin.token, gaCdh, 32);
   auto gaHsP1 = buildGetAssertionHmacReq("webauthn.io", gaCdh, cred1.data(), cred1.size(),
                                          hs1, crypto, salts, 32, false, &gaPin, 2);
   assert(engine.handleCbor(1, gaHsP1.data(), gaHsP1.size(), resp, sizeof(resp), respLen, 1220));
@@ -908,6 +924,7 @@ static void testCtap2M4(bool dumpVectors) {
   assert(decNoUv.size() == 32 && memcmp(decNoUv.data(), dec1.data(), 32) != 0);
 
   // 3. CredentialManagement (0x0A) — token WITHOUT PERM_CM rejected
+  assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_GA, nullptr, 1295) == CTAP2_OK);
   auto cmDenied = buildCredMgmtReq(CM_CMD_GET_CREDS_METADATA, {}, pin, crypto);
   assert(engine.handleCbor(1, cmDenied.data(), cmDenied.size(), resp, sizeof(resp), respLen, 1300));
   assert(resp[0] == CTAP2_ERR_PIN_AUTH_INVALID);
@@ -1143,6 +1160,8 @@ static void testSecurityHardening() {
   }
 
   // 2. up=false with valid pinParam succeeds (UP=0, UV=1, signCount=0, includes user) for allowList & discoverable
+  // Re-acquire token because r1 (UP=true) consumed PERM_MC | PERM_GA.
+  assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_GA | PERM_CM, nullptr, 905) == CTAP2_OK);
   auto gaPin = pin.mac(crypto, pin.token, gaCdh, 32);
   auto checkPinSilentOk = [&](const std::vector<uint8_t>& req) {
     assert(engine.handleCbor(1, req.data(), req.size(), resp, sizeof(resp), respLen, 910));
@@ -1235,6 +1254,8 @@ static void testSecurityHardening() {
       uw.writeText("id"); uw.writeBytes(uWrong, sizeof(uWrong));
       uw.writeText("name"); uw.writeText("mallory@example.com");
       uw.writeText("displayName"); uw.writeText("Mallory");
+    // Prior silent GetAssertion bound the token to example.com; updateUserInfo requires an unbound PERM_CM token.
+    assert(pin.getToken(crypto, engine, "246810", PERM_CM, nullptr, 945) == CTAP2_OK);
     auto cmUpd = buildCredMgmtReq(CM_CMD_UPDATE_USER_INFO,
                                   std::vector<uint8_t>(uBuf, uBuf + uw.length()), pin, crypto);
     assert(engine.handleCbor(1, cmUpd.data(), cmUpd.size(), resp, sizeof(resp), respLen, 950));
@@ -1433,10 +1454,11 @@ static void testSecurityHardening() {
       uint8_t uid[4] = {0x50, 0x00, 0x00, static_cast<uint8_t>(i)};
       char uname[32];
       snprintf(uname, sizeof(uname), "user%d@many.example.com", i);
+      assert(pin.getToken(crypto, engine, "246810", PERM_MC, nullptr, 12700 + i * 2) == CTAP2_OK);
       auto mp = pin.mac(crypto, pin.token, regCdh, 32);
       auto req = buildMakeCredReq("many.example.com", regCdh, uid, 4, uname, true,
                                   nullptr, 0, &mp, 2, 1, -7, false, true);
-      assert(engine.handleCbor(1, req.data(), req.size(), resp, sizeof(resp), respLen, 12700 + i));
+      assert(engine.handleCbor(1, req.data(), req.size(), resp, sizeof(resp), respLen, 12701 + i * 2));
       assert(resp[0] == CTAP2_OK);
     }
 
@@ -1511,6 +1533,7 @@ static void testSecurityHardening() {
   // 14. Multi-match allowList (2 RKs + 1 stateless + 1 duplicate + 1 foreign ID) returns all 3 unique creds
   {
     auto makeOne = [&](const char* rpId, const uint8_t uid[4], const char* uname, bool rk, uint8_t flags, uint32_t ts) {
+      assert(pin.getToken(crypto, engine, "246810", PERM_MC, nullptr, ts - 1U) == CTAP2_OK);
       auto mp = pin.mac(crypto, pin.token, regCdh, 32);
       auto req = buildMakeCredReq(rpId, regCdh, uid, 4, uname, rk,
                                   nullptr, 0, &mp, 2, 1, -7, false, true);
@@ -1519,8 +1542,8 @@ static void testSecurityHardening() {
     };
     const uint8_t uA[4] = {0x61, 0, 0, 1}, uB[4] = {0x61, 0, 0, 2}, uC[4] = {0x61, 0, 0, 3};
     auto idRk1 = makeOne("allow.example.com", uA, "a@allow.example.com", true, 0xC5, 12900);
-    auto idSl  = makeOne("allow.example.com", uB, "b@allow.example.com", false, 0xC5, 12901);
-    auto idRk2 = makeOne("allow.example.com", uC, "c@allow.example.com", true, 0xC5, 12902);
+    auto idSl  = makeOne("allow.example.com", uB, "b@allow.example.com", false, 0xC5, 12902);
+    auto idRk2 = makeOne("allow.example.com", uC, "c@allow.example.com", true, 0xC5, 12904);
     uint8_t foreign[16] = {0xFE, 0xED};
 
     uint8_t ab[512];
@@ -1578,16 +1601,30 @@ static void testSecurityHardening() {
     pin.negotiate(crypto, engine, 2);
     assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 13000) == CTAP2_OK);
     auto gaPinTick = pin.mac(crypto, pin.token, gaCdh, 32);
-    auto gaTickReq = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
-                                          false, true, &gaPinTick, 2);
+    // Initial-use deadline: unused token expires after 30s
+    auto gaTickSilent = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                             true, false, &gaPinTick, 2);
+    engine.tick(13000U + PIN_TOKEN_INITIAL_USE_MS);
+    assert(engine.handleCbor(1, gaTickSilent.data(), gaTickSilent.size(), resp, sizeof(resp), respLen,
+                             13000U + PIN_TOKEN_INITIAL_USE_MS));
+    assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
+
+    // Once used (silent probe marks pinTokenInUse_), full 300s TTL applies until tick() expires it
+    assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 13000) == CTAP2_OK);
+    gaPinTick = pin.mac(crypto, pin.token, gaCdh, 32);
+    gaTickSilent = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                        true, false, &gaPinTick, 2);
+    assert(engine.handleCbor(1, gaTickSilent.data(), gaTickSilent.size(), resp, sizeof(resp), respLen, 13005U));
+    assert(resp[0] == CTAP2_OK);
+    // Use silent probe (optUp=false) so PERM_GA stays active and tick() is what expires it
     engine.tick(13000U + PIN_TOKEN_TTL_MS - 1U);
-    assert(engine.handleCbor(1, gaTickReq.data(), gaTickReq.size(), resp, sizeof(resp), respLen,
+    assert(engine.handleCbor(1, gaTickSilent.data(), gaTickSilent.size(), resp, sizeof(resp), respLen,
                              13000U + PIN_TOKEN_TTL_MS - 1U));
     assert(resp[0] == CTAP2_OK);
 
     engine.tick(13000U + PIN_TOKEN_TTL_MS);
     uint32_t wrappedPinNow = 13000U + PIN_TOKEN_TTL_MS + 0x80000000UL;
-    assert(engine.handleCbor(1, gaTickReq.data(), gaTickReq.size(), resp, sizeof(resp), respLen,
+    assert(engine.handleCbor(1, gaTickSilent.data(), gaTickSilent.size(), resp, sizeof(resp), respLen,
                              wrappedPinNow));
     assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
 
@@ -1737,7 +1774,136 @@ static void testSecurityHardening() {
     assert(resp[0] == CTAP2_ERR_INVALID_PARAMETER);
   }
 
-  printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window, lock/perms/proto/excludeList, fail-closed retries, >8 discoverable RKs, multi-match allowList, proactive tick expiry, strict CBOR maps, tail-truncated RP IDs)\n");
+  // 18. CTAP2.1 pinUvAuthToken lifecycle: lockout wipe, initial-use deadline,
+  //     first-use RP binding, and UP permission consumption (approved & denied)
+  {
+    const uint8_t uLife[4] = {0x88, 0x01, 0x02, 0x03};
+    // 18a. 3-strike temp lockout on GET_PIN_TOKEN clears active token immediately
+    pin.negotiate(crypto, engine, 2);
+    assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_GA, nullptr, 16000U) == CTAP2_OK);
+    auto savedGaMac = pin.mac(crypto, pin.token, gaCdh, 32);
+    assert(pin.getToken(crypto, engine, "999999", PERM_GA, nullptr, 16001U) == CTAP2_ERR_PIN_INVALID);
+    pin.negotiate(crypto, engine, 2);
+    assert(pin.getToken(crypto, engine, "999999", PERM_GA, nullptr, 16002U) == CTAP2_ERR_PIN_INVALID);
+    pin.negotiate(crypto, engine, 2);
+    assert(pin.getToken(crypto, engine, "999999", PERM_GA, nullptr, 16003U) == CTAP2_ERR_PIN_AUTH_BLOCKED);
+    auto afterTempLock = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                              false, true, &savedGaMac, 2);
+    assert(engine.handleCbor(1, afterTempLock.data(), afterTempLock.size(), resp, sizeof(resp), respLen, 16004U));
+    assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
+
+    // 18b. 3-strike temp lockout on CHANGE_PIN clears active token immediately
+    engine.onPowerCycle();
+    pin.negotiate(crypto, engine, 2);
+    assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 100U) == CTAP2_OK);
+    savedGaMac = pin.mac(crypto, pin.token, gaCdh, 32);
+    afterTempLock = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                         false, true, &savedGaMac, 2);
+    assert(pin.changePin(crypto, engine, "999999", "135790", 101U) == CTAP2_ERR_PIN_INVALID);
+    pin.negotiate(crypto, engine, 2);
+    assert(pin.changePin(crypto, engine, "999999", "135790", 102U) == CTAP2_ERR_PIN_INVALID);
+    pin.negotiate(crypto, engine, 2);
+    assert(pin.changePin(crypto, engine, "999999", "135790", 103U) == CTAP2_ERR_PIN_AUTH_BLOCKED);
+    assert(engine.handleCbor(1, afterTempLock.data(), afterTempLock.size(), resp, sizeof(resp), respLen, 104U));
+    assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
+
+    // 18c. Permanent lockout (retries == 0) on GET_PIN_TOKEN clears active token immediately
+    engine.onPowerCycle();
+    store.retries = 1;
+    pin.negotiate(crypto, engine, 2);
+    assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 200U) == CTAP2_OK);
+    savedGaMac = pin.mac(crypto, pin.token, gaCdh, 32);
+    afterTempLock = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                         false, true, &savedGaMac, 2);
+    store.retries = 1;
+    assert(pin.getToken(crypto, engine, "999999", PERM_GA, nullptr, 201U) == CTAP2_ERR_PIN_BLOCKED);
+    assert(engine.handleCbor(1, afterTempLock.data(), afterTempLock.size(), resp, sizeof(resp), respLen, 202U));
+    assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
+
+    // Restore retries for remaining tests & test permanent lockout on CHANGE_PIN
+    store.retries = 1;
+    engine.onPowerCycle();
+    pin.negotiate(crypto, engine, 2);
+    assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 300U) == CTAP2_OK);
+    savedGaMac = pin.mac(crypto, pin.token, gaCdh, 32);
+    afterTempLock = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                         false, true, &savedGaMac, 2);
+    store.retries = 1;
+    assert(pin.changePin(crypto, engine, "999999", "135790", 301U) == CTAP2_ERR_PIN_BLOCKED);
+    assert(engine.handleCbor(1, afterTempLock.data(), afterTempLock.size(), resp, sizeof(resp), respLen, 302U));
+    assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
+    store.retries = PIN_MAX_RETRIES;
+    engine.onPowerCycle();
+
+    // 18d. 30s initial-use deadline on unbound token
+    pin.negotiate(crypto, engine, 2);
+    assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 1000U) == CTAP2_OK);
+    auto deadMac = pin.mac(crypto, pin.token, gaCdh, 32);
+    auto deadReq = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                        true, false, &deadMac, 2);
+    assert(engine.handleCbor(1, deadReq.data(), deadReq.size(), resp, sizeof(resp), respLen,
+                             1000U + PIN_TOKEN_INITIAL_USE_MS));
+    assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
+
+    // 18e. First-use RP binding (legacy getPinToken without rpId) + silent probe preserves GA for same RP
+    pin.negotiate(crypto, engine, 2);
+    assert(pin.getToken(crypto, engine, "246810") == CTAP2_OK);
+    auto bindMac = pin.mac(crypto, pin.token, gaCdh, 32);
+    auto silentA = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                        true, false, &bindMac, 2);
+    assert(engine.handleCbor(1, silentA.data(), silentA.size(), resp, sizeof(resp), respLen, 1100U));
+    assert(resp[0] == CTAP2_OK);
+    auto crossRp = buildGetAssertionReq("other.example", gaCdh, nullptr, 0,
+                                        false, true, &bindMac, 2);
+    assert(engine.handleCbor(1, crossRp.data(), crossRp.size(), resp, sizeof(resp), respLen, 1105U));
+    assert(resp[0] == CTAP2_ERR_PIN_AUTH_INVALID);
+    auto upSameRp = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                         false, true, &bindMac, 2);
+    assert(engine.handleCbor(1, upSameRp.data(), upSameRp.size(), resp, sizeof(resp), respLen, 1110U));
+    assert(resp[0] == CTAP2_OK);
+    // UP cleared PERM_MC | PERM_GA -> reusing token must fail
+    assert(engine.handleCbor(1, upSameRp.data(), upSameRp.size(), resp, sizeof(resp), respLen, 1115U));
+    assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
+
+    // 18f. PERM_MC | PERM_CM (no rpId): MC binds to rpA & clears MC/GA, leaves CM scoped to rpA
+    assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_CM, nullptr, 1200U) == CTAP2_OK);
+    auto mcCmMac = pin.mac(crypto, pin.token, regCdh, 32);
+    auto mcBind = buildMakeCredReq("many.example.com", regCdh, uLife, 4, "life@many.example.com", true,
+                                   nullptr, 0, &mcCmMac, 2, 1, -7, false, true);
+    assert(engine.handleCbor(1, mcBind.data(), mcBind.size(), resp, sizeof(resp), respLen, 1205U));
+    assert(resp[0] == CTAP2_OK);
+    // Second MC rejected because PERM_MC was cleared (PERM_CM remains)
+    assert(engine.handleCbor(1, mcBind.data(), mcBind.size(), resp, sizeof(resp), respLen, 1210U));
+    assert(resp[0] == CTAP2_ERR_PIN_AUTH_INVALID);
+    // Unscoped enumerateRPsBegin rejected because token is now bound to many.example.com
+    auto cmRps = buildCredMgmtReq(CM_CMD_ENUMERATE_RPS_BEGIN, {}, pin, crypto);
+    assert(engine.handleCbor(1, cmRps.data(), cmRps.size(), resp, sizeof(resp), respLen, 1215U));
+    assert(resp[0] == CTAP2_ERR_PIN_AUTH_INVALID);
+    // Scoped enumerateCredentialsBegin for many.example.com succeeds
+    uint8_t manyHash[32] = {0};
+    assert(crypto.sha256(reinterpret_cast<const uint8_t*>("many.example.com"), strlen("many.example.com"), manyHash));
+    uint8_t cmParamBuf[40];
+    CborWriter cmpw(cmParamBuf, sizeof(cmParamBuf));
+    cmpw.writeMapHeader(1); cmpw.writeUint(1); cmpw.writeBytes(manyHash, 32);
+    auto cmCreds = buildCredMgmtReq(CM_CMD_ENUMERATE_CREDS_BEGIN,
+                                    std::vector<uint8_t>(cmParamBuf, cmParamBuf + cmpw.length()), pin, crypto);
+    assert(engine.handleCbor(1, cmCreds.data(), cmCreds.size(), resp, sizeof(resp), respLen, 1220U));
+    assert(resp[0] == CTAP2_OK);
+
+    // 18g. Denied UP also consumes PERM_MC | PERM_GA
+    assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 1300U) == CTAP2_OK);
+    auto denyMac = pin.mac(crypto, pin.token, gaCdh, 32);
+    auto denyReq = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                        false, true, &denyMac, 2);
+    prompt.nextResult = UpResult::DENIED;
+    assert(engine.handleCbor(1, denyReq.data(), denyReq.size(), resp, sizeof(resp), respLen, 1305U));
+    assert(resp[0] == CTAP2_ERR_OPERATION_DENIED);
+    prompt.nextResult = UpResult::APPROVED;
+    assert(engine.handleCbor(1, denyReq.data(), denyReq.size(), resp, sizeof(resp), respLen, 1310U));
+    assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
+  }
+
+  printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window, lock/perms/proto/excludeList, fail-closed retries, >8 discoverable RKs, multi-match allowList, proactive tick expiry, strict CBOR maps, tail-truncated RP IDs, pinUvAuthToken lifecycle)\n");
 }
 
 int main(int argc, char** argv) {

@@ -90,6 +90,7 @@
 #define SCREEN_RC_TIME_LOCKED   (-3)
 #define PIN_CHANGE_SESS_MS      (5UL * 60UL * 1000UL)
 #define WEB_SESSION_MS          (30UL * 60UL * 1000UL)
+static constexpr unsigned long WEB_SESSION_ABS_MS = 2UL * 60UL * 60UL * 1000UL;
 
 static const uint8_t  BRIGHT_TABLE[BRIGHT_LEVELS] = {51, 102, 153, 204, 255};
 static const uint16_t MOTOR_TABLE[BRIGHT_LEVELS]  = {20, 40, 70, 110, 160};
@@ -125,6 +126,7 @@ enum SystemMode {
   MODE_PIN_NEW,
   MODE_PIN_CONFIRM,
   MODE_FACTORY_PIN,
+  MODE_BKPOL_PIN,
   MODE_FIRST_BOOT,
   MODE_SET_PIN,
   MODE_SET_PIN_CONF,
@@ -219,6 +221,7 @@ uint32_t      rcLockEndEpoch  = 0;
 static char          webSessionToken[33]  = {0};
 static bool          webSessionValid      = false;
 static unsigned long webSessionExpiry     = 0;
+static unsigned long webSessionAbsExpiry  = 0;
 static char          pinChangeSession[33] = {0};
 static unsigned long pinChangeSessExpiry  = 0;
 static volatile bool webServerRunning     = false;
@@ -264,6 +267,7 @@ const int FILL_MENU_COUNT = 4;
 int     sysMenuSel       = 0;
 bool    sysMenuEditing   = false;
 uint8_t sysEditBackupVal = 0;
+static uint8_t pendingBkpolTarget = 0;
 int     passkeySel       = 0;
 const int SYS_MENU_COUNT = 10;
 
@@ -564,6 +568,15 @@ void initDeviceKey() {
     len = 32;
   }
   if (len != 32) {
+    if (prefs.isKey("devkey")) {
+      prefs.end();
+      showFatalError("NVS key corrupt");
+    }
+    if (LittleFS.exists("/vault.json") || LittleFS.exists("/config.json") ||
+        LittleFS.exists("/vault.restore")) {
+      prefs.end();
+      showFatalError("Device key lost");
+    }
     esp_fill_random(deviceMasterKey, 32);
     if (prefs.putBytes("devkey", deviceMasterKey, 32) != 32) {
       prefs.end();
@@ -1507,7 +1520,8 @@ public:
           // 切換策略必須輪換 msecret 並清 signcnt/PIN，防止匯出切換前既有的 HARDWARE_BOUND stateless 金鑰
           Preferences prefs;
           if (prefs.begin("skey_fido", false)) {
-            ok = (prefs.putUChar("bkpol", static_cast<uint8_t>(p)) == 1U);
+            ok = (prefs.putUChar("bkpol", static_cast<uint8_t>(p)) == 1U) ||
+                 (prefs.putUChar("bkpol", static_cast<uint8_t>(p)) == 1U);
             prefs.end();
           }
         }
@@ -1835,6 +1849,21 @@ public:
     bool ok = getMasterSecretLocked(tmp);
     skey::secureZero(tmp, sizeof(tmp));
     return ok;
+  }
+
+  bool hasUsageState() const {
+    ScopedFsLock lock;
+    if (hasAnyRkFileLocked()) return true;
+    Preferences prefs;
+    if (!prefs.begin("skey_fido", true)) return true; // fail-closed
+    bool used = prefs.getBool("pinSet", false) ||
+                prefs.isKey("pinHash") ||
+                prefs.isKey("pinRet") ||
+                prefs.getUInt("signcnt", 0U) > 0U ||
+                prefs.getUChar("bkpol", 0U) != 0U ||
+                prefs.getUInt("rgen", 0U) != 0U;
+    prefs.end();
+    return used;
   }
 
   bool recoverInterruptedRestore() {
@@ -2384,14 +2413,25 @@ private:
     return ok;
   }
 
+  bool hasAnyRkFileLocked() const {
+    char path[24];
+    for (size_t i = 0; i < MAX_RK_SLOTS; ++i) {
+      slotPath(i, path, sizeof(path));
+      if (LittleFS.exists(path)) return true;
+    }
+    return false;
+  }
+
   bool getMasterSecretLocked(uint8_t out[32]) {
     if (!out) return false;
     Preferences prefs;
     if (!prefs.begin("skey_fido", false)) return false;
     size_t n = prefs.getBytes("msecret", out, 32);
     if (n != 32) {
-      // 若 msecret 鍵已存在但讀取長度異常／暫時失敗，禁止覆寫輪換以免永久遺失既有憑證
-      if (prefs.isKey("msecret")) {
+      // 若 msecret 或任一 FIDO 使用狀態已存在但讀取異常，禁止覆寫輪換以免永久遺失既有憑證
+      if (prefs.isKey("msecret") || prefs.isKey("pinSet") || prefs.isKey("pinHash") ||
+          prefs.isKey("pinRet") || prefs.isKey("signcnt") || prefs.isKey("bkpol") ||
+          prefs.isKey("rgen") || hasAnyRkFileLocked()) {
         skey::secureZero(out, 32);
         prefs.end();
         return false;
@@ -3388,6 +3428,7 @@ void sendNoCacheHeaders() {
 void invalidateWebSession() {
   webSessionValid = false;
   webSessionExpiry = 0;
+  webSessionAbsExpiry = 0;
   skey::secureZero(webSessionToken, sizeof(webSessionToken));
   pinChangeSessExpiry = 0;
   skey::secureZero(pinChangeSession, sizeof(pinChangeSession));
@@ -3399,8 +3440,10 @@ void generateSessionToken() {
     webSessionToken[i] = c[skey::randomIndex(36, espRngWrap)];
   }
   webSessionToken[32] = '\0';
-  webSessionValid  = true;
-  webSessionExpiry = nonZeroMs(millis() + WEB_SESSION_MS);
+  unsigned long now = millis();
+  webSessionValid     = true;
+  webSessionExpiry    = nonZeroMs(now + WEB_SESSION_MS);
+  webSessionAbsExpiry = nonZeroMs(now + WEB_SESSION_ABS_MS);
   skey::secureZero(pinChangeSession, sizeof(pinChangeSession));
   pinChangeSessExpiry = 0;
 }
@@ -3408,7 +3451,9 @@ void generateSessionToken() {
 bool checkSession() {
   if (!cfg.isInitialized || pinLocked || rcWipePending || isLockActive(pinLockUntil, millis())) return false;
   if (!webSessionValid) return false;
-  if (!skey::isTimeActive((uint32_t)webSessionExpiry, (uint32_t)millis())) {
+  unsigned long now = millis();
+  if (!skey::isTimeActive((uint32_t)webSessionExpiry, (uint32_t)now) ||
+      !skey::isTimeActive((uint32_t)webSessionAbsExpiry, (uint32_t)now)) {
     invalidateWebSession();
     return false;
   }
@@ -4569,16 +4614,21 @@ void stopWebServer() {
 // 12B. WebUSB PC 管理 RPC（NDJSON，與 Wi-Fi AP 共用 PIN 鎖定與 Vault 驗證）
 // ============================================================
 static constexpr unsigned long WEBUSB_EXPORT_WINDOW_MS  = 60000UL;
+static constexpr unsigned long WEBUSB_EXPORT_ABS_MS     = 5UL * 60UL * 1000UL;
 static constexpr unsigned long WEBUSB_RESTORE_WINDOW_MS = 60000UL;
-static char                 webUsbToken[33]       = {0};
-static bool                 webUsbSessValid       = false;
-static unsigned long        webUsbSessExpiry      = 0;
-static bool                 webUsbExportValid     = false;
-static unsigned long        webUsbExportExpiry    = 0;
-static bool                 webUsbExportFidoOk    = false;
-static bool                 webUsbRestoreActive   = false;
-static bool                 webUsbRestoreAccounts = false;
-static unsigned long        webUsbRestoreExpiry   = 0;
+static constexpr unsigned long WEBUSB_RESTORE_ABS_MS    = 5UL * 60UL * 1000UL;
+static char                 webUsbToken[33]        = {0};
+static bool                 webUsbSessValid        = false;
+static unsigned long        webUsbSessExpiry       = 0;
+static unsigned long        webUsbSessAbsExpiry    = 0;
+static bool                 webUsbExportValid      = false;
+static unsigned long        webUsbExportExpiry     = 0;
+static unsigned long        webUsbExportAbsExpiry  = 0;
+static bool                 webUsbExportFidoOk     = false;
+static bool                 webUsbRestoreActive    = false;
+static bool                 webUsbRestoreAccounts  = false;
+static unsigned long        webUsbRestoreExpiry    = 0;
+static unsigned long        webUsbRestoreAbsExpiry = 0;
 static uint8_t              webUsbRestoreSeed[32] = {0};
 static uint8_t              webUsbRestoreCredIds[Esp32FidoStore::MAX_RK_SLOTS][32] = {{0}};
 static size_t               webUsbRestoreRkCount  = 0;
@@ -4605,12 +4655,15 @@ static bool hexToBytes(const char* hex, uint8_t* out, size_t expectedBytes) {
 static void resetWebUsbExportState() {
   webUsbExportValid = false;
   webUsbExportExpiry = 0;
+  webUsbExportAbsExpiry = 0;
   webUsbExportFidoOk = false;
 }
 
 static bool checkWebUsbExportAuth() {
   if (!webUsbExportValid) return false;
-  if (!skey::isTimeActive((uint32_t)webUsbExportExpiry, (uint32_t)millis())) {
+  unsigned long now = millis();
+  if (!skey::isTimeActive((uint32_t)webUsbExportExpiry, (uint32_t)now) ||
+      !skey::isTimeActive((uint32_t)webUsbExportAbsExpiry, (uint32_t)now)) {
     resetWebUsbExportState();
     return false;
   }
@@ -4625,6 +4678,7 @@ static void resetWebUsbRestoreState(bool discardFs = true) {
   webUsbRestoreAccounts = false;
   webUsbRestoreFido = false;
   webUsbRestoreExpiry = 0;
+  webUsbRestoreAbsExpiry = 0;
   webUsbRestoreRkCount = 0;
   webUsbRestoreAccStage.clear();
   skey::secureZero(webUsbRestoreSeed, sizeof(webUsbRestoreSeed));
@@ -4634,22 +4688,25 @@ static void resetWebUsbRestoreState(bool discardFs = true) {
 static void invalidateWebUsbSession() {
   webUsbSessValid = false;
   webUsbSessExpiry = 0;
+  webUsbSessAbsExpiry = 0;
   skey::secureZero(webUsbToken, sizeof(webUsbToken));
   resetWebUsbExportState();
   resetWebUsbRestoreState();
 }
 
-static bool checkWebUsbSession(const char* tok) {
+static bool checkWebUsbSession(const char* tok, bool touch = true) {
   if (!cfg.isInitialized || pinLocked || rcWipePending || isLockActive(pinLockUntil, millis())) return false;
   if (!webUsbSessValid || !tok) return false;
-  if (!skey::isTimeActive((uint32_t)webUsbSessExpiry, (uint32_t)millis())) {
+  unsigned long now = millis();
+  if (!skey::isTimeActive((uint32_t)webUsbSessExpiry, (uint32_t)now) ||
+      !skey::isTimeActive((uint32_t)webUsbSessAbsExpiry, (uint32_t)now)) {
     invalidateWebUsbSession();
     return false;
   }
   size_t expectedLen = strlen(webUsbToken);
   if (expectedLen == 0) return false;
   bool ok = skey::ctEqualBytes(tok, strlen(tok), webUsbToken, expectedLen);
-  if (ok) webUsbSessExpiry = nonZeroMs(millis() + WEB_SESSION_MS);
+  if (ok && touch) webUsbSessExpiry = nonZeroMs(now + WEB_SESSION_MS);
   return ok;
 }
 
@@ -4813,9 +4870,12 @@ static void handleWebUsbLoop() {
     skeyWebUsbResetRx();
     invalidateWebUsbSession();
   }
-  if (webUsbRestoreActive &&
-      !skey::isTimeActive((uint32_t)webUsbRestoreExpiry, (uint32_t)millis())) {
-    resetWebUsbRestoreState();
+  if (webUsbRestoreActive) {
+    unsigned long restoreNow = millis();
+    if (!skey::isTimeActive((uint32_t)webUsbRestoreExpiry, (uint32_t)restoreNow) ||
+        !skey::isTimeActive((uint32_t)webUsbRestoreAbsExpiry, (uint32_t)restoreNow)) {
+      resetWebUsbRestoreState();
+    }
   }
   if (!skeyWebUsbIsMounted()) return;
 
@@ -4884,11 +4944,15 @@ static void handleWebUsbLoop() {
     pin.toUpperCase();
     if (verifyPinString(pin)) {
       notePinSuccess();
+      resetWebUsbExportState();
+      resetWebUsbRestoreState();
       const char* chars = "abcdefghijklmnopqrstuvwxyz0123456789";
       for (int i = 0; i < 32; ++i) webUsbToken[i] = chars[skey::randomIndex(36, espRngWrap)];
       webUsbToken[32] = '\0';
+      unsigned long authNow = millis();
       webUsbSessValid = true;
-      webUsbSessExpiry = nonZeroMs(millis() + WEB_SESSION_MS);
+      webUsbSessExpiry = nonZeroMs(authNow + WEB_SESSION_MS);
+      webUsbSessAbsExpiry = nonZeroMs(authNow + WEB_SESSION_ABS_MS);
       resp["ok"] = true;
       resp["tok"] = webUsbToken;
       resp["utc"] = rtcEpochNow();
@@ -5232,7 +5296,12 @@ static void handleWebUsbLoop() {
 
   if (strcmp(cmd, "set_ap_pw") == 0) {
     JsonDocument resp;
-    bool wantFixed = req["fixed"] | false;
+    if (!req["fixed"].is<bool>()) {
+      resp["ok"] = false; resp["err"] = "param";
+      sendWebUsbJson(resp);
+      return;
+    }
+    bool wantFixed = req["fixed"].as<bool>();
     if (!wantFixed) {
       if (clearFixedWifiPassword()) {
         resp["ok"] = true;
@@ -5314,8 +5383,10 @@ static void handleWebUsbLoop() {
         const char* chars = "abcdefghijklmnopqrstuvwxyz0123456789";
         for (int i = 0; i < 32; ++i) webUsbToken[i] = chars[skey::randomIndex(36, espRngWrap)];
         webUsbToken[32] = '\0';
+        unsigned long sessNow = millis();
         webUsbSessValid = true;
-        webUsbSessExpiry = nonZeroMs(millis() + WEB_SESSION_MS);
+        webUsbSessExpiry = nonZeroMs(sessNow + WEB_SESSION_MS);
+        webUsbSessAbsExpiry = nonZeroMs(sessNow + WEB_SESSION_ABS_MS);
         resp["ok"] = true;
         resp["tok"] = webUsbToken;
         feedback(60, 0x00FF00);
@@ -5358,8 +5429,10 @@ static void handleWebUsbLoop() {
       sendWebUsbJson(resp); return;
     }
     notePinSuccess();
+    unsigned long expNow = millis();
     webUsbExportValid = true;
-    webUsbExportExpiry = nonZeroMs(millis() + WEBUSB_EXPORT_WINDOW_MS);
+    webUsbExportExpiry = nonZeroMs(expNow + WEBUSB_EXPORT_WINDOW_MS);
+    webUsbExportAbsExpiry = nonZeroMs(expNow + WEBUSB_EXPORT_ABS_MS);
     webUsbExportFidoOk = false;
 
     auto pol = g_fidoStore.getBackupPolicy();
@@ -5415,6 +5488,10 @@ static void handleWebUsbLoop() {
     }
     if (!promptWebUsbPhysicalConfirm("EXPORT FIDO?", "Seed + Passkeys", "Check PC prompt", 30000)) {
       resp["ok"] = false; resp["err"] = "denied";
+      sendWebUsbJson(resp); return;
+    }
+    if (!checkWebUsbSession(tok, false) || !checkWebUsbExportAuth()) {
+      resp["ok"] = false; resp["err"] = "reauth";
       sendWebUsbJson(resp); return;
     }
     uint8_t seed[32] = {0};
@@ -5523,9 +5600,11 @@ static void handleWebUsbLoop() {
       }
       webUsbRestoreFido = true;
     }
+    unsigned long resNow = millis();
     webUsbRestoreAccounts = doAcc;
     webUsbRestoreActive = true;
-    webUsbRestoreExpiry = nonZeroMs(millis() + WEBUSB_RESTORE_WINDOW_MS);
+    webUsbRestoreExpiry = nonZeroMs(resNow + WEBUSB_RESTORE_WINDOW_MS);
+    webUsbRestoreAbsExpiry = nonZeroMs(resNow + WEBUSB_RESTORE_ABS_MS);
     resp["ok"] = true;
     sendWebUsbJson(resp);
     return;
@@ -5704,6 +5783,14 @@ static void handleWebUsbLoop() {
       resp["ok"] = false; resp["err"] = "denied";
       sendWebUsbJson(resp); return;
     }
+    unsigned long postNow = millis();
+    if (!checkWebUsbSession(tok, false) || !webUsbRestoreActive ||
+        !skey::isTimeActive((uint32_t)webUsbRestoreExpiry, (uint32_t)postNow) ||
+        !skey::isTimeActive((uint32_t)webUsbRestoreAbsExpiry, (uint32_t)postNow)) {
+      resetWebUsbRestoreState();
+      resp["ok"] = false; resp["err"] = "state";
+      sendWebUsbJson(resp); return;
+    }
     bool ok = true;
     bool rollbackFailed = false;
     bool fidoCommitted = false;
@@ -5808,6 +5895,23 @@ void performFactoryWipe() {
   ESP.restart();
 }
 
+static bool hasAnyNvsState() {
+  Preferences p;
+  if (!p.begin("skey", false)) return true; // fail-closed
+  bool skeyUsed = p.isKey("devkey") || p.isKey("vaultVer") || p.isKey("pinFail") ||
+                  p.isKey("pinLocked") || p.isKey("pinLockEnd") || p.isKey("rcFail") ||
+                  p.isKey("rcLockEnd") || p.isKey("rcWipe");
+  p.end();
+  if (skeyUsed) return true;
+  Preferences pf;
+  if (!pf.begin("skey_fido", false)) return true; // fail-closed
+  bool fidoUsed = pf.isKey("msecret") || pf.isKey("pinSet") || pf.isKey("pinHash") ||
+                  pf.isKey("pinRet") || pf.isKey("signcnt") || pf.isKey("bkpol") ||
+                  pf.isKey("rgen");
+  pf.end();
+  return fidoUsed;
+}
+
 // ============================================================
 // 13. Setup
 // ============================================================
@@ -5829,7 +5933,13 @@ void setup() {
   if (rtcPowerLost) {
     rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
   }
-  if (!LittleFS.begin(true)) showFatalError("LittleFS failed");
+  bool nvsHasPriorState = hasAnyNvsState();
+  if (!LittleFS.begin(false)) {
+    // 僅於 NVS 確認完全空白（全新或 erase_flash）才允許初始化空白檔案系統，避免異常掛載失敗靜默清空資料
+    if (nvsHasPriorState || !LittleFS.begin(true)) {
+      showFatalError("LittleFS failed");
+    }
+  }
   g_fsMutex = xSemaphoreCreateMutex();
   if (!g_fsMutex) showFatalError("FS mutex failed");
   g_fidoOpMutex = xSemaphoreCreateMutex();
@@ -5885,7 +5995,8 @@ void setup() {
   lastActivityMs = millis();
   markOledDirty();
   if (!cfg.isInitialized) {
-    if (LittleFS.exists("/vault.json") || pinLocked || pinFailCount > 0 ||
+    if (LittleFS.exists("/vault.json") || LittleFS.exists("/vault.restore") ||
+        g_fidoStore.hasUsageState() || pinLocked || pinFailCount > 0 ||
         rcFailCount > 0 || rcWipePending || pinLockEndEpoch != 0 || rcLockEndEpoch != 0) {
       showFatalError("Config missing");
     }
@@ -6235,6 +6346,7 @@ void loop() {
   bool inPinMode = (currentMode == MODE_PIN_VERIFY   ||
                     currentMode == MODE_PIN_SETTING  ||
                     currentMode == MODE_FACTORY_PIN  ||
+                    currentMode == MODE_BKPOL_PIN    ||
                     currentMode == MODE_PIN_NEW      ||
                     currentMode == MODE_PIN_CONFIRM  ||
                     currentMode == MODE_RECOVERY_INPUT);
@@ -6613,9 +6725,16 @@ void loop() {
         auto target = (sysEditBackupVal == 1)
                           ? skey::fido::BackupPolicy::EXPORTABLE_SEED
                           : skey::fido::BackupPolicy::HARDWARE_BOUND;
-        bool ok = g_fidoStore.setBackupPolicy(target);
-        sysMenuEditing = false;
-        feedback(ok ? 100 : 300, ok ? 0x00FF00 : 0xFF0000);
+        if (target == g_fidoStore.getBackupPolicy()) {
+          sysMenuEditing = false;
+          feedback(60, 0x00FF00);
+        } else {
+          pendingBkpolTarget = static_cast<uint8_t>(target);
+          sysMenuEditing = false;
+          currentMode = MODE_BKPOL_PIN;
+          clearPinBuf();
+          feedback(60, 0x00AAFF);
+        }
       } else if (e.val == KEY_VAL_BACK) {
         sysMenuEditing = false;
         feedback(50, 0xFF6600);
@@ -6747,6 +6866,30 @@ void loop() {
     }
     break;
 
+  case MODE_BKPOL_PIN:
+    if (isPinChar(e.val)) {
+      pinBufAddChar((char)e.val);
+    } else if (e.val == KEY_VAL_DEL) { pinBufDelChar(); }
+    else if (e.val == KEY_VAL_BACK) { currentMode = MODE_SYS_MENU; clearPinBuf(); break; }
+    if (pinBufIdx == PIN_LEN) {
+      if (verifyPin()) {
+        notePinSuccess();
+        clearPinBuf();
+        auto target = (pendingBkpolTarget == 1)
+                          ? skey::fido::BackupPolicy::EXPORTABLE_SEED
+                          : skey::fido::BackupPolicy::HARDWARE_BOUND;
+        bool ok = g_fidoStore.setBackupPolicy(target);
+        currentMode = MODE_SYS_MENU;
+        feedback(ok ? 100 : 300, ok ? 0x00FF00 : 0xFF0000);
+      } else {
+        notePinFailure();
+        clearPinBuf();
+        if (pinLocked) currentMode = MODE_PIN_LOCKED;
+        else { feedback(500, 0xFF0000); currentMode = MODE_SYS_MENU; }
+      }
+    }
+    break;
+
   case MODE_PASSKEY_LIST: {
     int total = (int)g_fidoStore.residentKeyCount();
     if (e.val == '1' && total > 1) {
@@ -6832,6 +6975,7 @@ void loop() {
                            currentMode == MODE_PIN_NEW       ||
                            currentMode == MODE_PIN_CONFIRM   ||
                            currentMode == MODE_FACTORY_PIN   ||
+                           currentMode == MODE_BKPOL_PIN     ||
                            currentMode == MODE_RECOVERY_INPUT);
   bool hasCountdown = isPinInputScreen &&
                       (currentMode != MODE_SET_PIN &&
@@ -6879,6 +7023,7 @@ void loop() {
     case MODE_PIN_NEW:        drawPinInput("NEW PIN",      true,  true,  false);     break;
     case MODE_PIN_CONFIRM:    drawPinInput("CONFIRM NEW",  true,  true,  false);     break;
     case MODE_FACTORY_PIN:    drawPinInput("CONFIRM RST",  true,  true,  true);      break;
+    case MODE_BKPOL_PIN:      drawPinInput("FIDO RST PIN", true,  true,  true);      break;
     case MODE_RECOVERY_INPUT: drawRecoveryInput();                                   break;
     default: break;
   }
