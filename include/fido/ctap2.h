@@ -86,6 +86,7 @@ static constexpr uint32_t PIN_TOKEN_INITIAL_USE_MS = 30000UL;
 static constexpr uint32_t PIN_TOKEN_TTL_MS         = 300000UL;
 static constexpr uint32_t RESET_WINDOW_MS     = 10000UL;
 static constexpr uint32_t NEXT_ASSERT_TTL_MS  = 30000UL;
+static constexpr uint32_t CM_ENUM_TTL_MS      = 30000UL;
 
 // Stateless Credential ID：Ver(1B) || Nonce(12B) || CT(36B) || Tag(16B) = 65B
 static constexpr uint8_t STATELESS_CRED_VER    = 0x01;
@@ -243,10 +244,10 @@ public:
         return handleGetAssertion(cid, body, bodyLen, resp, maxResp, outRespLen, nowMs);
 
       case CTAP2_CMD_GET_NEXT_ASSERTION:
-        return handleGetNextAssertion(resp, maxResp, outRespLen, nowMs);
+        return handleGetNextAssertion(cid, resp, maxResp, outRespLen, nowMs);
 
       case CTAP2_CMD_CRED_MGMT:
-        return handleCredMgmt(body, bodyLen, resp, maxResp, outRespLen, nowMs);
+        return handleCredMgmt(cid, body, bodyLen, resp, maxResp, outRespLen, nowMs);
 
       case CTAP2_CMD_RESET:
         return handleReset(cid, resp, outRespLen, nowMs);
@@ -265,6 +266,10 @@ public:
     }
     if (pendingCount_ > 0 && static_cast<int32_t>(pendingExpiry_ - nowMs) <= 0) {
       clearPendingAssertions();
+    }
+    if ((cmRpCount_ > 0 || cmCredCount_ > 0) &&
+        static_cast<int32_t>(cmExpiry_ - nowMs) <= 0) {
+      clearCredMgmtState();
     }
   }
 
@@ -352,14 +357,17 @@ private:
   uint8_t          pendingFlags_   = 0;
   uint32_t         pendingSignCnt_ = 0;
   uint32_t         pendingExpiry_  = 0;
+  uint32_t         pendingCid_     = 0;
 
   // CredentialManagement enumeration state (RAM only, < 160B)
-  uint8_t cmRpSlots_[FIDO_MAX_CM_SLOTS]   = {0};
-  size_t  cmRpCount_                      = 0;
-  size_t  cmRpIdx_                        = 0;
-  uint8_t cmCredSlots_[FIDO_MAX_CM_SLOTS] = {0};
-  size_t  cmCredCount_                    = 0;
-  size_t  cmCredIdx_                      = 0;
+  uint8_t  cmRpSlots_[FIDO_MAX_CM_SLOTS]   = {0};
+  size_t   cmRpCount_                      = 0;
+  size_t   cmRpIdx_                        = 0;
+  uint8_t  cmCredSlots_[FIDO_MAX_CM_SLOTS] = {0};
+  size_t   cmCredCount_                    = 0;
+  size_t   cmCredIdx_                      = 0;
+  uint32_t cmCid_                          = 0;
+  uint32_t cmExpiry_                       = 0;
 
   static bool isCanonIntAfter(int64_t prev, int64_t cur) {
     if (prev >= 0 && cur >= 0) return cur > prev;
@@ -491,6 +499,7 @@ private:
     pendingFlags_ = 0;
     pendingSignCnt_ = 0;
     pendingExpiry_ = 0;
+    pendingCid_ = 0;
     skey::secureZero(pendingCdh_, sizeof(pendingCdh_));
   }
 
@@ -499,6 +508,8 @@ private:
     cmRpIdx_ = 0;
     cmCredCount_ = 0;
     cmCredIdx_ = 0;
+    cmCid_ = 0;
+    cmExpiry_ = 0;
     memset(cmRpSlots_, 0, sizeof(cmRpSlots_));
     memset(cmCredSlots_, 0, sizeof(cmCredSlots_));
   }
@@ -1386,7 +1397,8 @@ private:
       return writeStatus(resp, outRespLen, CTAP2_ERR_MISSING_PARAMETER);
     }
     if (clientDataHashLen != 32 || rpIdLen == 0 || rpIdLen > FIDO_MAX_RP_ID_LEN ||
-        userIdLen == 0 || userIdLen > FIDO_MAX_USER_ID_LEN) {
+        userIdLen == 0 || userIdLen > FIDO_MAX_USER_ID_LEN ||
+        userNameLen > 64 || userDispLen > 64) {
       return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_LENGTH);
     }
     if (!isValidRpId(rpIdPtr, rpIdLen) ||
@@ -1993,6 +2005,7 @@ private:
       pendingFlags_ = flags;
       pendingSignCnt_ = signCount;
       pendingExpiry_ = nowMs + NEXT_ASSERT_TTL_MS;
+      pendingCid_ = cid;
       for (size_t i = 0; i < extraCount; ++i) {
         if (hasAllowList) {
           const Span& s = allowList[extraAllowIdx[i]];
@@ -2013,11 +2026,14 @@ private:
   // ------------------------------------------------------------
   // 0x08 authenticatorGetNextAssertion
   // ------------------------------------------------------------
-  bool handleGetNextAssertion(uint8_t* resp, size_t maxResp, size_t& outRespLen,
+  bool handleGetNextAssertion(uint32_t cid, uint8_t* resp, size_t maxResp, size_t& outRespLen,
                               uint32_t nowMs) {
     if (pendingIdx_ >= pendingCount_ ||
         static_cast<int32_t>(pendingExpiry_ - nowMs) <= 0) {
       clearPendingAssertions();
+      return writeStatus(resp, outRespLen, CTAP2_ERR_NOT_ALLOWED);
+    }
+    if (cid != pendingCid_) {
       return writeStatus(resp, outRespLen, CTAP2_ERR_NOT_ALLOWED);
     }
     size_t idx = pendingIdx_++;
@@ -2175,7 +2191,7 @@ private:
     return true;
   }
 
-  bool handleCredMgmt(const uint8_t* body, size_t bodyLen,
+  bool handleCredMgmt(uint32_t cid, const uint8_t* body, size_t bodyLen,
                       uint8_t* resp, size_t maxResp, size_t& outRespLen,
                       uint32_t nowMs) {
     CborReader r(body, bodyLen);
@@ -2223,10 +2239,14 @@ private:
     }
     if (r.hasMore() || !hasSubCmd) return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_CBOR);
 
-    // 續傳指令（不須重新驗證 MAC）
+    // 續傳指令（不須重新驗證 MAC，但綁定起始 cid 與 30s TTL）
     if (subCmd == CM_CMD_ENUMERATE_RPS_NEXT) {
-      if (cmRpIdx_ >= cmRpCount_) {
+      if (cmRpIdx_ >= cmRpCount_ ||
+          static_cast<int32_t>(cmExpiry_ - nowMs) <= 0) {
         clearCredMgmtState();
+        return writeStatus(resp, outRespLen, CTAP2_ERR_NOT_ALLOWED);
+      }
+      if (cid != cmCid_) {
         return writeStatus(resp, outRespLen, CTAP2_ERR_NOT_ALLOWED);
       }
       ResidentKeyRecord rec;
@@ -2241,14 +2261,22 @@ private:
       w.writeMapHeader(2);
       w.writeUint(3); w.writeMapHeader(1); w.writeText("id"); w.writeText(rec.rpId);
       w.writeUint(4); w.writeBytes(rec.rpIdHash, 32);
-      if (!w.ok()) return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      if (!w.ok()) {
+        clearCredMgmtState();
+        return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      }
+      if (cmRpIdx_ >= cmRpCount_) clearCredMgmtState();
       outRespLen = 1 + w.length();
       return true;
     }
 
     if (subCmd == CM_CMD_ENUMERATE_CREDS_NEXT) {
-      if (cmCredIdx_ >= cmCredCount_) {
+      if (cmCredIdx_ >= cmCredCount_ ||
+          static_cast<int32_t>(cmExpiry_ - nowMs) <= 0) {
         clearCredMgmtState();
+        return writeStatus(resp, outRespLen, CTAP2_ERR_NOT_ALLOWED);
+      }
+      if (cid != cmCid_) {
         return writeStatus(resp, outRespLen, CTAP2_ERR_NOT_ALLOWED);
       }
       ResidentKeyRecord rec;
@@ -2259,6 +2287,7 @@ private:
       }
       bool ok = encodeCmCredential(rec, 0, resp, maxResp, outRespLen);
       rec.wipeSecrets();
+      if (!ok || cmCredIdx_ >= cmCredCount_) clearCredMgmtState();
       return ok;
     }
 
@@ -2312,13 +2341,19 @@ private:
       }
       rec.wipeSecrets();
       cmRpIdx_ = 1;
+      cmCid_ = cid;
+      cmExpiry_ = nowMs + CM_ENUM_TTL_MS;
       resp[0] = CTAP2_OK;
       CborWriter w(resp + 1, maxResp - 1);
       w.writeMapHeader(3);
       w.writeUint(3); w.writeMapHeader(1); w.writeText("id"); w.writeText(rec.rpId);
       w.writeUint(4); w.writeBytes(rec.rpIdHash, 32);
       w.writeUint(5); w.writeUint(cmRpCount_);
-      if (!w.ok()) return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      if (!w.ok()) {
+        clearCredMgmtState();
+        return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
+      }
+      if (cmRpCount_ <= 1) clearCredMgmtState();
       outRespLen = 1 + w.length();
       return true;
     }
@@ -2363,8 +2398,11 @@ private:
         return writeStatus(resp, outRespLen, CTAP2_ERR_OTHER);
       }
       cmCredIdx_ = 1;
+      cmCid_ = cid;
+      cmExpiry_ = nowMs + CM_ENUM_TTL_MS;
       bool ok = encodeCmCredential(rec, cmCredCount_, resp, maxResp, outRespLen);
       rec.wipeSecrets();
+      if (!ok || cmCredCount_ <= 1) clearCredMgmtState();
       return ok;
     }
 
@@ -2438,6 +2476,9 @@ private:
       }
       if (!credId.ptr || !hasUser || !userId || userIdLen == 0 || userIdLen > FIDO_MAX_USER_ID_LEN) {
         return writeStatus(resp, outRespLen, CTAP2_ERR_MISSING_PARAMETER);
+      }
+      if (userNameLen > 64 || userDispLen > 64) {
+        return writeStatus(resp, outRespLen, CTAP2_ERR_INVALID_LENGTH);
       }
       if (!hasNoControlChars(userName, userNameLen) ||
           !hasNoControlChars(userDisp, userDispLen)) {

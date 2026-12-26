@@ -280,7 +280,13 @@ const int FILL_MENU_COUNT = 4;
 int     sysMenuSel       = 0;
 bool    sysMenuEditing   = false;
 uint8_t sysEditBackupVal = 0;
-static uint8_t pendingBkpolTarget = 0;
+enum SysPinAction : uint8_t {
+  SYS_PIN_BKPOL    = 0,
+  SYS_PIN_USB_MODE = 1,
+  SYS_PIN_AP_PASS  = 2,
+};
+static SysPinAction pendingSysPinAction = SYS_PIN_BKPOL;
+static uint8_t      pendingSysPinTarget = 0;
 int     passkeySel       = 0;
 const int SYS_MENU_COUNT = 10;
 
@@ -2654,7 +2660,11 @@ private:
     outRec.userName[64] = '\0';
     outRec.userDisplayName[64] = '\0';
     skey::secureZero(pt, sizeof(pt));
-    return (outRec.userIdLen <= 64);
+    if (outRec.userIdLen > 64) {
+      outRec.wipeSecrets();
+      return false;
+    }
+    return true;
   }
 };
 
@@ -3024,8 +3034,19 @@ void drawFidoPrompt(const FidoPromptSnapshot& snap) {
 
   if (snap.userName[0] != '\0') {
     char usrDisp[25];
-    strncpy(usrDisp, snap.userName, sizeof(usrDisp) - 1);
-    usrDisp[sizeof(usrDisp) - 1] = '\0';
+    size_t uLen = strlen(snap.userName);
+    if (uLen < sizeof(usrDisp)) {
+      memcpy(usrDisp, snap.userName, uLen + 1);
+    } else {
+      size_t keep = sizeof(usrDisp) - 3; // head + ".." + '\0'
+      while (keep > 0 && (static_cast<uint8_t>(snap.userName[keep]) & 0xC0U) == 0x80U) {
+        --keep;
+      }
+      if (keep > 0) memcpy(usrDisp, snap.userName, keep);
+      usrDisp[keep] = '.';
+      usrDisp[keep + 1] = '.';
+      usrDisp[keep + 2] = '\0';
+    }
     u8g2.setFont(u8g2_font_5x7_tf);
     int uw = u8g2.getStrWidth(usrDisp);
     u8g2.drawStr((uw < 126) ? (128 - uw) / 2 : 1, 44, usrDisp);
@@ -3659,9 +3680,9 @@ String pinInputWidget(const String& inputId, const String& displayId,
 }
 
 void handleWebRoot() {
-  touchWebActivity();
   sendNoCacheHeaders();
   if (checkSession()) {
+    touchWebActivity();
     server.sendHeader("Location", "/manage", true);
     server.send(302, "text/plain", "");
     return;
@@ -3710,7 +3731,6 @@ static bool promptPhysicalConfirm(const char* title, const char* line1,
                                   bool forWebUsb);
 
 void handleWebAuth() {
-  touchWebActivity();
   sendNoCacheHeaders();
   unsigned long now = millis();
   if (pinLocked) {
@@ -3742,6 +3762,7 @@ void handleWebAuth() {
       return;
     }
     generateSessionToken();
+    touchWebActivity();
     server.sendHeader("Set-Cookie",
       String("sk=") + webSessionToken + "; Path=/; HttpOnly; SameSite=Strict");
     server.send(200, "application/json", "{\"ok\":true}");
@@ -3767,13 +3788,13 @@ void handleWebAuth() {
 }
 
 void handleWebManage() {
-  touchWebActivity();
   sendNoCacheHeaders();
   if (!checkSession()) {
     server.sendHeader("Location", "/", true);
     server.send(302, "text/plain", "");
     return;
   }
+  touchWebActivity();
 
   String h = htmlHead("SKey Pro Manage");
   String csrf = getCsrfToken();
@@ -3936,12 +3957,12 @@ void handleWebManage() {
 }
 
 void handleWebLogout() {
-  touchWebActivity();
   sendNoCacheHeaders();
   if (!checkCsrf()) {
     server.send(403, "text/plain", "Forbidden");
     return;
   }
+  touchWebActivity();
   invalidateWebSession();
   server.sendHeader("Set-Cookie", "sk=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
   server.sendHeader("Location", "/", true);
@@ -3949,9 +3970,9 @@ void handleWebLogout() {
 }
 
 void handleWebSetTime() {
-  touchWebActivity();
   sendNoCacheHeaders();
   if (!checkCsrf()) { server.send(403, "text/plain", "Forbidden"); return; }
+  touchWebActivity();
   if (!server.hasArg("t") || !server.hasArg("tz")) { server.send(400, "text/plain", "Bad Request"); return; }
   uint32_t utcTs = 0;
   long timezoneOffset = 0;
@@ -3998,9 +4019,9 @@ void handleWebSetTime() {
 }
 
 void handleWebDel() {
-  touchWebActivity();
   sendNoCacheHeaders();
   if (!checkCsrf()) { server.send(403, "text/plain", "Forbidden"); return; }
+  touchWebActivity();
   int idx = -1;
   if (!parseAccountIdArg(idx)) {
     server.sendHeader("Location", "/manage?err=idx", true);
@@ -4026,13 +4047,13 @@ void handleWebDel() {
 }
 
 void handleWebEdit() {
-  touchWebActivity();
   sendNoCacheHeaders();
   if (!checkSession()) {
     server.sendHeader("Location", "/", true);
     server.send(302, "text/plain", "");
     return;
   }
+  touchWebActivity();
   int idx = -1;
   if (!parseAccountIdArg(idx)) {
     server.sendHeader("Location", "/manage?err=idx", true);
@@ -4117,12 +4138,12 @@ void handleWebEdit() {
 }
 
 void handleWebReveal() {
-  touchWebActivity();
   sendNoCacheHeaders();
   if (!checkCsrf()) {
     server.send(403, "application/json", "{\"ok\":false}");
     return;
   }
+  touchWebActivity();
   int idx = -1;
   if (!parseAccountIdArg(idx)) {
     server.send(404, "application/json", "{\"ok\":false}");
@@ -4146,9 +4167,9 @@ void handleWebReveal() {
 }
 
 void handleWebUpdate() {
-  touchWebActivity();
   sendNoCacheHeaders();
   if (!checkCsrf()) { server.send(403, "text/plain", "Forbidden"); return; }
+  touchWebActivity();
   int idx = -1;
   if (!parseAccountIdArg(idx)) {
     server.sendHeader("Location", "/manage?err=idx", true);
@@ -4238,9 +4259,9 @@ void handleWebUpdate() {
 }
 
 void handleWebAdd() {
-  touchWebActivity();
   sendNoCacheHeaders();
   if (!checkCsrf()) { server.send(403, "text/plain", "Forbidden"); return; }
+  touchWebActivity();
   if ((int)accounts.size() >= MAX_ACCOUNTS) {
     server.sendHeader("Location", "/manage?err=full", true);
     server.send(302, "text/plain", "");
@@ -4307,13 +4328,13 @@ void handleWebAdd() {
 }
 
 void handleWebChangePin() {
-  touchWebActivity();
   sendNoCacheHeaders();
   if (!checkSession()) {
     server.sendHeader("Location", "/", true);
     server.send(302, "text/plain", "");
     return;
   }
+  touchWebActivity();
   String csrf = getCsrfToken();
   String step = server.arg("step");
   if (step.isEmpty()) step = "1";
@@ -4400,12 +4421,12 @@ void handleWebChangePin() {
 }
 
 void handleWebVerifyOldPin() {
-  touchWebActivity();
   sendNoCacheHeaders();
   if (!checkCsrf()) {
     server.send(403, "application/json", "{\"ok\":false,\"err\":\"csrf\"}");
     return;
   }
+  touchWebActivity();
   unsigned long now = millis();
   if (pinLocked) {
     invalidateWebSession();
@@ -4452,12 +4473,12 @@ void handleWebVerifyOldPin() {
 static void invalidateWebUsbSession();
 
 void handleWebUpdatePin() {
-  touchWebActivity();
   sendNoCacheHeaders();
   if (!checkCsrf()) {
     server.send(403, "application/json", "{\"ok\":false,\"err\":\"csrf\"}");
     return;
   }
+  touchWebActivity();
   if (!hasActivePinChangeSession()) {
     server.send(403, "application/json", "{\"ok\":false,\"err\":\"session\"}");
     return;
@@ -4492,9 +4513,9 @@ void handleWebUpdatePin() {
 }
 
 void handleWebMoveUp() {
-  touchWebActivity();
   sendNoCacheHeaders();
   if (!checkCsrf()) { server.send(403, "text/plain", "Forbidden"); return; }
+  touchWebActivity();
   int idx = -1;
   if (!parseAccountIdArg(idx) || idx == 0) {
     server.send(400, "text/plain", "Bad Request");
@@ -4515,9 +4536,9 @@ void handleWebMoveUp() {
 }
 
 void handleWebMoveDown() {
-  touchWebActivity();
   sendNoCacheHeaders();
   if (!checkCsrf()) { server.send(403, "text/plain", "Forbidden"); return; }
+  touchWebActivity();
   int idx = -1;
   if (!parseAccountIdArg(idx) || idx >= (int)accounts.size() - 1) {
     server.send(400, "text/plain", "Bad Request");
@@ -4538,9 +4559,9 @@ void handleWebMoveDown() {
 }
 
 void handleWebApPw() {
-  touchWebActivity();
   sendNoCacheHeaders();
   if (!checkCsrf()) { server.send(403, "text/plain", "Forbidden"); return; }
+  touchWebActivity();
   String mode = server.arg("mode");
   if (mode == "rand") {
     if (!clearFixedWifiPassword()) {
@@ -5315,6 +5336,8 @@ static void handleWebUsbLoop() {
         }
         if (!promptWebUsbPhysicalConfirm("DELETE PASSKEY?", rpDisp, userHint, 30000)) {
           resp["ok"] = false; resp["err"] = "denied";
+        } else if (webUsbResetPending || !checkWebUsbSession(tok, false)) {
+          resp["ok"] = false; resp["err"] = "auth";
         } else if (!g_fidoStore.deleteResidentKeyByCredId(cid, sizeof(cid))) {
           resp["ok"] = false; resp["err"] = "not_found";
         } else {
@@ -6742,23 +6765,17 @@ void loop() {
         feedback(20, 0);
       } else if (e.val == '3') {
         bool wantFixed = (sysEditBackupVal == 1);
-        bool ok = true;
-        if (wantFixed != cfg.apFixedMode) {
-          if (wantFixed) {
-            char savedPw[sizeof(wifiPassword)];
-            memcpy(savedPw, wifiPassword, sizeof(savedPw));
-            generateWifiPassword();
-            String genPw(wifiPassword);
-            memcpy(wifiPassword, savedPw, sizeof(wifiPassword));
-            skey::secureZero(savedPw, sizeof(savedPw));
-            ScopedStringWipe wg{genPw};
-            ok = setFixedWifiPassword(genPw);
-          } else {
-            ok = clearFixedWifiPassword();
-          }
+        if (wantFixed == cfg.apFixedMode) {
+          sysMenuEditing = false;
+          feedback(60, 0x00FF00);
+        } else {
+          pendingSysPinAction = SYS_PIN_AP_PASS;
+          pendingSysPinTarget = sysEditBackupVal;
+          sysMenuEditing = false;
+          currentMode = MODE_BKPOL_PIN;
+          clearPinBuf();
+          feedback(60, 0x00AAFF);
         }
-        sysMenuEditing = false;
-        feedback(ok ? 100 : 300, ok ? 0x00FF00 : 0xFF0000);
       } else if (e.val == KEY_VAL_BACK) {
         sysMenuEditing = false;
         feedback(50, 0xFF6600);
@@ -6775,7 +6792,8 @@ void loop() {
           sysMenuEditing = false;
           feedback(60, 0x00FF00);
         } else {
-          pendingBkpolTarget = static_cast<uint8_t>(target);
+          pendingSysPinAction = SYS_PIN_BKPOL;
+          pendingSysPinTarget = static_cast<uint8_t>(target);
           sysMenuEditing = false;
           currentMode = MODE_BKPOL_PIN;
           clearPinBuf();
@@ -6792,24 +6810,19 @@ void loop() {
                           : (uint8_t)USB_MODE_FIDO_ONLY;
         feedback(20, 0);
       } else if (e.val == '3') {
-        if (cfg.usbMode != sysEditBackupVal) {
-          if (!saveConfig()) {
-            cfg.usbMode = sysEditBackupVal;
-            sysMenuEditing = false;
-            feedback(300, 0xFF0000);
-            break;
-          }
-          u8g2.clearBuffer();
-          u8g2.setFont(u8g2_font_6x10_tf);
-          u8g2.drawStr(14, 30, "Rebooting USB...");
-          u8g2.drawStr(14, 46, (cfg.usbMode == USB_MODE_FIDO_ONLY) ? "Mode: FIDO-Only" : "Mode: Hybrid");
-          u8g2.sendBuffer();
-          feedback(200, 0x00FF00);
-          delay(300);
-          ESP.restart();
+        if (cfg.usbMode == sysEditBackupVal) {
+          sysMenuEditing = false;
+          feedback(60, 0x00FF00);
+        } else {
+          uint8_t wantMode = cfg.usbMode;
+          cfg.usbMode = sysEditBackupVal; // restore until PIN succeeds
+          pendingSysPinAction = SYS_PIN_USB_MODE;
+          pendingSysPinTarget = wantMode;
+          sysMenuEditing = false;
+          currentMode = MODE_BKPOL_PIN;
+          clearPinBuf();
+          feedback(60, 0x00AAFF);
         }
-        sysMenuEditing = false;
-        feedback(100, 0x00FF00);
       } else if (e.val == KEY_VAL_BACK) {
         cfg.usbMode = sysEditBackupVal;
         sysMenuEditing = false;
@@ -6921,12 +6934,52 @@ void loop() {
       if (verifyPin()) {
         notePinSuccess();
         clearPinBuf();
-        auto target = (pendingBkpolTarget == 1)
-                          ? skey::fido::BackupPolicy::EXPORTABLE_SEED
-                          : skey::fido::BackupPolicy::HARDWARE_BOUND;
-        bool ok = g_fidoStore.setBackupPolicy(target);
-        currentMode = MODE_SYS_MENU;
-        feedback(ok ? 100 : 300, ok ? 0x00FF00 : 0xFF0000);
+        if (pendingSysPinAction == SYS_PIN_BKPOL) {
+          auto target = (pendingSysPinTarget == 1)
+                            ? skey::fido::BackupPolicy::EXPORTABLE_SEED
+                            : skey::fido::BackupPolicy::HARDWARE_BOUND;
+          bool ok = g_fidoStore.setBackupPolicy(target);
+          currentMode = MODE_SYS_MENU;
+          feedback(ok ? 100 : 300, ok ? 0x00FF00 : 0xFF0000);
+        } else if (pendingSysPinAction == SYS_PIN_AP_PASS) {
+          bool wantFixed = (pendingSysPinTarget == 1);
+          bool ok = true;
+          if (wantFixed != cfg.apFixedMode) {
+            if (wantFixed) {
+              char savedPw[sizeof(wifiPassword)];
+              memcpy(savedPw, wifiPassword, sizeof(savedPw));
+              generateWifiPassword();
+              String genPw(wifiPassword);
+              memcpy(wifiPassword, savedPw, sizeof(wifiPassword));
+              skey::secureZero(savedPw, sizeof(savedPw));
+              ScopedStringWipe wg{genPw};
+              ok = setFixedWifiPassword(genPw);
+            } else {
+              ok = clearFixedWifiPassword();
+            }
+          }
+          currentMode = MODE_SYS_MENU;
+          feedback(ok ? 100 : 300, ok ? 0x00FF00 : 0xFF0000);
+        } else if (pendingSysPinAction == SYS_PIN_USB_MODE) {
+          uint8_t prevMode = cfg.usbMode;
+          cfg.usbMode = pendingSysPinTarget;
+          if (!saveConfig()) {
+            cfg.usbMode = prevMode;
+            currentMode = MODE_SYS_MENU;
+            feedback(300, 0xFF0000);
+          } else {
+            u8g2.clearBuffer();
+            u8g2.setFont(u8g2_font_6x10_tf);
+            u8g2.drawStr(14, 30, "Rebooting USB...");
+            u8g2.drawStr(14, 46, (cfg.usbMode == USB_MODE_FIDO_ONLY) ? "Mode: FIDO-Only" : "Mode: Hybrid");
+            u8g2.sendBuffer();
+            feedback(200, 0x00FF00);
+            delay(300);
+            ESP.restart();
+          }
+        } else {
+          currentMode = MODE_SYS_MENU;
+        }
       } else {
         notePinFailure();
         clearPinBuf();
@@ -7069,7 +7122,17 @@ void loop() {
     case MODE_PIN_NEW:        drawPinInput("NEW PIN",      true,  true,  false);     break;
     case MODE_PIN_CONFIRM:    drawPinInput("CONFIRM NEW",  true,  true,  false);     break;
     case MODE_FACTORY_PIN:    drawPinInput("CONFIRM RST",  true,  true,  true);      break;
-    case MODE_BKPOL_PIN:      drawPinInput("FIDO RST PIN", true,  true,  true, "Wipes PIN & Stateless"); break;
+    case MODE_BKPOL_PIN:
+      if (pendingSysPinAction == SYS_PIN_USB_MODE) {
+        drawPinInput("USB MODE PIN", true, true, true,
+                     (pendingSysPinTarget == USB_MODE_FIDO_ONLY) ? "Switch: FIDO-Only" : "Switch: Hybrid");
+      } else if (pendingSysPinAction == SYS_PIN_AP_PASS) {
+        drawPinInput("AP PASS PIN", true, true, true,
+                     (pendingSysPinTarget == 1) ? "Switch: Fixed PW" : "Switch: Random PW");
+      } else {
+        drawPinInput("FIDO RST PIN", true, true, true, "Wipes FIDO PIN+Keys");
+      }
+      break;
     case MODE_RECOVERY_INPUT: drawRecoveryInput();                                   break;
     default: break;
   }

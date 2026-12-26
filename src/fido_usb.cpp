@@ -112,14 +112,12 @@ static void ctaphid_reset(uint8_t rhport) {
   s_rxArmed = false;
   s_epIn = 0;
   s_epOut = 0;
-  // s_rxQueue sole producer is tud_task; draining to empty ensures no consumer reads storage during wipe
+  // tud_task is the sole RX producer; FreeRTOS copies under queue spinlock so once drained empty, storage is quiescent (no RX mutex: blocking consumer must not stall reset).
   wipeStaticQueue(s_rxQueue, s_rxQueueStorage, sizeof(s_rxQueueStorage));
   // Serialize s_txQueue wipe against concurrent skeyFidoUsbSendPacket() on fidoTaskMain
   if (s_txMutex && xSemaphoreTake(s_txMutex, portMAX_DELAY) == pdTRUE) {
     wipeStaticQueue(s_txQueue, s_txQueueStorage, sizeof(s_txQueueStorage));
     xSemaphoreGive(s_txMutex);
-  } else {
-    wipeStaticQueue(s_txQueue, s_txQueueStorage, sizeof(s_txQueueStorage));
   }
   wipeBuf(s_rxDmaBuf, sizeof(s_rxDmaBuf));
   wipeBuf(s_txDmaBuf, sizeof(s_txDmaBuf));
@@ -387,8 +385,15 @@ bool skeyFidoUsbSendPacket(const uint8_t pkt[64], uint32_t timeoutMs) {
   if (!pkt || !s_mounted || !s_txQueue || !s_txMutex) return false;
   TickType_t start = xTaskGetTickCount();
   TickType_t maxWait = pdMS_TO_TICKS(timeoutMs);
+  TickType_t maxLockSlice = pdMS_TO_TICKS(10);
+  if (maxLockSlice == 0) maxLockSlice = 1;
+  TickType_t delayStep = pdMS_TO_TICKS(1);
+  if (delayStep == 0) delayStep = 1;
   for (;;) {
-    if (xSemaphoreTake(s_txMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+    TickType_t elapsed = xTaskGetTickCount() - start;
+    TickType_t rem = (elapsed < maxWait) ? (maxWait - elapsed) : 0;
+    TickType_t lockWait = (rem < maxLockSlice) ? rem : maxLockSlice;
+    if (xSemaphoreTake(s_txMutex, lockWait) == pdTRUE) {
       if (!s_mounted) {
         xSemaphoreGive(s_txMutex);
         return false;
@@ -403,7 +408,7 @@ bool skeyFidoUsbSendPacket(const uint8_t pkt[64], uint32_t timeoutMs) {
     if ((xTaskGetTickCount() - start) >= maxWait) {
       return false;
     }
-    vTaskDelay(pdMS_TO_TICKS(1));
+    vTaskDelay(delayStep);
   }
 }
 

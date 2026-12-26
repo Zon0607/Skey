@@ -238,7 +238,7 @@ input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(56,189,248,.16)
         </label>
         <div class="metrics" style="margin-bottom:10px">
           <div class="field" style="margin:0"><label>裝置目前 4 碼 PIN</label><input id="expPin" type="password" maxlength="4" placeholder="****"></div>
-          <div class="field" style="margin:0"><label>備份密碼（至少 8 碼）</label><input id="expPw" type="password" placeholder="請輸入強密碼"></div>
+          <div class="field" style="margin:0"><label>備份密碼（至少 12 碼）</label><input id="expPw" type="password" placeholder="請輸入強密碼"></div>
           <div class="field" style="margin:0"><label>確認備份密碼</label><input id="expPw2" type="password" placeholder="再次輸入"></div>
         </div>
         <button class="btn-ok" onclick="exportBackup()">匯出加密備份</button>
@@ -869,7 +869,7 @@ async function deriveBackupKey(password, salt, iterations, usages){
 async function encryptBackupEnvelope(payloadObj, password){
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const iters = 200000;
+  const iters = 600000;
   const aad = te.encode('SKeyBackup-v3');
   const key = await deriveBackupKey(password, salt, iters, ['encrypt']);
   const pt = te.encode(JSON.stringify(payloadObj));
@@ -917,7 +917,7 @@ async function exportBackup(){
   const pw = document.getElementById('expPw').value;
   const pw2 = document.getElementById('expPw2').value;
   if(!isValidPinChars(pin)){ err.textContent = '請輸入裝置目前的 4 碼 PIN（1/2/3/A/B/C）'; return; }
-  if(pw.length < 8){ err.textContent = '備份密碼至少需 8 個字元'; return; }
+  if(pw.length < 12){ err.textContent = '備份密碼至少需 12 個字元'; return; }
   if(pw !== pw2){ err.textContent = '兩次輸入的備份密碼不一致'; return; }
   try{
     const info = await rpc({ cmd: 'backup_begin', pin });

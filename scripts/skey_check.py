@@ -56,7 +56,7 @@ QA_USER = "qa@skey.local"
 QA_PASS = "Qa!234567890"
 QA_TOTP = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # RFC 6238 test vector (12345678901234567890)
 BACKUP_AAD = b"SKeyBackup-v3"
-BACKUP_ITERS = 200_000
+BACKUP_ITERS = 600_000
 
 
 class Results:
@@ -82,12 +82,12 @@ class Results:
         self.skipped += 1
         print(f"[SKIP] {msg}")
 
-    def summary(self) -> int:
+    def summary(self, fail_on_skip: bool = False) -> int:
         print(
             f"\nSummary: {self.passed} passed, {self.warned} warned, "
             f"{self.failed} failed, {self.skipped} skipped"
         )
-        return 1 if self.failed else 0
+        return 1 if (self.failed or (fail_on_skip and self.skipped)) else 0
 
 
 # ============================================================
@@ -734,11 +734,11 @@ def run_selftest() -> int:
             decrypt_backup_envelope(tampered, "StrongPass!2026")
             res.fail(".skeybak decrypt accepted tampered ciphertext")
         except Exception:
-            res.ok(".skeybak v3 PBKDF2-SHA256 (200k) + AES-256-GCM round-trip & tamper reject OK")
+            res.ok(".skeybak v3 PBKDF2-SHA256 (600k) + AES-256-GCM round-trip & tamper reject OK")
     except ImportError:
         res.skip(".skeybak selftest (install: pip install cryptography)")
 
-    return res.summary()
+    return res.summary(fail_on_skip=True)
 
 
 def main() -> int:

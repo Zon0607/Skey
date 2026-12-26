@@ -1970,6 +1970,111 @@ static void testSecurityHardening() {
     assert(engine.handleCbor(1, boundDeadReq.data(), boundDeadReq.size(), resp, sizeof(resp), respLen,
                              4000U + PIN_TOKEN_INITIAL_USE_MS));
     assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
+
+    // 18n (P2-1): cross-cid GetNextAssertion rejected without disturbing owner channel
+    auto gaManyCid = buildGetAssertionReq("many.example.com", gaCdh, nullptr, 0, false, true);
+    assert(engine.handleCbor(1, gaManyCid.data(), gaManyCid.size(), resp, sizeof(resp), respLen, 5000U));
+    assert(resp[0] == CTAP2_OK);
+    uint8_t nextCidReq[1] = {CTAP2_CMD_GET_NEXT_ASSERTION};
+    assert(engine.handleCbor(2, nextCidReq, 1, resp, sizeof(resp), respLen, 5005U));
+    assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
+    assert(engine.handleCbor(1, nextCidReq, 1, resp, sizeof(resp), respLen, 5010U));
+    assert(resp[0] == CTAP2_OK);
+
+    // 18o (P2-1): cross-cid CM ENUMERATE_RPS_NEXT / ENUMERATE_CREDS_NEXT rejected & CM 30s TTL expiry
+    assert(pin.getToken(crypto, engine, "246810", PERM_CM, nullptr, 6000U) == CTAP2_OK);
+    auto cmRpsBegCid = buildCredMgmtReq(CM_CMD_ENUMERATE_RPS_BEGIN, {}, pin, crypto);
+    assert(engine.handleCbor(1, cmRpsBegCid.data(), cmRpsBegCid.size(), resp, sizeof(resp), respLen, 6005U));
+    assert(resp[0] == CTAP2_OK);
+    auto cmRpsNxtCid = buildCredMgmtReq(CM_CMD_ENUMERATE_RPS_NEXT, {}, pin, crypto, false);
+    assert(engine.handleCbor(2, cmRpsNxtCid.data(), cmRpsNxtCid.size(), resp, sizeof(resp), respLen, 6010U));
+    assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
+    assert(engine.handleCbor(1, cmRpsNxtCid.data(), cmRpsNxtCid.size(), resp, sizeof(resp), respLen, 6015U));
+    assert(resp[0] == CTAP2_OK);
+
+    auto cmCredsBegCid = buildCredMgmtReq(CM_CMD_ENUMERATE_CREDS_BEGIN,
+                                          std::vector<uint8_t>(cmParamBuf, cmParamBuf + cmpw.length()), pin, crypto);
+    assert(engine.handleCbor(1, cmCredsBegCid.data(), cmCredsBegCid.size(), resp, sizeof(resp), respLen, 6100U));
+    assert(resp[0] == CTAP2_OK);
+    auto cmCredsNxtCid = buildCredMgmtReq(CM_CMD_ENUMERATE_CREDS_NEXT, {}, pin, crypto, false);
+    assert(engine.handleCbor(2, cmCredsNxtCid.data(), cmCredsNxtCid.size(), resp, sizeof(resp), respLen, 6105U));
+    assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
+    assert(engine.handleCbor(1, cmCredsNxtCid.data(), cmCredsNxtCid.size(), resp, sizeof(resp), respLen, 6110U));
+    assert(resp[0] == CTAP2_OK);
+    // Direct expiry path without tick() (run before wraparound call which also expires pinToken_)
+    assert(engine.handleCbor(1, cmCredsBegCid.data(), cmCredsBegCid.size(), resp, sizeof(resp), respLen, 6200U));
+    assert(resp[0] == CTAP2_OK);
+    assert(engine.handleCbor(1, cmCredsNxtCid.data(), cmCredsNxtCid.size(), resp, sizeof(resp), respLen,
+                             6200U + CM_ENUM_TTL_MS));
+    assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
+    // Proactive tick() + wraparound clears CM cursor even across signed int32 half-range
+    assert(engine.handleCbor(1, cmCredsBegCid.data(), cmCredsBegCid.size(), resp, sizeof(resp), respLen, 6300U));
+    assert(resp[0] == CTAP2_OK);
+    engine.tick(6300U + CM_ENUM_TTL_MS);
+    assert(engine.handleCbor(1, cmCredsNxtCid.data(), cmCredsNxtCid.size(), resp, sizeof(resp), respLen,
+                             6300U + CM_ENUM_TTL_MS + 0x80000000UL));
+    assert(resp[0] == CTAP2_ERR_NOT_ALLOWED);
+
+    // 18p (P3-f): MakeCredential rejects >64B userName / userDisplayName
+    {
+      char overName[66];
+      memset(overName, 'a', 65);
+      overName[65] = '\0';
+      assert(pin.getToken(crypto, engine, "246810", PERM_MC, nullptr, 7000U) == CTAP2_OK);
+      auto overMac = pin.mac(crypto, pin.token, regCdh, 32);
+      auto mcOverName = buildMakeCredReq("example.com", regCdh, uLife, 4, overName, true,
+                                         nullptr, 0, &overMac, 2, 1, -7, false, true);
+      assert(engine.handleCbor(1, mcOverName.data(), mcOverName.size(), resp, sizeof(resp), respLen, 7005U));
+      assert(resp[0] == CTAP2_ERR_INVALID_LENGTH);
+      // 65B displayName rejected too
+      uint8_t db[256];
+      CborWriter dw(db, sizeof(db));
+      dw.writeMapHeader(6);
+      dw.writeUint(1); dw.writeBytes(regCdh, 32);
+      dw.writeUint(2); dw.writeMapHeader(1); dw.writeText("id"); dw.writeText("example.com");
+      dw.writeUint(3); dw.writeMapHeader(3);
+        dw.writeText("id"); dw.writeBytes(uLife, 4);
+        dw.writeText("name"); dw.writeText("ok");
+        dw.writeText("displayName"); dw.writeText(overName);
+      dw.writeUint(4); dw.writeArrayHeader(1); dw.writeMapHeader(2); dw.writeText("alg"); dw.writeInt(-7); dw.writeText("type"); dw.writeText("public-key");
+      dw.writeUint(8); dw.writeBytes(overMac.data(), overMac.size());
+      dw.writeUint(9); dw.writeUint(2);
+      std::vector<uint8_t> mcOverDisp = {CTAP2_CMD_MAKE_CREDENTIAL};
+      mcOverDisp.insert(mcOverDisp.end(), db, db + dw.length());
+      assert(engine.handleCbor(1, mcOverDisp.data(), mcOverDisp.size(), resp, sizeof(resp), respLen, 7010U));
+      assert(resp[0] == CTAP2_ERR_INVALID_LENGTH);
+    }
+
+    // 18q (optional #6a): combined PERM_MC | PERM_CM first use via CM extends past 30s & stays unbound
+    assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_CM, nullptr, 8000U) == CTAP2_OK);
+    auto cmMcMeta = buildCredMgmtReq(CM_CMD_GET_CREDS_METADATA, {}, pin, crypto);
+    assert(engine.handleCbor(1, cmMcMeta.data(), cmMcMeta.size(), resp, sizeof(resp), respLen, 8005U));
+    assert(resp[0] == CTAP2_OK);
+    auto cmMcRps = buildCredMgmtReq(CM_CMD_ENUMERATE_RPS_BEGIN, {}, pin, crypto);
+    assert(engine.handleCbor(1, cmMcRps.data(), cmMcRps.size(), resp, sizeof(resp), respLen,
+                             8000U + PIN_TOKEN_INITIAL_USE_MS + 5000U));
+    assert(resp[0] == CTAP2_OK);
+
+    // 18r (optional #6b): bad hmac-secret saltAuth after MAC match still binds RP & marks inUse
+    {
+      uint8_t badSalt[32] = {0x42};
+      HostPinSession hsBad; hsBad.negotiate(crypto, engine, 2);
+      assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 9000U) == CTAP2_OK);
+      auto hsGaMac = pin.mac(crypto, pin.token, gaCdh, 32);
+      auto badHsGa = buildGetAssertionHmacReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                             hsBad, crypto, badSalt, 32, true, &hsGaMac, 2);
+      assert(engine.handleCbor(1, badHsGa.data(), badHsGa.size(), resp, sizeof(resp), respLen, 9005U));
+      assert(resp[0] == CTAP2_ERR_PIN_AUTH_INVALID);
+      auto crossHsGa = buildGetAssertionReq("other.example", gaCdh, nullptr, 0,
+                                            true, false, &hsGaMac, 2);
+      assert(engine.handleCbor(1, crossHsGa.data(), crossHsGa.size(), resp, sizeof(resp), respLen, 9010U));
+      assert(resp[0] == CTAP2_ERR_PIN_AUTH_INVALID);
+      auto sameHsGa = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                           true, false, &hsGaMac, 2);
+      assert(engine.handleCbor(1, sameHsGa.data(), sameHsGa.size(), resp, sizeof(resp), respLen,
+                               9000U + PIN_TOKEN_INITIAL_USE_MS + 1000U));
+      assert(resp[0] == CTAP2_OK);
+    }
   }
 
   printf("[PASS] Security hardening (!optUp probes, ECDH rotation, user.id match, sticky reset window, lock/perms/proto/excludeList, fail-closed retries, >8 discoverable RKs, multi-match allowList, proactive tick expiry, strict CBOR maps, tail-truncated RP IDs, pinUvAuthToken lifecycle)\n");
