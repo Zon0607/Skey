@@ -5,6 +5,8 @@
 #define SKEY_CORE_H
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdlib>
 #include <errno.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -1202,6 +1204,48 @@ inline bool matchesPasskeyAccount(const char* accLabel, const char* accUser,
   return accountUserMatches(asciiLowerTrim(accUser),
                             asciiLowerTrim(rkUser),
                             asciiLowerTrim(rkDisp));
+}
+
+// ============================================================
+// Wiping heap allocator helpers (exact-size secureZero on free/realloc)
+// ============================================================
+struct alignas(std::max_align_t) WipingBlockHeader {
+  size_t size;
+};
+
+inline void* wipingAlloc(size_t size) {
+  if (size > SIZE_MAX - sizeof(WipingBlockHeader)) return nullptr;
+  void* raw = std::malloc(sizeof(WipingBlockHeader) + size);
+  if (!raw) return nullptr;
+  auto* hdr = static_cast<WipingBlockHeader*>(raw);
+  hdr->size = size;
+  return static_cast<uint8_t*>(raw) + sizeof(WipingBlockHeader);
+}
+
+inline void wipingFree(void* ptr) {
+  if (!ptr) return;
+  auto* hdr = reinterpret_cast<WipingBlockHeader*>(
+      static_cast<uint8_t*>(ptr) - sizeof(WipingBlockHeader));
+  size_t oldSize = hdr->size;
+  secureZero(hdr, sizeof(WipingBlockHeader) + oldSize);
+  std::free(hdr);
+}
+
+inline void* wipingRealloc(void* ptr, size_t newSize) {
+  if (!ptr) return wipingAlloc(newSize);
+  if (newSize == 0) {
+    wipingFree(ptr);
+    return nullptr;
+  }
+  auto* oldHdr = reinterpret_cast<WipingBlockHeader*>(
+      static_cast<uint8_t*>(ptr) - sizeof(WipingBlockHeader));
+  size_t oldSize = oldHdr->size;
+  void* next = wipingAlloc(newSize);
+  if (!next) return nullptr; // preserve old block on OOM per realloc semantics
+  size_t copyLen = (oldSize < newSize) ? oldSize : newSize;
+  if (copyLen > 0) memcpy(next, ptr, copyLen);
+  wipingFree(ptr);
+  return next;
 }
 
 } // namespace skey

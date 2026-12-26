@@ -1847,7 +1847,7 @@ static void testSecurityHardening() {
 
     // 18e. First-use RP binding (legacy getPinToken without rpId) + silent probe preserves GA for same RP
     pin.negotiate(crypto, engine, 2);
-    assert(pin.getToken(crypto, engine, "246810") == CTAP2_OK);
+    assert(pin.getToken(crypto, engine, "246810", 0, nullptr, 1095U) == CTAP2_OK);
     auto bindMac = pin.mac(crypto, pin.token, gaCdh, 32);
     auto silentA = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
                                         true, false, &bindMac, 2);
@@ -1900,6 +1900,75 @@ static void testSecurityHardening() {
     assert(resp[0] == CTAP2_ERR_OPERATION_DENIED);
     prompt.nextResult = UpResult::APPROVED;
     assert(engine.handleCbor(1, denyReq.data(), denyReq.size(), resp, sizeof(resp), respLen, 1310U));
+    assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
+
+    // 18h (#8 pinned behavior): unbound token binds & marks inUse on MAC match even when GA fails downstream (NO_CREDENTIALS)
+    assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 1400U) == CTAP2_OK);
+    auto missMac = pin.mac(crypto, pin.token, gaCdh, 32);
+    auto missGa = buildGetAssertionReq("missing.example", gaCdh, nullptr, 0,
+                                       false, true, &missMac, 2);
+    assert(engine.handleCbor(1, missGa.data(), missGa.size(), resp, sizeof(resp), respLen, 1405U));
+    assert(resp[0] == CTAP2_ERR_NO_CREDENTIALS);
+    auto crossAfterMiss = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                               true, false, &missMac, 2);
+    assert(engine.handleCbor(1, crossAfterMiss.data(), crossAfterMiss.size(), resp, sizeof(resp), respLen, 1410U));
+    assert(resp[0] == CTAP2_ERR_PIN_AUTH_INVALID);
+    // Past 30s initial-use window, token is still active (inUse=true) and bound to missing.example
+    assert(engine.handleCbor(1, missGa.data(), missGa.size(), resp, sizeof(resp), respLen,
+                             1400U + PIN_TOKEN_INITIAL_USE_MS + 100U));
+    assert(resp[0] == CTAP2_ERR_NO_CREDENTIALS);
+
+    // 18i (#9 pinned behavior): unbound PERM_CM first use extends past 30s (within 300s) and stays unbound
+    assert(pin.getToken(crypto, engine, "246810", PERM_CM, nullptr, 2000U) == CTAP2_OK);
+    auto cmMetaReq = buildCredMgmtReq(CM_CMD_GET_CREDS_METADATA, {}, pin, crypto);
+    assert(engine.handleCbor(1, cmMetaReq.data(), cmMetaReq.size(), resp, sizeof(resp), respLen, 2005U));
+    assert(resp[0] == CTAP2_OK);
+    auto cmRpsLater = buildCredMgmtReq(CM_CMD_ENUMERATE_RPS_BEGIN, {}, pin, crypto);
+    assert(engine.handleCbor(1, cmRpsLater.data(), cmRpsLater.size(), resp, sizeof(resp), respLen,
+                             2000U + PIN_TOKEN_INITIAL_USE_MS + 5000U));
+    assert(resp[0] == CTAP2_OK);
+
+    // 18j (T1): MakeCredential denied UP also consumes PERM_MC | PERM_GA
+    assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_GA, nullptr, 2500U) == CTAP2_OK);
+    auto mcDenyMac = pin.mac(crypto, pin.token, regCdh, 32);
+    auto mcDenyReq = buildMakeCredReq("example.com", regCdh, uLife, 4, "deny@example.com", true,
+                                      nullptr, 0, &mcDenyMac, 2, 1, -7, false, true);
+    prompt.nextResult = UpResult::DENIED;
+    assert(engine.handleCbor(1, mcDenyReq.data(), mcDenyReq.size(), resp, sizeof(resp), respLen, 2505U));
+    assert(resp[0] == CTAP2_ERR_OPERATION_DENIED);
+    prompt.nextResult = UpResult::APPROVED;
+    assert(engine.handleCbor(1, mcDenyReq.data(), mcDenyReq.size(), resp, sizeof(resp), respLen, 2510U));
+    assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
+
+    // 18k (T2): silent GA binding to rpA rejects cross-RP MakeCredential to rpB
+    assert(pin.getToken(crypto, engine, "246810", PERM_MC | PERM_GA, nullptr, 2600U) == CTAP2_OK);
+    auto gaBindMac = pin.mac(crypto, pin.token, gaCdh, 32);
+    auto gaBindA = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                        true, false, &gaBindMac, 2);
+    assert(engine.handleCbor(1, gaBindA.data(), gaBindA.size(), resp, sizeof(resp), respLen, 2605U));
+    assert(resp[0] == CTAP2_OK);
+    auto mcBindMac = pin.mac(crypto, pin.token, regCdh, 32);
+    auto mcCrossB = buildMakeCredReq("other.example", regCdh, uLife, 4, "cross@other.example", true,
+                                     nullptr, 0, &mcBindMac, 2, 1, -7, false, true);
+    assert(engine.handleCbor(1, mcCrossB.data(), mcCrossB.size(), resp, sizeof(resp), respLen, 2610U));
+    assert(resp[0] == CTAP2_ERR_PIN_AUTH_INVALID);
+
+    // 18l (T3): 29.999s first-use boundary succeeds
+    assert(pin.getToken(crypto, engine, "246810", PERM_GA, nullptr, 3000U) == CTAP2_OK);
+    auto edgeMac = pin.mac(crypto, pin.token, gaCdh, 32);
+    auto edgeReq = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                        true, false, &edgeMac, 2);
+    assert(engine.handleCbor(1, edgeReq.data(), edgeReq.size(), resp, sizeof(resp), respLen,
+                             3000U + PIN_TOKEN_INITIAL_USE_MS - 1U));
+    assert(resp[0] == CTAP2_OK);
+
+    // 18m (T4): RP-bound token also enforces 30s initial-use deadline
+    assert(pin.getToken(crypto, engine, "246810", PERM_GA, "example.com", 4000U) == CTAP2_OK);
+    auto boundDeadMac = pin.mac(crypto, pin.token, gaCdh, 32);
+    auto boundDeadReq = buildGetAssertionReq("example.com", gaCdh, rkCred.data(), rkCred.size(),
+                                             true, false, &boundDeadMac, 2);
+    assert(engine.handleCbor(1, boundDeadReq.data(), boundDeadReq.size(), resp, sizeof(resp), respLen,
+                             4000U + PIN_TOKEN_INITIAL_USE_MS));
     assert(resp[0] == CTAP2_ERR_PIN_TOKEN_EXPIRED);
   }
 

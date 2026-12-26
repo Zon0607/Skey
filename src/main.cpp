@@ -53,6 +53,19 @@
 #include "fido/ctap2.h"
 #include "skey_webusb.h"
 
+class WipingJsonAllocator final : public ArduinoJson::Allocator {
+public:
+  void* allocate(size_t size) override { return skey::wipingAlloc(size); }
+  void deallocate(void* ptr) override { skey::wipingFree(ptr); }
+  void* reallocate(void* ptr, size_t new_size) override {
+    return skey::wipingRealloc(ptr, new_size);
+  }
+  static WipingJsonAllocator* instance() {
+    static WipingJsonAllocator alloc;
+    return &alloc;
+  }
+};
+
 // ============================================================
 // 系統常數
 // ============================================================
@@ -888,7 +901,7 @@ void noteRcFailure() {
 // 5. 設定讀寫（原子寫入）
 // ============================================================
 bool saveConfig() {
-  JsonDocument doc;
+  JsonDocument doc(WipingJsonAllocator::instance());
   doc["init"]   = cfg.isInitialized;
   doc["pin"]    = String(cfg.masterPin);
   doc["salt"]   = String(cfg.pinSalt);
@@ -927,7 +940,7 @@ void loadConfig() {
   if (!LittleFS.exists("/config.json")) return;
   File f = LittleFS.open("/config.json", "r");
   if (!f) showFatalError("Config open fail");
-  JsonDocument doc;
+  JsonDocument doc(WipingJsonAllocator::instance());
   if (deserializeJson(doc, f) != DeserializationError::Ok || !doc.is<JsonObject>()) {
     f.close();
     showFatalError("Config corrupt");
@@ -1090,7 +1103,7 @@ void loadAccounts() {
   }
   File f = LittleFS.open("/vault.json", "r");
   if (!f) showFatalError("Vault open fail");
-  JsonDocument doc;
+  JsonDocument doc(WipingJsonAllocator::instance());
   if (deserializeJson(doc, f) != DeserializationError::Ok || !doc.is<JsonArray>()) {
     f.close();
     showFatalError("Vault corrupt");
@@ -1161,7 +1174,7 @@ void loadAccounts() {
 }
 
 bool saveAccountsListTo(const std::vector<Account>& list, const char* finalPath, const char* tmpPath) {
-  JsonDocument doc;
+  JsonDocument doc(WipingJsonAllocator::instance());
   JsonArray arr = doc.to<JsonArray>();
   for (const auto& a : list) {
     JsonObject o = arr.add<JsonObject>();
@@ -1856,12 +1869,12 @@ public:
     if (hasAnyRkFileLocked()) return true;
     Preferences prefs;
     if (!prefs.begin("skey_fido", true)) return true; // fail-closed
-    bool used = prefs.getBool("pinSet", false) ||
+    bool used = prefs.isKey("pinSet") ||
                 prefs.isKey("pinHash") ||
                 prefs.isKey("pinRet") ||
-                prefs.getUInt("signcnt", 0U) > 0U ||
-                prefs.getUChar("bkpol", 0U) != 0U ||
-                prefs.getUInt("rgen", 0U) != 0U;
+                prefs.isKey("signcnt") ||
+                prefs.isKey("bkpol") ||
+                prefs.isKey("rgen");
     prefs.end();
     return used;
   }
@@ -2928,10 +2941,17 @@ void drawPageIndicator(int currentPage, int totalPages, int x = INDICATOR_X) {
 }
 
 void drawPinInput(const char* title, bool showChars = false,
-                  bool showTimer = true, bool showFail = false) {
+                  bool showTimer = true, bool showFail = false,
+                  const char* subtitle = nullptr) {
   u8g2.setFont(u8g2_font_helvB10_tr);
   int tw = u8g2.getStrWidth(title);
   u8g2.drawStr((128 - tw) / 2, 20, title);
+
+  if (subtitle && subtitle[0] != '\0') {
+    u8g2.setFont(u8g2_font_5x7_tf);
+    int sw = u8g2.getStrWidth(subtitle);
+    u8g2.drawStr((sw < 126) ? (128 - sw) / 2 : 1, 30, subtitle);
+  }
 
   if (showTimer) {
     unsigned long elapsed = millis() - pinInputStart;
@@ -3153,8 +3173,21 @@ void drawPasskeyList() {
     const FidoRkMeta& m = list[passkeySel];
     drawKeyIcon(2, 20);
     char rpDisp[19];
-    strncpy(rpDisp, m.rpId, sizeof(rpDisp) - 1);
-    rpDisp[sizeof(rpDisp) - 1] = '\0';
+    size_t rpLen = strlen(m.rpId);
+    if (rpLen < sizeof(rpDisp)) {
+      memcpy(rpDisp, m.rpId, rpLen + 1);
+    } else {
+      size_t tailMax = sizeof(rpDisp) - 3; // ".." + tail + '\0'
+      size_t start = rpLen - tailMax;
+      while (start < rpLen && (static_cast<uint8_t>(m.rpId[start]) & 0xC0U) == 0x80U) {
+        ++start;
+      }
+      rpDisp[0] = '.';
+      rpDisp[1] = '.';
+      size_t tailLen = rpLen - start;
+      if (tailLen > 0) memcpy(rpDisp + 2, m.rpId + start, tailLen);
+      rpDisp[2 + tailLen] = '\0';
+    }
     u8g2.setFont(u8g2_font_6x10_tf);
     u8g2.drawStr(16, 26, rpDisp);
 
@@ -4103,7 +4136,7 @@ void handleWebReveal() {
   String val = (field == "pw") ? decrypt(accounts[idx].pw) : decrypt(accounts[idx].sc);
   ScopedStringWipe wipeVal{val};
 
-  JsonDocument doc;
+  JsonDocument doc(WipingJsonAllocator::instance());
   doc["ok"] = true;
   doc["val"] = val;
   String body;
@@ -4882,11 +4915,11 @@ static void handleWebUsbLoop() {
   static char reqLine[1536];
   if (!skeyWebUsbPollLine(reqLine, sizeof(reqLine))) return;
 
-  JsonDocument req;
+  JsonDocument req(WipingJsonAllocator::instance());
   DeserializationError err = deserializeJson(req, reqLine);
   skey::secureZero(reqLine, sizeof(reqLine));
   if (err != DeserializationError::Ok || !req.is<JsonObject>()) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     resp["ok"] = false; resp["err"] = "json";
     sendWebUsbJson(resp);
     return;
@@ -4897,7 +4930,7 @@ static void handleWebUsbLoop() {
   recordActivity();
 
   if (strcmp(cmd, "info") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     resp["ok"] = true;
     resp["fw"] = "3.0.0-m4";
     resp["postOk"] = g_cryptoPostPassed;
@@ -4914,7 +4947,7 @@ static void handleWebUsbLoop() {
 
   if (!cfg.isInitialized || rcWipePending) {
     invalidateWebUsbSession();
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     resp["ok"] = false;
     resp["err"] = !cfg.isInitialized ? "init" : "wipe";
     sendWebUsbJson(resp);
@@ -4922,7 +4955,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "auth") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     unsigned long now = millis();
     if (pinLocked) {
       invalidateWebUsbSession();
@@ -4976,19 +5009,19 @@ static void handleWebUsbLoop() {
 
   if (strcmp(cmd, "logout") == 0) {
     if (checkWebUsbSession(tok)) invalidateWebUsbSession();
-    JsonDocument resp; resp["ok"] = true;
+    JsonDocument resp(WipingJsonAllocator::instance()); resp["ok"] = true;
     sendWebUsbJson(resp);
     return;
   }
 
   if (!checkWebUsbSession(tok)) {
-    JsonDocument resp; resp["ok"] = false; resp["err"] = "auth";
+    JsonDocument resp(WipingJsonAllocator::instance()); resp["ok"] = false; resp["err"] = "auth";
     sendWebUsbJson(resp);
     return;
   }
 
   if (strcmp(cmd, "set_time") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     if (!req["t"].is<uint32_t>()) {
       resp["ok"] = false; resp["err"] = "time";
     } else {
@@ -5038,7 +5071,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "list") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     resp["ok"] = true;
     JsonArray arr = resp["accounts"].to<JsonArray>();
     for (const auto& a : accounts) {
@@ -5060,7 +5093,7 @@ static void handleWebUsbLoop() {
   if (strcmp(cmd, "reveal") == 0) {
     int idx = findAccountIdxById(req["id"] | (uint32_t)0);
     String field = req["f"] | "";
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     if (idx < 0 || (field != "pw" && field != "sc")) {
       resp["ok"] = false; resp["err"] = "arg";
     } else {
@@ -5074,7 +5107,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "add") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     if ((int)accounts.size() >= MAX_ACCOUNTS) {
       resp["ok"] = false; resp["err"] = "full";
       sendWebUsbJson(resp); return;
@@ -5123,7 +5156,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "update") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     int idx = findAccountIdxById(req["id"] | (uint32_t)0);
     if (idx < 0) { resp["ok"] = false; resp["err"] = "idx"; sendWebUsbJson(resp); return; }
     String label = req["l"] | "";
@@ -5183,7 +5216,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "del") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     int idx = findAccountIdxById(req["id"] | (uint32_t)0);
     if (idx < 0) { resp["ok"] = false; resp["err"] = "idx"; sendWebUsbJson(resp); return; }
     Account removed = accounts[idx];
@@ -5204,7 +5237,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "move") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     int idx = findAccountIdxById(req["id"] | (uint32_t)0);
     String dir = req["dir"] | "";
     if (idx < 0 || (dir != "up" && dir != "dn")) {
@@ -5230,7 +5263,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "fido_info") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     resp["ok"] = true;
     resp["pinSet"] = g_fidoStore.hasPin();
     resp["retries"] = g_fidoStore.getPinRetries();
@@ -5254,7 +5287,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "fido_del") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     const char* cidHex = req["credId"] | "";
     uint8_t cid[32] = {0};
     if (!hexToBytes(cidHex, cid, sizeof(cid))) {
@@ -5295,7 +5328,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "set_ap_pw") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     if (!req["fixed"].is<bool>()) {
       resp["ok"] = false; resp["err"] = "param";
       sendWebUsbJson(resp);
@@ -5334,7 +5367,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "change_pin") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     unsigned long now = millis();
     if (pinLocked) {
       invalidateWebUsbSession();
@@ -5397,7 +5430,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "backup_begin") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     unsigned long now = millis();
     if (pinLocked) {
       invalidateWebUsbSession();
@@ -5446,7 +5479,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "backup_get_acc") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     if (!checkWebUsbExportAuth()) {
       resp["ok"] = false; resp["err"] = "reauth";
       sendWebUsbJson(resp); return;
@@ -5473,7 +5506,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "backup_get_fido") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     if (!checkWebUsbExportAuth()) {
       resp["ok"] = false; resp["err"] = "reauth";
       sendWebUsbJson(resp); return;
@@ -5491,6 +5524,7 @@ static void handleWebUsbLoop() {
       sendWebUsbJson(resp); return;
     }
     if (!checkWebUsbSession(tok, false) || !checkWebUsbExportAuth()) {
+      resetWebUsbExportState();
       resp["ok"] = false; resp["err"] = "reauth";
       sendWebUsbJson(resp); return;
     }
@@ -5512,7 +5546,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "backup_get_rk") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     if (!checkWebUsbExportAuth() || !webUsbExportFidoOk) {
       resp["ok"] = false; resp["err"] = "reauth";
       sendWebUsbJson(resp); return;
@@ -5549,7 +5583,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "backup_restore_begin") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     unsigned long now = millis();
     if (pinLocked) {
       invalidateWebUsbSession();
@@ -5612,13 +5646,13 @@ static void handleWebUsbLoop() {
 
   if (strcmp(cmd, "backup_restore_abort") == 0) {
     resetWebUsbRestoreState();
-    JsonDocument resp; resp["ok"] = true;
+    JsonDocument resp(WipingJsonAllocator::instance()); resp["ok"] = true;
     sendWebUsbJson(resp);
     return;
   }
 
   if (strcmp(cmd, "backup_put_acc") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     if (!webUsbRestoreActive || !webUsbRestoreAccounts) {
       resp["ok"] = false; resp["err"] = "state";
     } else if ((int)webUsbRestoreAccStage.size() >= MAX_ACCOUNTS) {
@@ -5663,7 +5697,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "backup_put_rk") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     if (!webUsbRestoreActive || !webUsbRestoreFido) {
       resp["ok"] = false; resp["err"] = "state";
     } else if (webUsbRestoreRkCount >= Esp32FidoStore::MAX_RK_SLOTS) {
@@ -5711,8 +5745,16 @@ static void handleWebUsbLoop() {
           memcpy(rec.rpId, rpIdRaw, rpIdRawLen);
           rec.rpId[rpIdRawLen] = '\0';
         }
-        strncpy(rec.userName, req["userName"] | "", sizeof(rec.userName) - 1);
-        strncpy(rec.userDisplayName, req["userDisp"] | "", sizeof(rec.userDisplayName) - 1);
+        const char* userNameRaw = req["userName"] | "";
+        const char* userDispRaw = req["userDisp"] | "";
+        size_t userNameRawLen = strlen(userNameRaw);
+        size_t userDispRawLen = strlen(userDispRaw);
+        bool userLenOk = (userNameRawLen < sizeof(rec.userName)) &&
+                         (userDispRawLen < sizeof(rec.userDisplayName));
+        if (userLenOk) {
+          memcpy(rec.userName, userNameRaw, userNameRawLen + 1);
+          memcpy(rec.userDisplayName, userDispRaw, userDispRawLen + 1);
+        }
         uint8_t pubX[32] = {0}, pubY[32] = {0};
         bool keyOk = g_fidoCrypto.p256PublicFromPrivate(rec.privKey, pubX, pubY);
         skey::secureZero(pubX, sizeof(pubX));
@@ -5722,7 +5764,8 @@ static void handleWebUsbLoop() {
           unsigned char c = static_cast<unsigned char>(rpIdRaw[i]);
           if (c <= 0x20U || c > 0x7EU) rpValid = false;
         }
-        bool userValid = (rec.userName[0] == '\0' || skey::validateLabelUtf8(std::string(rec.userName), 64, 64)) &&
+        bool userValid = userLenOk &&
+                         (rec.userName[0] == '\0' || skey::validateLabelUtf8(std::string(rec.userName), 64, 64)) &&
                          (rec.userDisplayName[0] == '\0' || skey::validateLabelUtf8(std::string(rec.userDisplayName), 64, 64));
         bool rpHashOk = false;
         if (rpValid) {
@@ -5737,9 +5780,12 @@ static void handleWebUsbLoop() {
         if (!keyOk) {
           rec.wipeSecrets();
           resp["ok"] = false; resp["err"] = "key";
-        } else if (!rpHashOk || !userValid) {
+        } else if (!rpHashOk) {
           rec.wipeSecrets();
           resp["ok"] = false; resp["err"] = "rpid";
+        } else if (!userValid) {
+          rec.wipeSecrets();
+          resp["ok"] = false; resp["err"] = "user";
         } else if (dupCred) {
           rec.wipeSecrets();
           resp["ok"] = false; resp["err"] = "dup";
@@ -5763,7 +5809,7 @@ static void handleWebUsbLoop() {
   }
 
   if (strcmp(cmd, "backup_restore_commit") == 0) {
-    JsonDocument resp;
+    JsonDocument resp(WipingJsonAllocator::instance());
     if (!webUsbRestoreActive) {
       resp["ok"] = false; resp["err"] = "state";
       sendWebUsbJson(resp); return;
@@ -5865,7 +5911,7 @@ static void handleWebUsbLoop() {
     return;
   }
 
-  JsonDocument resp; resp["ok"] = false; resp["err"] = "cmd";
+  JsonDocument resp(WipingJsonAllocator::instance()); resp["ok"] = false; resp["err"] = "cmd";
   sendWebUsbJson(resp);
 }
 
@@ -7023,7 +7069,7 @@ void loop() {
     case MODE_PIN_NEW:        drawPinInput("NEW PIN",      true,  true,  false);     break;
     case MODE_PIN_CONFIRM:    drawPinInput("CONFIRM NEW",  true,  true,  false);     break;
     case MODE_FACTORY_PIN:    drawPinInput("CONFIRM RST",  true,  true,  true);      break;
-    case MODE_BKPOL_PIN:      drawPinInput("FIDO RST PIN", true,  true,  true);      break;
+    case MODE_BKPOL_PIN:      drawPinInput("FIDO RST PIN", true,  true,  true, "Wipes PIN & Stateless"); break;
     case MODE_RECOVERY_INPUT: drawRecoveryInput();                                   break;
     default: break;
   }

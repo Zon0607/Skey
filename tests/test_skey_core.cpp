@@ -535,6 +535,45 @@ int main(int argc, char** argv) {
   assert(!skey::matchesPasskeyAccount("My Account", "", "accounts.google.com", "alice@gmail.com", "Alice"));
   printf("[PASS] Passkey auto-match helper\n");
 
+  // wipingAlloc / wipingRealloc / wipingFree checks
+  {
+    skey::wipingFree(nullptr);
+    assert(skey::wipingAlloc(SIZE_MAX) == nullptr);
+    assert(skey::wipingAlloc(SIZE_MAX - sizeof(skey::WipingBlockHeader) + 1) == nullptr);
+
+    void* z = skey::wipingAlloc(0);
+    skey::wipingFree(z);
+
+    auto* p = static_cast<uint8_t*>(skey::wipingAlloc(32));
+    assert(p != nullptr);
+    assert(reinterpret_cast<uintptr_t>(p) % alignof(std::max_align_t) == 0);
+    memset(p, 0xA5, 32);
+
+    // Grow preserves prior 32 bytes
+    p = static_cast<uint8_t*>(skey::wipingRealloc(p, 128));
+    assert(p != nullptr);
+    for (size_t i = 0; i < 32; ++i) assert(p[i] == 0xA5);
+
+    // Shrink preserves first 16 bytes
+    p = static_cast<uint8_t*>(skey::wipingRealloc(p, 16));
+    assert(p != nullptr);
+    for (size_t i = 0; i < 16; ++i) assert(p[i] == 0xA5);
+
+    // OOM realloc returns nullptr and leaves old block intact
+    assert(skey::wipingRealloc(p, SIZE_MAX) == nullptr);
+    for (size_t i = 0; i < 16; ++i) assert(p[i] == 0xA5);
+
+    // realloc(p, 0) frees and returns nullptr
+    assert(skey::wipingRealloc(p, 0) == nullptr);
+
+    // realloc(nullptr, 24) allocates
+    auto* q = static_cast<uint8_t*>(skey::wipingRealloc(nullptr, 24));
+    assert(q != nullptr);
+    memset(q, 0x5A, 24);
+    skey::wipingFree(q);
+    printf("[PASS] Wiping heap allocator helpers\n");
+  }
+
   printf("ALL C++ UNIT TESTS PASSED!\n");
   return 0;
 }

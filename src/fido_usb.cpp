@@ -13,6 +13,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "esp32-hal-tinyusb.h"
 #include "device/usbd.h"
 #include "device/usbd_pvt.h"
@@ -55,6 +56,7 @@ static constexpr uint8_t  kInvalidItfNum  = 0xFF;
 static volatile bool     s_fidoEnabled  = false;
 static volatile bool     s_mounted      = false;
 static volatile bool     s_txBusy       = false;
+static volatile bool     s_rxArmed      = false;
 static volatile uint32_t s_rxCount      = 0;
 static volatile uint32_t s_txCount      = 0;
 
@@ -68,14 +70,35 @@ static uint8_t s_protoMode  = HID_PROTOCOL_REPORT;
 static tusb_hid_descriptor_hid_t s_hidDesc = {};
 static QueueHandle_t s_rxQueue = nullptr;
 static QueueHandle_t s_txQueue = nullptr;
+static SemaphoreHandle_t s_txMutex = nullptr;
+static StaticQueue_t s_rxQueueStruct;
+static StaticQueue_t s_txQueueStruct;
+alignas(uint32_t) static uint8_t s_rxQueueStorage[kRxQueueDepth * kFidoPktSize] = {0};
+alignas(uint32_t) static uint8_t s_txQueueStorage[kTxQueueDepth * kFidoPktSize] = {0};
 
 CFG_TUSB_MEM_ALIGN static uint8_t s_rxDmaBuf[kFidoPktSize]  = {0};
 CFG_TUSB_MEM_ALIGN static uint8_t s_txDmaBuf[kFidoPktSize]  = {0};
 CFG_TUSB_MEM_ALIGN static uint8_t s_ctrlRxBuf[kFidoPktSize] = {0};
 
+static void wipeStaticQueue(QueueHandle_t q, uint8_t* storage, size_t storageLen) {
+  if (q) {
+    uint8_t discard[kFidoPktSize];
+    while (xQueueReceive(q, discard, 0) == pdTRUE) {}
+    wipeBuf(discard, sizeof(discard));
+    xQueueReset(q);
+  }
+  if (storage && storageLen > 0) {
+    wipeBuf(storage, storageLen);
+  }
+  if (q) {
+    xQueueReset(q);
+  }
+}
+
 static void ctaphid_init(void) {
   s_mounted = false;
   s_txBusy = false;
+  s_rxArmed = false;
   s_epIn = 0;
   s_epOut = 0;
   s_idleRate = 0;
@@ -86,10 +109,18 @@ static void ctaphid_reset(uint8_t rhport) {
   (void)rhport;
   s_mounted = false;
   s_txBusy = false;
+  s_rxArmed = false;
   s_epIn = 0;
   s_epOut = 0;
-  if (s_rxQueue) xQueueReset(s_rxQueue);
-  if (s_txQueue) xQueueReset(s_txQueue);
+  // s_rxQueue sole producer is tud_task; draining to empty ensures no consumer reads storage during wipe
+  wipeStaticQueue(s_rxQueue, s_rxQueueStorage, sizeof(s_rxQueueStorage));
+  // Serialize s_txQueue wipe against concurrent skeyFidoUsbSendPacket() on fidoTaskMain
+  if (s_txMutex && xSemaphoreTake(s_txMutex, portMAX_DELAY) == pdTRUE) {
+    wipeStaticQueue(s_txQueue, s_txQueueStorage, sizeof(s_txQueueStorage));
+    xSemaphoreGive(s_txMutex);
+  } else {
+    wipeStaticQueue(s_txQueue, s_txQueueStorage, sizeof(s_txQueueStorage));
+  }
   wipeBuf(s_rxDmaBuf, sizeof(s_rxDmaBuf));
   wipeBuf(s_txDmaBuf, sizeof(s_txDmaBuf));
   wipeBuf(s_ctrlRxBuf, sizeof(s_ctrlRxBuf));
@@ -128,7 +159,8 @@ static uint16_t ctaphid_open(uint8_t rhport, tusb_desc_interface_t const* desc_i
   s_txBusy = false;
   s_mounted = true;
 
-  if (!usbd_edpt_xfer(rhport, s_epOut, s_rxDmaBuf, kFidoPktSize)) {
+  s_rxArmed = usbd_edpt_xfer(rhport, s_epOut, s_rxDmaBuf, kFidoPktSize);
+  if (!s_rxArmed) {
     s_mounted = false;
     return 0;
   }
@@ -236,9 +268,9 @@ static bool ctaphid_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t resul
     } else {
       wipeBuf(s_rxDmaBuf, sizeof(s_rxDmaBuf));
     }
-    if (s_mounted && s_epOut != 0) {
-      usbd_edpt_xfer(rhport, s_epOut, s_rxDmaBuf, kFidoPktSize);
-    }
+    s_rxArmed = (s_mounted && s_epOut != 0)
+                    ? usbd_edpt_xfer(rhport, s_epOut, s_rxDmaBuf, kFidoPktSize)
+                    : false;
     return true;
   }
 
@@ -259,6 +291,13 @@ static bool ctaphid_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t resul
   }
 
   return false;
+}
+
+static void ctaphid_rx_kick_usbd(void* param) {
+  (void)param;
+  if (!s_mounted || s_rxArmed || s_epOut == 0) return;
+  if (!usbd_edpt_ready(s_rhport, s_epOut)) return;
+  s_rxArmed = usbd_edpt_xfer(s_rhport, s_epOut, s_rxDmaBuf, kFidoPktSize);
 }
 
 static void ctaphid_tx_kick_usbd(void* param) {
@@ -317,12 +356,17 @@ extern "C" uint16_t skey_fido_load_descriptor(uint8_t* dst, uint8_t* itf) {
 
 bool skeyFidoUsbInit() {
   if (!s_rxQueue) {
-    s_rxQueue = xQueueCreate(kRxQueueDepth, kFidoPktSize);
+    s_rxQueue = xQueueCreateStatic(kRxQueueDepth, kFidoPktSize,
+                                   s_rxQueueStorage, &s_rxQueueStruct);
   }
   if (!s_txQueue) {
-    s_txQueue = xQueueCreate(kTxQueueDepth, kFidoPktSize);
+    s_txQueue = xQueueCreateStatic(kTxQueueDepth, kFidoPktSize,
+                                   s_txQueueStorage, &s_txQueueStruct);
   }
-  if (!s_rxQueue || !s_txQueue) {
+  if (!s_txMutex) {
+    s_txMutex = xSemaphoreCreateMutex();
+  }
+  if (!s_rxQueue || !s_txQueue || !s_txMutex) {
     return false;
   }
 
@@ -333,16 +377,34 @@ bool skeyFidoUsbInit() {
 
 bool skeyFidoUsbReceivePacket(uint8_t outPkt[64], uint32_t waitMs) {
   if (!outPkt || !s_rxQueue) return false;
+  if (s_mounted && !s_rxArmed) {
+    usbd_defer_func(ctaphid_rx_kick_usbd, nullptr, false);
+  }
   return xQueueReceive(s_rxQueue, outPkt, pdMS_TO_TICKS(waitMs)) == pdTRUE;
 }
 
 bool skeyFidoUsbSendPacket(const uint8_t pkt[64], uint32_t timeoutMs) {
-  if (!pkt || !s_mounted || !s_txQueue) return false;
-  if (xQueueSend(s_txQueue, pkt, pdMS_TO_TICKS(timeoutMs)) != pdTRUE) {
-    return false;
+  if (!pkt || !s_mounted || !s_txQueue || !s_txMutex) return false;
+  TickType_t start = xTaskGetTickCount();
+  TickType_t maxWait = pdMS_TO_TICKS(timeoutMs);
+  for (;;) {
+    if (xSemaphoreTake(s_txMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+      if (!s_mounted) {
+        xSemaphoreGive(s_txMutex);
+        return false;
+      }
+      BaseType_t ok = xQueueSend(s_txQueue, pkt, 0);
+      xSemaphoreGive(s_txMutex);
+      if (ok == pdTRUE) {
+        usbd_defer_func(ctaphid_tx_kick_usbd, nullptr, false);
+        return true;
+      }
+    }
+    if ((xTaskGetTickCount() - start) >= maxWait) {
+      return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(1));
   }
-  usbd_defer_func(ctaphid_tx_kick_usbd, nullptr, false);
-  return true;
 }
 
 bool skeyFidoUsbIsMounted() {
