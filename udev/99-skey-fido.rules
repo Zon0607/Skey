@@ -1,0 +1,20 @@
+# SKey Pro v3.0 — Linux udev rules for driverless FIDO2 (hidraw) & WebUSB
+#
+# Install:
+#   sudo cp udev/99-skey-fido.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger
+# Then unplug and re-plug SKey Pro.
+
+# SKey Pro v3.0 USB PIDs (0x303a:0x40a1 Hybrid, 0x303a:0x40a2 FIDO-Only; legacy 0x1001/0x0002)
+# FIDO2 CTAPHID (hidraw)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="40a1", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="40a2", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="0002", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+
+# WebUSB Vendor interface
+SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="40a1", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="40a2", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="1001", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="0002", TAG+="uaccess", MODE="0660", GROUP="plugdev"

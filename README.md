@@ -4,7 +4,7 @@
 
 **離線硬體密碼管理器 ・ Offline Hardware Password Manager**
 
-[![Version](https://img.shields.io/badge/version-2.0.6--Secure-blue.svg)](https://github.com/Zon0607/Skey)
+[![Version](https://img.shields.io/badge/version-3.0.0--Secure-blue.svg)](https://github.com/Zon0607/Skey)
 [![Platform](https://img.shields.io/badge/platform-ESP32--S3-green.svg)](https://www.espressif.com/)
 [![License](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 [![PlatformIO](https://img.shields.io/badge/built%20with-PlatformIO-purple.svg)](https://platformio.org/)
@@ -35,6 +35,47 @@ SKey 是一款完全離線的硬體密碼管理裝置，以 ESP32-S3 為核心�
 | 🆘 Recovery Code | 12碼緊急恢復碼，加鹽 PBKDF2-HMAC-SHA256 雜湊落地，明文不儲存 |
 | 💾 NVS 密鑰儲存 | 主密鑰存於 ESP32 NVS 安全區域，比 LittleFS 更難提取 |
 | 🌙 亮度/震動與休眠 | 5階可調（即時生效），閒置 60 秒自動關閉 OLED 防烙印（任意鍵喚醒） |
+
+---
+
+### v3.0 新功能總覽（FIDO2 / WebUSB / 新版 Web UI）
+
+- **USB 雙模式（System Menu → `USB Mode`）**：
+  - **`Hybrid (KBD+FIDO)`（預設）**：單一 USB 同時暴露 **HID 鍵盤**、**WebUSB 管理介面**與 **FIDO2 CTAPHID**（3 介面），插上即可直接註冊／登入 Passkey、自動打帳密／TOTP 及開啟 WebUSB 管理。
+  - **`FIDO-Only`**：僅暴露 **WebUSB + FIDO2**（2 介面），供少數對 3 介面複合裝置較挑剔的行動端（iOS / 部分 Android OTG）作為備援。
+- **FIDO2 / CTAP2.1 硬體 Passkey**：
+  - 純 CTAP2.1（不含舊版 U2F），支援 `MakeCredential`、`GetAssertion`、`GetNextAssertion`、`Selection`、`Reset`（開機 10 秒內獨立清除 FIDO 區，不影響帳密與 TOTP）。
+  - 完整 **`ClientPIN`（Protocol 2 / 1）**：3 次錯誤斷電鎖定、8 次錯誤永久鎖定。
+  - **加密 Resident Keys（Passkeys，最多 64 筆）**：支援 `credProtect` (1–3) 與 **`hmac-secret`** 擴充（磁碟／密碼庫硬體解鎖）。
+  - **`CredentialManagement (0x0A)`**：支援 Chrome / Edge / OS 原生管理頁面列舉 RP、檢視／更新／刪除憑證。
+  - **`FIDO Backup` 雙策略**（僅 RK 為空時可切換）：預設 `Hardware-Bound`（不可匯出、單調遞增 `signCount`）或 `Exportable Seed`（允許加密備份還原、固定 `signCount = 0`）。
+  - **OLED `Passkeys` 列表與自動鑰匙圖示**：System Menu → `Passkeys` 可檢視已收錄 Passkey 與對應 Vault 帳號，主畫面 TOTP/帳密自動偵測並顯示鑰匙圖示。
+- **WebUSB 免驅 PC 管理頁（[web/skey-web.html](web/skey-web.html)）**：
+  - 線上管理頁：[https://zon0607.github.io/Skey/](https://zon0607.github.io/Skey/)（純靜態零外部依賴，亦可透過 System Menu → `USB Notify` 開關插拔通知，預設開啟）。
+  - 單檔離線零 CDN，支援鍵盤／觸控 PIN 解鎖、自動 UTC 校時、即時搜尋與排序、16 碼密碼產生、15 秒倒數明文顯示＋複製、單筆刪除 Passkey、透過 USB 修改裝置 PIN，以及 **端對端加密備份／還原（`.skeybak`，PBKDF2-SHA256 200,000 次 + AES-256-GCM）**。
+  - WebUSB 需在安全環境（`https://` 或 `localhost`）開啟，本機啟動範例：
+    ```bash
+    python3 -m http.server 8080 --directory web
+    # 用 Chrome / Edge 開啟 http://localhost:8080/skey-web.html
+    ```
+- **Linux 權限設定（[udev/99-skey-fido.rules](udev/99-skey-fido.rules)）**：
+  ```bash
+  sudo cp udev/99-skey-fido.rules /etc/udev/rules.d/
+  sudo udevadm control --reload-rules && sudo udevadm trigger
+  ```
+- **開機密碼學自檢（POST / KAT）**：開機載入主金鑰前自動以 Known-Answer Test 驗證 TRNG、SHA-256、HMAC-SHA256、AES-256-GCM（含竄改拒收）、P-256 公鑰／ECDH／ECDSA 簽章與驗簽，異常即 Fail-Closed 停機；通過狀態透過 WebUSB `info` 回報 `postOk: true`。
+- **PC 一鍵健檢與產測腳本（[scripts/skey_check.py](scripts/skey_check.py)）**：
+  ```bash
+  # 預設唯讀健檢（日常機安全：只測 USB 3 介面、CTAPHID、GetInfo、ClientPIN 唯讀指令、WebUSB info/postOk）
+  python3 scripts/skey_check.py
+
+  # 空機／測試機完整驗證（新增並自動刪除臨時測試帳號、DS3231 校時、.skeybak 加解密往返）
+  python3 scripts/skey_check.py --full --pin 1234
+
+  # 無硬體離線自測腳本本身
+  python3 scripts/skey_check.py --selftest
+  ```
+- **新版 Wi-Fi AP 後台與兩頁式 OLED**：深色玻璃擬態主題、即時搜尋、無刷新 DOM 排序、摺疊新增表單、15 秒倒數顯示與全站 Toast 提示；裝置 AP 畫面採兩頁式（第 1 頁完整留白 QR Code、第 2 頁 SSID／密碼，`K1/K2` 翻頁），並提供 `AP Pass` 模式切換（預設每次隨機 8 碼，或固定綁定密碼＋登入時須在裝置按 `K3` 確認）。
 
 ---
 

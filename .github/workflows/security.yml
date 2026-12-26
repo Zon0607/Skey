@@ -1,0 +1,186 @@
+name: Security & PR Checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  schedule:
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guards-and-tests:
+    name: Guards, Gitleaks & Host Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Block leaked SKEY_HIL_TEST hooks
+        run: |
+          if git grep -n 'SKEY_HIL_TEST' -- ':!.github/workflows/security.yml' ':!.gemini/styleguide.md' ':!docs/REVIEW_WORKFLOW.md' ':!.agents/skills/skey-pr-review/SKILL.md'; then
+            echo "::error::SKEY_HIL_TEST test hook detected in repository!"
+            exit 1
+          fi
+          echo "No SKEY_HIL_TEST hooks found."
+
+      - name: Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install mbedTLS dev headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmbedtls-dev
+
+      - name: Run host C++ unit tests
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude tests/test_ctaphid.cpp -o /tmp/test_ctaphid
+          /tmp/test_ctaphid
+          g++ -std=c++17 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude tests/test_skey_core.cpp -lmbedcrypto -o /tmp/test_skey_core
+          /tmp/test_skey_core
+          g++ -std=c++17 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude tests/test_fido_ctap2.cpp -lmbedcrypto -o /tmp/test_fido_ctap2
+          /tmp/test_fido_ctap2
+
+      - name: Run skey_check.py selftest
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/ci-venv
+          /tmp/ci-venv/bin/pip install --no-cache-dir cryptography
+          /tmp/ci-venv/bin/python scripts/skey_check.py --selftest
+
+  cpp-static-analysis:
+    name: Cppcheck & Clang-Tidy
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install static analyzers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cppcheck clang-tidy libmbedtls-dev
+
+      - name: Cppcheck (errors gate)
+        run: |
+          cppcheck --error-exitcode=1 --std=c++17 --language=c++ \
+            -DCPPCHECK -DARDUINO_ARCH_ESP32 -DCONFIG_TINYUSB_ENABLED=1 -DCONFIG_TINYUSB_VENDOR_ENABLED=1 \
+            --suppress=missingIncludeSystem --inline-suppr -I include include src tests
+
+      - name: Cppcheck (warnings report)
+        run: |
+          cppcheck --enable=warning,performance,portability --std=c++17 --language=c++ \
+            -DCPPCHECK -DARDUINO_ARCH_ESP32 -DCONFIG_TINYUSB_ENABLED=1 -DCONFIG_TINYUSB_VENDOR_ENABLED=1 \
+            --suppress=missingIncludeSystem --inline-suppr -I include include src tests || true
+
+      - name: Clang-Tidy (host tests report)
+        run: |
+          clang-tidy tests/test_ctaphid.cpp tests/test_skey_core.cpp tests/test_fido_ctap2.cpp \
+            --checks='-*,bugprone-*,clang-analyzer-*,security-*' \
+            -- -std=c++17 -Iinclude || true
+
+  firmware-build:
+    name: Firmware Build (esp32s3-n16r8)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Cache PlatformIO
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          restore-keys: pio-${{ runner.os }}-
+
+      - name: Install PlatformIO and build esp32s3-n16r8
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/pio-venv
+          /tmp/pio-venv/bin/pip install --no-cache-dir platformio
+          /tmp/pio-venv/bin/pio run -e esp32s3-n16r8
+
+  semgrep:
+    name: Semgrep OSS SAST
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Semgrep OSS
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/ci-venv
+          /tmp/ci-venv/bin/pip install --no-cache-dir semgrep
+
+      - name: Run Semgrep scan
+        run: |
+          /tmp/ci-venv/bin/semgrep scan \
+            --config p/c \
+            --config p/python \
+            --config p/javascript \
+            --config p/security-audit \
+            --exclude .pio \
+            --severity ERROR \
+            --error \
+            --sarif \
+            --output semgrep.sarif
+
+      - name: Upload Semgrep SARIF
+        if: always() && hashFiles('semgrep.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: cpp
+            build-mode: manual
+          - language: python
+            build-mode: none
+          - language: javascript-typescript
+            build-mode: none
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Build host C++ test targets for CodeQL
+        if: matrix.language == 'cpp'
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libmbedtls-dev
+          g++ -std=c++17 -Iinclude tests/test_ctaphid.cpp -o /tmp/codeql_test_ctaphid
+          g++ -std=c++17 -Iinclude tests/test_skey_core.cpp -lmbedcrypto -o /tmp/codeql_test_skey_core
+          g++ -std=c++17 -Iinclude tests/test_fido_ctap2.cpp -lmbedcrypto -o /tmp/codeql_test_fido_ctap2
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          category: /language:${{ matrix.language }}
