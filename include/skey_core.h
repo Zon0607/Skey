@@ -5,6 +5,8 @@
 #define SKEY_CORE_H
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdlib>
 #include <errno.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -18,7 +20,7 @@
   #define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
 #endif
 
-#if defined(__has_include)
+#if defined(__has_include) && !defined(CPPCHECK)
   #if __has_include("mbedtls/aes.h")
     #include "mbedtls/aes.h"
   #elif __has_include("mbedtls/private/aes.h")
@@ -450,7 +452,7 @@ inline bool generateTotpCode(const std::string& secret, uint64_t utcEpoch, char 
   secureZero(secretBytes, sizeof(secretBytes));
   if (!ok) return false;
 
-  snprintf(outCode, 7, "%06lu", static_cast<unsigned long>(code));
+  snprintf(outCode, 7, "%06lu", static_cast<unsigned long>(code % 1000000UL));
   return true;
 }
 
@@ -1122,6 +1124,128 @@ inline bool validateLabelUtf8(const std::string& s, size_t maxCodepoints, size_t
     ++codepoints;
   }
   return codepoints > 0 && codepoints <= maxCodepoints;
+}
+
+inline std::string asciiLowerTrim(const char* s) {
+  if (!s) return "";
+  std::string out;
+  size_t len = strlen(s);
+  size_t a = 0, b = len;
+  while (a < b && static_cast<unsigned char>(s[a]) <= 0x20U) ++a;
+  while (b > a && static_cast<unsigned char>(s[b - 1]) <= 0x20U) --b;
+  out.reserve(b - a);
+  for (size_t i = a; i < b; ++i) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + ('a' - 'A'));
+    out.push_back(static_cast<char>(c));
+  }
+  return out;
+}
+
+inline bool isGenericDomainToken(const std::string& t) {
+  static const char* const kGen[] = {
+    "www", "accounts", "account", "login", "auth", "myaccount",
+    "app", "web", "mail", "portal", "sso", "signin", "oauth",
+    "com", "org", "net", "dev", "gov", "edu", "cloud"
+  };
+  for (const char* g : kGen) {
+    if (t == g) return true;
+  }
+  return false;
+}
+
+inline std::string emailLocalPart(const std::string& s) {
+  size_t at = s.find('@');
+  return (at == std::string::npos) ? s : s.substr(0, at);
+}
+
+inline bool accountUserMatches(const std::string& accU,
+                               const std::string& rkU,
+                               const std::string& rkD) {
+  if (accU.empty() || (rkU.empty() && rkD.empty())) return true;
+  std::string accLocal = emailLocalPart(accU);
+  auto matchOne = [&](const std::string& cand) -> bool {
+    if (cand.empty()) return false;
+    if (accU == cand) return true;
+    std::string cLocal = emailLocalPart(cand);
+    bool accHasAt = (accU.find('@') != std::string::npos);
+    bool candHasAt = (cand.find('@') != std::string::npos);
+    if (accHasAt && candHasAt) return false;
+    return !accLocal.empty() && accLocal == cLocal;
+  };
+  return matchOne(rkU) || matchOne(rkD);
+}
+
+inline bool matchesPasskeyAccount(const char* accLabel, const char* accUser,
+                                  const char* rkRpId, const char* rkUser,
+                                  const char* rkDisp) {
+  std::string lbl = asciiLowerTrim(accLabel);
+  std::string rp  = asciiLowerTrim(rkRpId);
+  if (lbl.empty() || rp.empty()) return false;
+
+  bool serviceMatch = (lbl.find(rp) != std::string::npos);
+  if (!serviceMatch) {
+    size_t i = 0;
+    while (i < rp.size()) {
+      while (i < rp.size() && (rp[i] == '.' || rp[i] == '-' || rp[i] == '_')) ++i;
+      size_t start = i;
+      while (i < rp.size() && rp[i] != '.' && rp[i] != '-' && rp[i] != '_') ++i;
+      if (i > start) {
+        std::string tok = rp.substr(start, i - start);
+        if (tok.size() >= 3 && !isGenericDomainToken(tok) &&
+            lbl.find(tok) != std::string::npos) {
+          serviceMatch = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!serviceMatch) return false;
+  return accountUserMatches(asciiLowerTrim(accUser),
+                            asciiLowerTrim(rkUser),
+                            asciiLowerTrim(rkDisp));
+}
+
+// ============================================================
+// Wiping heap allocator helpers (exact-size secureZero on free/realloc)
+// ============================================================
+struct alignas(std::max_align_t) WipingBlockHeader {
+  size_t size;
+};
+
+inline void* wipingAlloc(size_t size) {
+  if (size > SIZE_MAX - sizeof(WipingBlockHeader)) return nullptr;
+  void* raw = std::malloc(sizeof(WipingBlockHeader) + size);
+  if (!raw) return nullptr;
+  auto* hdr = static_cast<WipingBlockHeader*>(raw);
+  hdr->size = size;
+  return static_cast<uint8_t*>(raw) + sizeof(WipingBlockHeader);
+}
+
+inline void wipingFree(void* ptr) {
+  if (!ptr) return;
+  auto* hdr = reinterpret_cast<WipingBlockHeader*>(
+      static_cast<uint8_t*>(ptr) - sizeof(WipingBlockHeader));
+  size_t oldSize = hdr->size;
+  secureZero(hdr, sizeof(WipingBlockHeader) + oldSize);
+  std::free(hdr);
+}
+
+inline void* wipingRealloc(void* ptr, size_t newSize) {
+  if (!ptr) return wipingAlloc(newSize);
+  if (newSize == 0) {
+    wipingFree(ptr);
+    return nullptr;
+  }
+  auto* oldHdr = reinterpret_cast<WipingBlockHeader*>(
+      static_cast<uint8_t*>(ptr) - sizeof(WipingBlockHeader));
+  size_t oldSize = oldHdr->size;
+  void* next = wipingAlloc(newSize);
+  if (!next) return nullptr; // preserve old block on OOM per realloc semantics
+  size_t copyLen = (oldSize < newSize) ? oldSize : newSize;
+  if (copyLen > 0) memcpy(next, ptr, copyLen);
+  wipingFree(ptr);
+  return next;
 }
 
 } // namespace skey
