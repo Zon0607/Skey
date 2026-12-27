@@ -34,7 +34,9 @@ def patch_nimble_no_repeat_pairing():
         raise RuntimeError(
             f"Could not find BLE_GAP_EVENT_REPEAT_PAIRING block in {target}"
         )
-    patched, count = PATTERN.subn(REPLACEMENT, text, count=1)
+    eol = "\r\n" if "\r\n" in text else "\n"
+    repl = REPLACEMENT.replace("\n", eol)
+    patched, count = PATTERN.subn(repl, text, count=1)
     if count != 1 or "ble_store_util_delete_peer" in PATTERN.search(patched).group(0):
         raise RuntimeError(f"Failed to patch BLE_GAP_EVENT_REPEAT_PAIRING in {target}")
     with target.open("w", encoding="utf-8", newline="") as f:

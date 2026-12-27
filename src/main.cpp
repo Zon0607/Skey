@@ -7283,7 +7283,7 @@ void loop() {
               if (!ok) {
                 skeyBleKbdStop();
                 cfg.bleKbdEnabled = oldVal;
-                saveConfig();
+                if (!saveConfig()) showFatalError("BLE cfg rollback");
               }
             } else {
               skeyBleKbdStop();

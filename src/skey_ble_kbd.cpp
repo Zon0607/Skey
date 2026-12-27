@@ -7,6 +7,7 @@
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 #include <NimBLEHIDDevice.h>
+#include "nimble/porting/nimble/include/nimble/nimble_port.h"
 #include <esp_random.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -80,6 +81,7 @@ static constexpr int BLE_MAX_CCCDS_CFG = 24;
 
 static portMUX_TYPE          g_bleMux            = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t     g_pairSem           = nullptr;
+static SemaphoreHandle_t     g_txSem             = nullptr;
 static NimBLEServer*         g_bleServer         = nullptr;
 static NimBLEHIDDevice*      g_bleHid            = nullptr;
 static NimBLECharacteristic* g_inputReport       = nullptr;
@@ -94,11 +96,23 @@ static volatile bool         g_linkEncrypted     = false;
 static volatile bool         g_inputSubscribed   = false;
 static volatile bool         g_pairAllowed       = false;
 static volatile uint16_t     g_connHandle        = BLE_HS_CONN_HANDLE_NONE;
+static uint32_t              g_connGen           = 0;
 static volatile uint8_t      g_bleHostLeds       = 0;
 static volatile int          g_cachedBondCount   = -1;
 static uint32_t              g_connectMs         = 0;
 static uint32_t              g_pairWindowUntilMs = 0;
 static uint32_t              g_pairDenyUntilMs   = 0;
+
+struct BleTxReq {
+  uint16_t connH      = BLE_HS_CONN_HANDLE_NONE;
+  uint16_t attrHandle = 0;
+  uint32_t connGen    = 0;
+  uint8_t  report[8]  = {0};
+  bool     ok         = false;
+};
+static BleTxReq             g_txReq;
+static struct ble_npl_event g_txEv;
+static bool                 g_txPending = false;
 
 struct BlePairState {
   bool     active      = false;
@@ -188,6 +202,14 @@ static int collectUntrustedBondCb(int objType, union ble_store_value* val, void*
   return 0;
 }
 
+static int liveBondCount() {
+  ble_addr_t peers[BLE_MAX_BONDS_CFG];
+  int numPeers = 0;
+  int rc = ble_store_util_bonded_peers(peers, &numPeers, BLE_MAX_BONDS_CFG);
+  if (rc != 0) return -1;
+  return numPeers;
+}
+
 // NimBLE ble_sm_process_result() 先呼 onAuthenticationComplete 才 persist keys，故須於 persist 後與開機時清除未達標 bond
 static void purgeUntrustedBonds() {
   UntrustedBondList bad;
@@ -196,7 +218,10 @@ static void purgeUntrustedBonds() {
   for (size_t i = 0; i < bad.count; ++i) {
     ble_gap_unpair(&bad.addrs[i]);
   }
-  g_cachedBondCount = NimBLEDevice::getNumBonds();
+  int bc = liveBondCount();
+  if (bc >= 0) {
+    g_cachedBondCount = bc;
+  }
 }
 
 static bool canAcceptNewPairing(uint32_t nowMs) {
@@ -206,7 +231,8 @@ static bool canAcceptNewPairing(uint32_t nowMs) {
           isPairWindowOpenLocked(nowMs) && !isDenyCooldownLocked(nowMs);
   portEXIT_CRITICAL(&g_bleMux);
   if (!allow) return false;
-  return NimBLEDevice::getNumBonds() < BLE_MAX_BONDS_CFG;
+  int bc = liveBondCount();
+  return (bc >= 0) && (bc < BLE_MAX_BONDS_CFG);
 }
 
 static uint32_t bleRandomU32() {
@@ -224,17 +250,21 @@ static bool waitForBleCallbacksAndDisconnect() {
   uint32_t startMs = static_cast<uint32_t>(millis());
   while (static_cast<uint32_t>(millis() - startMs) < BLE_TEARDOWN_WAIT_MS) {
     int cbs = 0;
+    bool txPend = false;
     portENTER_CRITICAL(&g_bleMux);
     cbs = g_activeCallbacks;
+    txPend = g_txPending;
     portEXIT_CRITICAL(&g_bleMux);
-    if (cbs == 0 && !g_peerConnected) return true;
+    if (cbs == 0 && !txPend && !g_peerConnected) return true;
     delay(5);
   }
   int cbs = 0;
+  bool txPend = false;
   portENTER_CRITICAL(&g_bleMux);
   cbs = g_activeCallbacks;
+  txPend = g_txPending;
   portEXIT_CRITICAL(&g_bleMux);
-  return (cbs == 0 && !g_peerConnected);
+  return (cbs == 0 && !txPend && !g_peerConnected);
 }
 
 static bool nvsHasBlobPrefix(nvs_handle_t h, const char* prefix, int maxIdx) {
@@ -337,10 +367,11 @@ class SkeyBleInputCallbacks : public NimBLECharacteristicCallbacks {
   void onSubscribe(NimBLECharacteristic* pCharacteristic, ble_gap_conn_desc* desc, uint16_t subValue) override {
     ScopedBleCbGuard cbGuard;
     (void)pCharacteristic;
-    (void)desc;
-    if (!g_bleRunning || g_stopping) return;
+    if (!g_bleRunning || g_stopping || !desc) return;
     portENTER_CRITICAL(&g_bleMux);
-    g_inputSubscribed = (subValue != 0);
+    if (desc->conn_handle == g_connHandle) {
+      g_inputSubscribed = ((subValue & 0x0001U) != 0); // GATT CCCD notify bit
+    }
     portEXIT_CRITICAL(&g_bleMux);
   }
 };
@@ -372,6 +403,7 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
     }
     portENTER_CRITICAL(&g_bleMux);
     g_connHandle = desc->conn_handle;
+    ++g_connGen;
     g_connWasBonded = knownBond;
     g_peerConnected = true;
     g_linkEncrypted = isBleLinkTrusted(desc);
@@ -387,6 +419,7 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
     (void)desc;
     portENTER_CRITICAL(&g_bleMux);
     g_connHandle = BLE_HS_CONN_HANDLE_NONE;
+    ++g_connGen;
     g_connWasBonded = false;
     g_peerConnected = false;
     g_linkEncrypted = false;
@@ -422,17 +455,14 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
       g_pairWindowUntilMs = 0;
       portEXIT_CRITICAL(&g_bleMux);
     } else {
+      portENTER_CRITICAL(&g_bleMux);
       g_linkEncrypted = false;
-      // 僅對本次新配對失敗刪 bond 與冷卻；既有 bond 認證失敗僅斷線，避免冒用 identity address 洗掉合法主機 bond
-      if (!g_connWasBonded) {
-        portENTER_CRITICAL(&g_bleMux);
+      bool wasBonded = g_connWasBonded;
+      if (!wasBonded) {
         setDenyCooldownLocked(nowMs);
-        portEXIT_CRITICAL(&g_bleMux);
-        if (desc && desc->sec_state.bonded) {
-          NimBLEDevice::deleteBond(NimBLEAddress(desc->peer_id_addr));
-          g_cachedBondCount = NimBLEDevice::getNumBonds();
-        }
       }
+      portEXIT_CRITICAL(&g_bleMux);
+      // 未達標的新建 bond 將於 disconnect 後由 purgeUntrustedBonds() 清除（此處尚未 persist）；既有 bond 僅斷線不刪
       if (g_bleServer && desc && desc->conn_handle != BLE_HS_CONN_HANDLE_NONE) {
         g_bleServer->disconnect(desc->conn_handle);
       }
@@ -529,6 +559,10 @@ bool skeyBleKbdStart() {
     g_pairSem = xSemaphoreCreateBinary();
     if (!g_pairSem) return false;
   }
+  if (!g_txSem) {
+    g_txSem = xSemaphoreCreateBinary();
+    if (!g_txSem) return false;
+  }
 
   NimBLEDevice::init("SKey Pro");
   ble_hs_cfg.store_status_cb = skeyBleStoreStatusFailClosed;
@@ -594,7 +628,7 @@ bool skeyBleKbdStart() {
   g_inputSubscribed = false;
   g_bleHostLeds = 0;
   g_connHandle = BLE_HS_CONN_HANDLE_NONE;
-  g_cachedBondCount = NimBLEDevice::getNumBonds();
+  g_cachedBondCount = liveBondCount();
 
   portENTER_CRITICAL(&g_bleMux);
   g_connectMs = 0;
@@ -633,7 +667,6 @@ void skeyBleKbdStop() {
   }
   waitForBleCallbacksAndDisconnect();
 
-  g_cachedBondCount = NimBLEDevice::getNumBonds();
   // clearAll=true 釋放 NimBLE/BT 佔用 RAM 與 controller Resolving List
   NimBLEDevice::deinit(true);
   if (!NimBLEDevice::getInitialized()) {
@@ -737,8 +770,8 @@ uint8_t skeyBleKbdGetHostLeds() {
 
 int skeyBleKbdBondCount() {
   if (g_bleRunning && !g_stopping) {
-    // ble_sm_persist_keys() runs after onAuthenticationComplete(), so query live store on Core 1
-    g_cachedBondCount = NimBLEDevice::getNumBonds();
+    // ble_sm_persist_keys() runs after onAuthenticationComplete(), so query live store on Core 1 (fail-closed -1)
+    g_cachedBondCount = liveBondCount();
     return g_cachedBondCount;
   }
   g_cachedBondCount = countNvsBondsLocked();
@@ -767,33 +800,83 @@ bool skeyBleKbdClearBonds() {
   return true;
 }
 
+static void bleHostTxCb(struct ble_npl_event* ev) {
+  // 在 NimBLE host task（Core 0）內序列化執行驗證與 notify，根除 conn_handle 重用 TOCTOU
+  ScopedBleCbGuard cbGuard;
+  auto* req = static_cast<BleTxReq*>(ble_npl_event_get_arg(ev));
+  bool sent = false;
+  if (req) {
+    bool allowed = false;
+    portENTER_CRITICAL(&g_bleMux);
+    allowed = g_bleRunning && !g_stopping && g_peerConnected && g_linkEncrypted &&
+              g_inputSubscribed && g_connHandle == req->connH && g_connGen == req->connGen;
+    portEXIT_CRITICAL(&g_bleMux);
+    if (allowed) {
+      ble_gap_conn_desc desc;
+      if (ble_gap_conn_find(req->connH, &desc) == 0 && isBleLinkTrusted(&desc)) {
+        os_mbuf* om = ble_hs_mbuf_from_flat(req->report, static_cast<uint16_t>(sizeof(req->report)));
+        skey::secureZero(req->report, sizeof(req->report));
+        if (om) {
+          sent = (ble_gatts_notify_custom(req->connH, req->attrHandle, om) == 0);
+        }
+      }
+    }
+    skey::secureZero(req->report, sizeof(req->report));
+    portENTER_CRITICAL(&g_bleMux);
+    req->ok = sent;
+    g_txPending = false;
+    portEXIT_CRITICAL(&g_bleMux);
+  } else {
+    portENTER_CRITICAL(&g_bleMux);
+    g_txPending = false;
+    portEXIT_CRITICAL(&g_bleMux);
+  }
+  if (g_txSem) {
+    xSemaphoreGive(g_txSem);
+  }
+}
+
 bool skeyBleKbdSendReport(uint8_t modifiers, uint8_t keycode) {
+  if (!g_txSem) return false;
   uint16_t connH = BLE_HS_CONN_HANDLE_NONE;
   uint16_t attrHandle = 0;
+  uint32_t connGen = 0;
   bool ready = false;
   portENTER_CRITICAL(&g_bleMux);
-  if (g_bleRunning && !g_stopping && g_peerConnected && g_linkEncrypted &&
+  if (!g_txPending && g_bleRunning && !g_stopping && g_peerConnected && g_linkEncrypted &&
       g_inputSubscribed && g_inputReport && g_connHandle != BLE_HS_CONN_HANDLE_NONE) {
     connH = g_connHandle;
     attrHandle = g_inputReport->getHandle();
-    ready = (attrHandle != 0);
+    connGen = g_connGen;
+    if (attrHandle != 0) {
+      g_txPending = true;
+      ready = true;
+    }
   }
   portEXIT_CRITICAL(&g_bleMux);
   if (!ready) {
     return false;
   }
-  ble_gap_conn_desc desc;
-  if (ble_gap_conn_find(connH, &desc) != 0 || !isBleLinkTrusted(&desc)) {
+  while (xSemaphoreTake(g_txSem, 0) == pdTRUE) {}
+  g_txReq.connH = connH;
+  g_txReq.attrHandle = attrHandle;
+  g_txReq.connGen = connGen;
+  memset(g_txReq.report, 0, sizeof(g_txReq.report));
+  g_txReq.report[0] = modifiers;
+  g_txReq.report[2] = keycode;
+  g_txReq.ok = false;
+
+  ble_npl_event_init(&g_txEv, bleHostTxCb, &g_txReq);
+  ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &g_txEv);
+
+  if (xSemaphoreTake(g_txSem, pdMS_TO_TICKS(500)) != pdTRUE) {
     return false;
   }
-  uint8_t report[8] = {modifiers, 0, keycode, 0, 0, 0, 0, 0};
-  os_mbuf* om = ble_hs_mbuf_from_flat(report, static_cast<uint16_t>(sizeof(report)));
-  skey::secureZero(report, sizeof(report));
-  if (!om) {
-    return false;
-  }
-  int rc = ble_gatts_notify_custom(connH, attrHandle, om);
-  return (rc == 0);
+  bool ok = false;
+  portENTER_CRITICAL(&g_bleMux);
+  ok = g_txReq.ok;
+  portEXIT_CRITICAL(&g_bleMux);
+  return ok;
 }
 
 void skeyBleKbdSnapshotPairPrompt(BlePairPromptSnapshot& out) {
