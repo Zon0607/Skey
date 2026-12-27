@@ -284,14 +284,18 @@ int     sysMenuSel       = 0;
 bool    sysMenuEditing   = false;
 uint8_t sysEditBackupVal = 0;
 enum SysPinAction : uint8_t {
-  SYS_PIN_BKPOL    = 0,
-  SYS_PIN_USB_MODE = 1,
-  SYS_PIN_AP_PASS  = 2,
+  SYS_PIN_BKPOL     = 0,
+  SYS_PIN_USB_MODE  = 1,
+  SYS_PIN_AP_PASS   = 2,
+  SYS_PIN_BLE_KBD   = 3,
+  SYS_PIN_BLE_PAIR  = 4,
+  SYS_PIN_BLE_CLEAR = 5,
 };
 static SysPinAction pendingSysPinAction = SYS_PIN_BKPOL;
 static uint8_t      pendingSysPinTarget = 0;
 int     passkeySel       = 0;
-const int SYS_MENU_COUNT = 12;
+const int SYS_MENU_COUNT = 13;
+static bool activeFillOverBle = false;
 
 // 填入完成提示
 unsigned long fillDoneTime  = 0;
@@ -859,6 +863,11 @@ void setRcLock(unsigned long lockMs) {
   rcLockEndEpoch = skey::computeLockEndEpoch(nowEp, sec);
 }
 
+static bool canRunBleKbd() {
+  return cfg.bleKbdEnabled && cfg.isInitialized && !pinLocked && !rcWipePending &&
+         !isLockActive(pinLockUntil, millis()) && !webServerRunning;
+}
+
 void notePinSuccess() {
   bool dirty = (pinFailCount != 0 || pinLocked || pinLockEndEpoch != 0);
   pinFailCount = 0;
@@ -866,6 +875,9 @@ void notePinSuccess() {
   pinLockUntil = 0;
   pinLockEndEpoch = 0;
   if (dirty) saveFailCounts();
+  if (canRunBleKbd() && !skeyBleKbdIsRunning()) {
+    skeyBleKbdStart();
+  }
 }
 
 void invalidateWebSession();
@@ -1222,6 +1234,8 @@ static volatile uint8_t hostHidLeds = 0;
 static volatile bool numLockProbeFailed = false;
 static volatile bool webUsbResetPending = false;
 
+static volatile bool g_usbHostMounted = false;
+
 static void usbHidEventCallback(void* arg, esp_event_base_t event_base,
                                 int32_t event_id, void* event_data) {
   (void)arg;
@@ -1230,6 +1244,7 @@ static void usbHidEventCallback(void* arg, esp_event_base_t event_base,
         event_id == ARDUINO_USB_STOPPED_EVENT) {
       hostHidLeds = 0;
       numLockProbeFailed = false;
+      g_usbHostMounted = (event_id == ARDUINO_USB_STARTED_EVENT);
       if (event_id == ARDUINO_USB_STOPPED_EVENT) {
         webUsbResetPending = true;
       }
@@ -1257,6 +1272,11 @@ bool waitHidReady(uint32_t timeoutMs = KBD_HID_READY_TIMEOUT_MS) {
 
 static bool isBleAutoTypeActive() {
   return cfg.bleKbdEnabled && skeyBleKbdIsConnected();
+}
+
+static bool isUsbAutoTypeAvailable() {
+  return cfg.usbMode != USB_MODE_FIDO_ONLY && pHid != nullptr &&
+         (g_usbHostMounted || pHid->ready());
 }
 
 bool sendHidKeyboardReport(uint8_t modifiers, uint8_t keycode, bool overBle) {
@@ -3197,8 +3217,13 @@ void drawFillMenu() {
     "3. Acct+PW (Tab)",
     "4. TOTP Code"
   };
-  u8g2.setFont(u8g2_font_helvB10_tr);
-  u8g2.drawStr(20, 11, "SELECT MODE");
+  const bool canToggle = (cfg.usbMode != USB_MODE_FIDO_ONLY && isBleAutoTypeActive());
+  u8g2.setFont(u8g2_font_6x10_tf);
+  if (canToggle) {
+    u8g2.drawStr(4, 10, activeFillOverBle ? "MODE [BT]  K4:USB" : "MODE [USB] K4:BT");
+  } else {
+    u8g2.drawStr(14, 10, activeFillOverBle ? "SELECT MODE [BT]" : "SELECT MODE [USB]");
+  }
   u8g2.drawHLine(0, 13, 128);
   u8g2.setFont(u8g2_font_6x10_tf);
   for (int i = 0; i < FILL_MENU_COUNT; i++) {
@@ -3317,6 +3342,7 @@ void drawSysMenu() {
     "USB Notify",
     "AP Pass",
     "BLE KBD",
+    "BLE Pair",
     "BLE Clear",
     "Passkeys",
     "FIDO Backup",
@@ -3326,6 +3352,7 @@ void drawSysMenu() {
   };
   const size_t rkCnt = g_fidoStore.residentKeyCount();
   const bool fidoBkLocked = (rkCnt > 0);
+  const int bleBondCnt = skeyBleKbdBondCount();
 
   u8g2.setFont(u8g2_font_6x10_tf);
   u8g2.drawStr(2, 10, "SYSTEM MENU");
@@ -3379,20 +3406,29 @@ void drawSysMenu() {
       int lw = u8g2.getStrWidth(btStr);
       u8g2.drawStr(115 - lw, row.y, btStr);
     } else if (row.sel == 6) {
-      int bc = skeyBleKbdBondCount();
+      char pBuf[16];
+      uint32_t rem = skeyBleKbdPairWindowRemainingSec();
+      if (!cfg.bleKbdEnabled) snprintf(pBuf, sizeof(pBuf), "[OFF]");
+      else if (rem > 0) snprintf(pBuf, sizeof(pBuf), "[%lus]", (unsigned long)rem);
+      else if (bleBondCnt >= CONFIG_BT_NIMBLE_MAX_BONDS) snprintf(pBuf, sizeof(pBuf), "[Full]");
+      else snprintf(pBuf, sizeof(pBuf), "[Open]");
+      u8g2.drawStr(3, row.y, labels[row.sel]);
+      int lw = u8g2.getStrWidth(pBuf);
+      u8g2.drawStr(115 - lw, row.y, pBuf);
+    } else if (row.sel == 7) {
       char bBuf[16];
-      if (bc >= 0) snprintf(bBuf, sizeof(bBuf), "[%d]", bc);
+      if (bleBondCnt >= 0) snprintf(bBuf, sizeof(bBuf), "[%d]", bleBondCnt);
       else snprintf(bBuf, sizeof(bBuf), "[-]");
       u8g2.drawStr(3, row.y, labels[row.sel]);
       int lw = u8g2.getStrWidth(bBuf);
       u8g2.drawStr(115 - lw, row.y, bBuf);
-    } else if (row.sel == 7) {
+    } else if (row.sel == 8) {
       char cntBuf[16];
       snprintf(cntBuf, sizeof(cntBuf), "%u/%u", (unsigned)rkCnt, (unsigned)g_fidoStore.maxResidentKeys());
       u8g2.drawStr(3, row.y, labels[row.sel]);
       int lw = u8g2.getStrWidth(cntBuf);
       u8g2.drawStr(115 - lw, row.y, cntBuf);
-    } else if (row.sel == 8) {
+    } else if (row.sel == 9) {
       auto pol = g_fidoStore.getBackupPolicy();
       const char* polStr;
       if (fidoBkLocked) {
@@ -3416,7 +3452,7 @@ void drawSysMenu() {
   u8g2.setFont(u8g2_font_5x7_tf);
   if (sysMenuEditing) {
     u8g2.drawStr(2, 63, "K1/2 K3:Save K4H:Back");
-  } else if (sysMenuSel == 8 && fidoBkLocked) {
+  } else if (sysMenuSel == 9 && fidoBkLocked) {
     u8g2.drawStr(2, 63, "Locked: Clear Passkeys");
   } else {
     u8g2.drawStr(2, 63, "K3:OK  K4-Hold:Back");
@@ -4737,7 +4773,7 @@ void stopWebServer() {
     webServerRunning = false;
   }
   skey::secureZero(wifiPassword, sizeof(wifiPassword));
-  if (cfg.bleKbdEnabled && cfg.isInitialized && !pinLocked && !rcWipePending) {
+  if (canRunBleKbd()) {
     skeyBleKbdStart();
   }
 }
@@ -6025,7 +6061,7 @@ void performFactoryWipe() {
   cfg.bleKbdEnabled = false;
   if (webServerRunning) stopWebServer();
   skeyBleKbdStop();
-  skeyBleKbdClearBonds();
+  if (!skeyBleKbdClearBonds()) showFatalError("BLE wipe failed");
   {
     ScopedFidoOpLock opLock;
     ScopedFsLock lock;
@@ -6062,7 +6098,7 @@ static bool hasAnyNvsState() {
                   pf.isKey("pinRet") || pf.isKey("signcnt") || pf.isKey("bkpol") ||
                   pf.isKey("rgen");
   pf.end();
-  return fidoUsed;
+  return fidoUsed || skeyBleKbdHasNvsBonds();
 }
 
 // ============================================================
@@ -6157,10 +6193,11 @@ void setup() {
   }
   skeyBleKbdSetPairAllowCallback([]() -> bool {
     return cfg.isInitialized && !pinLocked && !rcWipePending &&
+           !isLockActive(pinLockUntil, millis()) &&
            !webServerRunning && !isFidoPromptActive() && !g_webUsbPromptActive &&
            (currentMode == MODE_BROWSE || currentMode == MODE_SYS_MENU);
   });
-  if (cfg.isInitialized && !pinLocked && cfg.bleKbdEnabled) {
+  if (canRunBleKbd()) {
     skeyBleKbdStart();
   }
 }
@@ -6176,13 +6213,18 @@ void loop() {
     wakeOled();
     feedback(120, 0x00AAFF);
   }
+  skeyBleKbdTick();
   static bool lastBleConn = false;
   static bool lastBleRun  = false;
+  static uint32_t lastBlePairSec = 0;
   bool curBleConn = skeyBleKbdIsConnected();
   bool curBleRun  = skeyBleKbdIsRunning();
-  if (curBleConn != lastBleConn || curBleRun != lastBleRun) {
+  uint32_t curBlePairSec = skeyBleKbdPairWindowRemainingSec();
+  if (curBleConn != lastBleConn || curBleRun != lastBleRun ||
+      (currentMode == MODE_SYS_MENU && curBlePairSec != lastBlePairSec)) {
     lastBleConn = curBleConn;
     lastBleRun = curBleRun;
+    lastBlePairSec = curBlePairSec;
     markOledDirty();
   }
 
@@ -6384,6 +6426,9 @@ void loop() {
   }
 
   // ── BLE Secure Connections 配對確認攔截 ──
+  if (pinLocked || isLockActive(pinLockUntil, millis())) {
+    skeyBleKbdCancelPairPrompt();
+  }
   static SystemMode bleReturnMode = MODE_BROWSE;
   static uint32_t bleDrawnSeq = 0;
   static int lastDrawnBleSec = -1;
@@ -6418,6 +6463,13 @@ void loop() {
     }
     uint32_t nowBleMs = static_cast<uint32_t>(millis());
     int32_t remBleMs = static_cast<int32_t>(bleSnap.deadlineMs - nowBleMs);
+    if (!bleSnap.needConfirm && remBleMs <= 0) {
+      skeyBleKbdCancelPairPrompt();
+      currentMode = bleReturnMode;
+      lastDrawnMode = -1;
+      markOledDirty();
+      return;
+    }
     int curBleSec = (remBleMs > 0) ? static_cast<int>((remBleMs + 999L) / 1000L) : 0;
     if (oledDirty || lastDrawnMode != (int)MODE_BLE_PAIR_PROMPT || curBleSec != lastDrawnBleSec) {
       lastDrawnMode = (int)MODE_BLE_PAIR_PROMPT;
@@ -6481,8 +6533,7 @@ void loop() {
     pinLockUntil = 0;
     pinLockEndEpoch = 0;
     saveFailCounts();
-    if (cfg.bleKbdEnabled && cfg.isInitialized && !pinLocked && !rcWipePending &&
-        !webServerRunning && !skeyBleKbdIsRunning()) {
+    if (canRunBleKbd() && !skeyBleKbdIsRunning()) {
       skeyBleKbdStart();
     }
     markOledDirty();
@@ -6756,6 +6807,9 @@ void loop() {
         feedback(200, 0xFF6600);
       } else {
         fillMenuSel = 0;
+        if (cfg.usbMode == USB_MODE_FIDO_ONLY) activeFillOverBle = true;
+        else if (!isUsbAutoTypeAvailable() && isBleAutoTypeActive()) activeFillOverBle = true;
+        else activeFillOverBle = false;
         currentMode = MODE_FILL_MENU;
         feedback(60, 0x0000FF);
       }
@@ -6769,7 +6823,11 @@ void loop() {
   case MODE_FILL_MENU:
     if (e.val == '1') fillMenuSel = (fillMenuSel - 1 + FILL_MENU_COUNT) % FILL_MENU_COUNT;
     else if (e.val == '2') fillMenuSel = (fillMenuSel + 1) % FILL_MENU_COUNT;
-    else if (e.val == '3') {
+    else if (e.val == KEY_VAL_DEL && cfg.usbMode != USB_MODE_FIDO_ONLY && isBleAutoTypeActive()) {
+      activeFillOverBle = !activeFillOverBle;
+      markOledDirty();
+      feedback(20, 0);
+    } else if (e.val == '3') {
       activeFill = (FillMode)fillMenuSel;
       currentMode = MODE_PIN_VERIFY;
       clearPinBuf();
@@ -6797,8 +6855,12 @@ void loop() {
         if (!accounts.empty() && currentAccIdx >= 0 && currentAccIdx < (int)accounts.size()) {
           Account& acc = accounts[currentAccIdx];
           fillDoneLabel = decrypt(acc.lb);
-          const bool overBle = isBleAutoTypeActive();
-          switch (activeFill) {
+          const bool overBle = activeFillOverBle;
+          bool transportOk = overBle ? isBleAutoTypeActive() : isUsbAutoTypeAvailable();
+          if (!transportOk) {
+            feedback(200, 0xFF0000);
+            fillOk = false;
+          } else switch (activeFill) {
             case FILL_PW_ONLY: {
               String pw = decrypt(acc.pw);
               ScopedStringWipe wipePw{pw};
@@ -6903,15 +6965,30 @@ void loop() {
         else if (sysMenuSel == 4) { sysMenuEditing = true; sysEditBackupVal = cfg.apFixedMode ? 1 : 0; }
         else if (sysMenuSel == 5) { sysMenuEditing = true; sysEditBackupVal = cfg.bleKbdEnabled ? 1 : 0; }
         else if (sysMenuSel == 6) {
-          bool ok = skeyBleKbdClearBonds();
-          feedback(ok ? 120 : 300, ok ? 0x00FF00 : 0xFF0000);
+          if (!cfg.bleKbdEnabled || !skeyBleKbdIsRunning() ||
+              skeyBleKbdBondCount() >= CONFIG_BT_NIMBLE_MAX_BONDS) {
+            feedback(120, 0xFF0000);
+          } else {
+            pendingSysPinAction = SYS_PIN_BLE_PAIR;
+            pendingSysPinTarget = 1;
+            currentMode = MODE_BKPOL_PIN;
+            clearPinBuf();
+            feedback(60, 0x00AAFF);
+          }
         }
         else if (sysMenuSel == 7) {
+          pendingSysPinAction = SYS_PIN_BLE_CLEAR;
+          pendingSysPinTarget = 1;
+          currentMode = MODE_BKPOL_PIN;
+          clearPinBuf();
+          feedback(60, 0x00AAFF);
+        }
+        else if (sysMenuSel == 8) {
           passkeySel = 0;
           currentMode = MODE_PASSKEY_LIST;
           feedback(40, 0);
         }
-        else if (sysMenuSel == 8) {
+        else if (sysMenuSel == 9) {
           if (g_fidoStore.residentKeyCount() > 0) {
             feedback(80, 0xFF0000); // 需先 Reset 清空 Passkeys 才可切換備份策略
           } else {
@@ -6919,13 +6996,13 @@ void loop() {
             sysEditBackupVal = static_cast<uint8_t>(g_fidoStore.getBackupPolicy());
           }
         }
-        else if (sysMenuSel == 9) {
+        else if (sysMenuSel == 10) {
           currentMode = MODE_RECOVERY_INPUT;
           skey::secureZero(rcBuf, sizeof(rcBuf)); rcBufIdx = 0;
           pinLastCharTime = 0; pinInputStart = millis();
         }
-        else if (sysMenuSel == 10) { currentMode = MODE_PIN_SETTING; clearPinBuf(); }
-        else if (sysMenuSel == 11) { currentMode = MODE_FACTORY_PIN; clearPinBuf(); }
+        else if (sysMenuSel == 11) { currentMode = MODE_PIN_SETTING; clearPinBuf(); }
+        else if (sysMenuSel == 12) { currentMode = MODE_FACTORY_PIN; clearPinBuf(); }
       } else if (e.val == KEY_VAL_BACK) {
         currentMode = MODE_BROWSE;
       }
@@ -6977,26 +7054,22 @@ void loop() {
         feedback(20, 0);
       } else if (e.val == '3') {
         bool wantOn = (sysEditBackupVal == 1);
-        bool ok = true;
-        if (wantOn != cfg.bleKbdEnabled) {
-          bool oldVal = cfg.bleKbdEnabled;
-          cfg.bleKbdEnabled = wantOn;
-          if (!saveConfig()) {
-            cfg.bleKbdEnabled = oldVal;
-            ok = false;
-          } else if (wantOn) {
-            ok = skeyBleKbdStart();
-          } else {
-            skeyBleKbdStop();
-          }
+        if (wantOn == cfg.bleKbdEnabled) {
+          sysMenuEditing = false;
+          feedback(60, 0x00FF00);
+        } else {
+          pendingSysPinAction = SYS_PIN_BLE_KBD;
+          pendingSysPinTarget = sysEditBackupVal;
+          sysMenuEditing = false;
+          currentMode = MODE_BKPOL_PIN;
+          clearPinBuf();
+          feedback(60, 0x00AAFF);
         }
-        sysMenuEditing = false;
-        feedback(ok ? 100 : 300, ok ? 0x00FF00 : 0xFF0000);
       } else if (e.val == KEY_VAL_BACK) {
         sysMenuEditing = false;
         feedback(50, 0xFF6600);
       }
-    } else if (sysMenuSel == 8) {
+    } else if (sysMenuSel == 9) {
       if (e.val == '1' || e.val == '2') {
         sysEditBackupVal = (sysEditBackupVal == 1) ? 0 : 1;
         feedback(20, 0);
@@ -7176,6 +7249,34 @@ void loop() {
           }
           currentMode = MODE_SYS_MENU;
           feedback(ok ? 100 : 300, ok ? 0x00FF00 : 0xFF0000);
+        } else if (pendingSysPinAction == SYS_PIN_BLE_KBD) {
+          bool wantOn = (pendingSysPinTarget == 1);
+          bool ok = true;
+          if (wantOn != cfg.bleKbdEnabled) {
+            bool oldVal = cfg.bleKbdEnabled;
+            cfg.bleKbdEnabled = wantOn;
+            if (!saveConfig()) {
+              cfg.bleKbdEnabled = oldVal;
+              ok = false;
+            } else if (wantOn) {
+              ok = skeyBleKbdStart();
+              if (ok && skeyBleKbdBondCount() == 0) {
+                skeyBleKbdOpenPairWindow(60000UL);
+              }
+            } else {
+              skeyBleKbdStop();
+            }
+          }
+          currentMode = MODE_SYS_MENU;
+          feedback(ok ? 100 : 300, ok ? 0x00FF00 : 0xFF0000);
+        } else if (pendingSysPinAction == SYS_PIN_BLE_PAIR) {
+          bool ok = skeyBleKbdOpenPairWindow(60000UL);
+          currentMode = MODE_SYS_MENU;
+          feedback(ok ? 100 : 300, ok ? 0x00FF00 : 0xFF0000);
+        } else if (pendingSysPinAction == SYS_PIN_BLE_CLEAR) {
+          bool ok = skeyBleKbdClearBonds();
+          currentMode = MODE_SYS_MENU;
+          feedback(ok ? 120 : 300, ok ? 0x00FF00 : 0xFF0000);
         } else if (pendingSysPinAction == SYS_PIN_USB_MODE) {
           uint8_t prevMode = cfg.usbMode;
           cfg.usbMode = pendingSysPinTarget;
@@ -7333,7 +7434,7 @@ void loop() {
     case MODE_FIRST_BOOT:     drawFirstBoot(s_recoveryCode);                         break;
     case MODE_SET_PIN:        drawPinInput("SET PIN",      true,  false, false);     break;
     case MODE_SET_PIN_CONF:   drawPinInput("CONFIRM PIN",  true,  false, false);     break;
-    case MODE_PIN_VERIFY:     drawPinInput("VERIFY PIN",   true,  true,  true);      break;
+    case MODE_PIN_VERIFY:     drawPinInput("VERIFY PIN",   true,  true,  true, activeFillOverBle ? "Output: BLE" : "Output: USB"); break;
     case MODE_PIN_SETTING:    drawPinInput("CURRENT PIN",  true,  true,  true);      break;
     case MODE_PIN_NEW:        drawPinInput("NEW PIN",      true,  true,  false);     break;
     case MODE_PIN_CONFIRM:    drawPinInput("CONFIRM NEW",  true,  true,  false);     break;
@@ -7345,6 +7446,13 @@ void loop() {
       } else if (pendingSysPinAction == SYS_PIN_AP_PASS) {
         drawPinInput("AP PASS PIN", true, true, true,
                      (pendingSysPinTarget == 1) ? "Switch: Fixed PW" : "Switch: Random PW");
+      } else if (pendingSysPinAction == SYS_PIN_BLE_KBD) {
+        drawPinInput("BLE KBD PIN", true, true, true,
+                     (pendingSysPinTarget == 1) ? "Enable BLE KBD" : "Disable BLE KBD");
+      } else if (pendingSysPinAction == SYS_PIN_BLE_PAIR) {
+        drawPinInput("BLE PAIR PIN", true, true, true, "Open 60s Pair Window");
+      } else if (pendingSysPinAction == SYS_PIN_BLE_CLEAR) {
+        drawPinInput("BLE CLEAR PIN", true, true, true, "Wipes All BLE Bonds");
       } else {
         drawPinInput("FIDO RST PIN", true, true, true, "Wipes FIDO PIN+Keys");
       }
