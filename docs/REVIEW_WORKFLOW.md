@@ -7,8 +7,8 @@
 | 階段 | 工具 | 觸發方式 | 主要用途 |
 | :--- | :--- | :--- | :--- |
 | **1. 寫完程式碼、Push 前（本機）** | PlatformIO 編譯 + `skey_check.py` | `pio run -e esp32s3-n16r8`、`python3 scripts/skey_check.py --selftest`（插板加 `--full --pin <PIN>`） | 0 warnings 編譯驗證、CBOR/AES-GCM 自檢、實機 USB/WebUSB/FIDO2 健檢 |
-| **1. 寫完程式碼、Push 前（本機）** | `/ponytail-review` | 在 Antigravity 直接輸入 `/ponytail-review` | 快速審查當前 diff 與關聯程式碼（邏輯、風險、過度設計） |
-| **1. 寫完程式碼、Push 前（本機）** | **`/skey-pr-review` Skill** 或獨立 `research` Subagent | 輸入 `/skey-pr-review` 或「開獨立 subagent 審 `<branch/PR>`」 | 啟動**空白上下文**唯讀紅隊，集中檢查金鑰清零、原子寫入、CTAP2.1/BLE 邊界與 `SKEY_HIL_TEST` 外洩 |
+| **1. 寫完程式碼、Push 前（本機）** | `/ponytail-review`（選用快篩） | 在 Antigravity 直接輸入 `/ponytail-review` | 不跑完整資安紅隊時的快速 diff／關聯程式碼審查（邏輯、風險、過度設計） |
+| **1. 寫完程式碼、Push 前（本機）** | **`/skey-pr-review` Skill**（已整合紅隊 + `ponytail-review`） | 輸入 `/skey-pr-review` 或「審 `<branch/PR>`」 | 平行執行：**空白上下文**唯讀紅隊（金鑰清零、原子寫入、CTAP2.1/BLE、`SKEY_HIL_TEST` 外洩）+ **`ponytail-review`** 關聯程式碼與精簡度檢查，並完整抓取 PR 三種留言管道（行內、`reviews`、一般留言如 Muse AI）去重整合 |
 | **2. Push / 開 PR 後（GitHub 自動）** | `Security & PR Checks`（[security.yml](../.github/workflows/security.yml)） | Push 到 `main`/`feat/**` 或開 PR **自動執行** | 6 個平行 Job：Gitleaks + `SKEY_HIL_TEST` 阻斷 + Host C++ ASan/UBSan + Cppcheck/Clang-Tidy + Semgrep OSS（ERROR 阻斷）+ CodeQL（C++/Python/JS） |
 | **2. 開 PR 後（外部異質 AI Bot）** | **Gemini Code Assist**（官方免費 GitHub App） | PR 留言 `/gemini review` 或 `/gemini summary`（會自動套用 `.gemini/styleguide.md`） | 獨立模型逐行審查＋PR 摘要 |
 | **2. 開 PR 後（外部異質 AI Bot）** | **Codex Review** | PR 留言 `@codex review`（或 `@codex security review`） | 獨立模型深度邏輯與資安漏洞審查 |
