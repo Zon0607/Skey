@@ -108,6 +108,7 @@ struct BleTxReq {
   uint16_t attrHandle = 0;
   uint32_t connGen    = 0;
   uint8_t  report[8]  = {0};
+  bool     cancelled  = false;
   bool     ok         = false;
 };
 static BleTxReq             g_txReq;
@@ -218,10 +219,7 @@ static void purgeUntrustedBonds() {
   for (size_t i = 0; i < bad.count; ++i) {
     ble_gap_unpair(&bad.addrs[i]);
   }
-  int bc = liveBondCount();
-  if (bc >= 0) {
-    g_cachedBondCount = bc;
-  }
+  g_cachedBondCount = liveBondCount();
 }
 
 static bool canAcceptNewPairing(uint32_t nowMs) {
@@ -808,7 +806,7 @@ static void bleHostTxCb(struct ble_npl_event* ev) {
   if (req) {
     bool allowed = false;
     portENTER_CRITICAL(&g_bleMux);
-    allowed = g_bleRunning && !g_stopping && g_peerConnected && g_linkEncrypted &&
+    allowed = !req->cancelled && g_bleRunning && !g_stopping && g_peerConnected && g_linkEncrypted &&
               g_inputSubscribed && g_connHandle == req->connH && g_connGen == req->connGen;
     portEXIT_CRITICAL(&g_bleMux);
     if (allowed) {
@@ -864,12 +862,17 @@ bool skeyBleKbdSendReport(uint8_t modifiers, uint8_t keycode) {
   memset(g_txReq.report, 0, sizeof(g_txReq.report));
   g_txReq.report[0] = modifiers;
   g_txReq.report[2] = keycode;
+  g_txReq.cancelled = false;
   g_txReq.ok = false;
 
   ble_npl_event_init(&g_txEv, bleHostTxCb, &g_txReq);
   ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &g_txEv);
 
   if (xSemaphoreTake(g_txSem, pdMS_TO_TICKS(500)) != pdTRUE) {
+    portENTER_CRITICAL(&g_bleMux);
+    g_txReq.cancelled = true;
+    skey::secureZero(g_txReq.report, sizeof(g_txReq.report));
+    portEXIT_CRITICAL(&g_bleMux);
     return false;
   }
   bool ok = false;
