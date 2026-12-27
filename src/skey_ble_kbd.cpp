@@ -232,6 +232,18 @@ static void purgeUntrustedBonds() {
   g_cachedBondCount = liveBondCount();
 }
 
+static bool isKnownBond(const ble_addr_t& addr) {
+  ble_addr_t peers[BLE_MAX_BONDS_CFG];
+  int numPeers = 0;
+  if (ble_store_util_bonded_peers(peers, &numPeers, BLE_MAX_BONDS_CFG) != 0) {
+    return false; // fail-closed
+  }
+  for (int i = 0; i < numPeers; ++i) {
+    if (sameBleAddr(peers[i], addr)) return true;
+  }
+  return false;
+}
+
 static bool canAcceptNewPairing(uint32_t nowMs) {
   bool allow = false;
   portENTER_CRITICAL(&g_bleMux);
@@ -411,7 +423,7 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
     if (!g_bleRunning || g_stopping || !pServer || !desc) return;
     // shortcut: host-side IRK bond filter instead of LL whitelist because NimBLE 1.4.3 whiteListAdd drops RPA-rotating iOS/Android/Win11 bonded peers; upgrade if NimBLE 2.x adds controller resolving list
     uint32_t nowMs = static_cast<uint32_t>(millis());
-    bool knownBond = NimBLEDevice::isBonded(NimBLEAddress(desc->peer_id_addr));
+    bool knownBond = isKnownBond(desc->peer_id_addr);
     if (knownBond) {
       bool spoofCooling = false;
       portENTER_CRITICAL(&g_bleMux);
@@ -470,14 +482,17 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
     uint32_t nowMs = static_cast<uint32_t>(millis());
     bool isCurrent = false;
     portENTER_CRITICAL(&g_bleMux);
-    isCurrent = (desc != nullptr) && (desc->conn_handle == g_connHandle);
+    isCurrent = g_bleRunning && !g_stopping &&
+                (desc != nullptr) &&
+                (g_connHandle != BLE_HS_CONN_HANDLE_NONE) &&
+                (desc->conn_handle == g_connHandle);
     if (isCurrent && g_pairState.active && !g_pairState.needConfirm) {
       clearPairStateLocked();
     }
     portEXIT_CRITICAL(&g_bleMux);
     if (!isCurrent) return;
 
-    if (g_bleRunning && !g_stopping && isBleLinkTrusted(desc)) {
+    if (isBleLinkTrusted(desc)) {
       portENTER_CRITICAL(&g_bleMux);
       g_linkEncrypted = true;
       g_connectMs = 0;
@@ -590,7 +605,7 @@ void skeyBleKbdSetPairAllowed(bool allowed) {
 
 bool skeyBleKbdStart() {
   if (g_bleRunning) return true;
-  if (g_stopping) return false;
+  if (g_stopping || NimBLEDevice::getInitialized()) return false;
   if (!g_pairSem) {
     g_pairSem = xSemaphoreCreateBinary();
     if (!g_pairSem) return false;

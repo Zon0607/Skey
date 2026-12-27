@@ -32,7 +32,9 @@ def patch_nimble_no_repeat_pairing():
         existing = PATTERN.search(text)
         if (
             not existing
+            or MARKER not in existing.group(0)
             or "BLE_GAP_REPEAT_PAIRING_IGNORE" not in existing.group(0)
+            or "BLE_GAP_REPEAT_PAIRING_RETRY" in existing.group(0)
             or "ble_store_util_delete_peer" in existing.group(0)
         ):
             raise RuntimeError(
