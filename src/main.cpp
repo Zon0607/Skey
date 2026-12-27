@@ -7369,7 +7369,8 @@ void loop() {
   if (currentMode != MODE_BROWSE) {
     setFidoPromptAllowed(false);
   }
-  if (currentMode != MODE_BROWSE && currentMode != MODE_SYS_MENU) {
+  if (currentMode != MODE_BROWSE && currentMode != MODE_SYS_MENU &&
+      currentMode != MODE_BLE_PAIR_PROMPT) {
     skeyBleKbdSetPairAllowed(false);
   }
 

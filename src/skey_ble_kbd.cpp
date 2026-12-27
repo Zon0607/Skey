@@ -62,6 +62,7 @@ static const uint8_t kBleKeyboardReportMap[] = {
 
 static constexpr uint32_t BLE_PAIR_TIMEOUT_MS       = 25000UL;
 static constexpr uint32_t BLE_PAIR_DENY_COOLDOWN_MS = 15000UL;
+static constexpr uint32_t BLE_SPOOF_COOLDOWN_MS     = 10000UL;
 static constexpr uint32_t BLE_UNENC_TIMEOUT_MS      = 5000UL;
 static constexpr uint32_t BLE_TEARDOWN_WAIT_MS      = 500UL;
 static constexpr uint8_t  BLE_KBD_REPORT_ID         = 1;
@@ -102,6 +103,9 @@ static volatile int          g_cachedBondCount   = -1;
 static uint32_t              g_connectMs         = 0;
 static uint32_t              g_pairWindowUntilMs = 0;
 static uint32_t              g_pairDenyUntilMs   = 0;
+static ble_addr_t            g_connPeerAddr      = {};
+static ble_addr_t            g_spoofAddr         = {};
+static uint32_t              g_spoofCooldownUntilMs = 0;
 
 struct BleTxReq {
   uint16_t connH      = BLE_HS_CONN_HANDLE_NONE;
@@ -182,6 +186,12 @@ struct UntrustedBondList {
 
 static bool sameBleAddr(const ble_addr_t& a, const ble_addr_t& b) {
   return a.type == b.type && memcmp(a.val, b.val, sizeof(a.val)) == 0;
+}
+
+static bool isSpoofCooldownLocked(const ble_addr_t& addr, uint32_t nowMs) {
+  return (g_spoofCooldownUntilMs != 0) &&
+         sameBleAddr(g_spoofAddr, addr) &&
+         skey::isTimeActive(g_spoofCooldownUntilMs, nowMs);
 }
 
 static int collectUntrustedBondCb(int objType, union ble_store_value* val, void* cookie) {
@@ -345,6 +355,12 @@ static void resetBleRuntimeState() {
   g_bleHostLeds = 0;
   portENTER_CRITICAL(&g_bleMux);
   g_connectMs = 0;
+  g_connPeerAddr = {};
+  g_spoofCooldownUntilMs = 0;
+  g_txPending = false;
+  g_txReq.cancelled = true;
+  g_txReq.ok = false;
+  skey::secureZero(g_txReq.report, sizeof(g_txReq.report));
   g_stopping = false;
   portEXIT_CRITICAL(&g_bleMux);
 }
@@ -394,8 +410,18 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
     ScopedBleCbGuard cbGuard;
     if (!g_bleRunning || g_stopping || !pServer || !desc) return;
     // shortcut: host-side IRK bond filter instead of LL whitelist because NimBLE 1.4.3 whiteListAdd drops RPA-rotating iOS/Android/Win11 bonded peers; upgrade if NimBLE 2.x adds controller resolving list
+    uint32_t nowMs = static_cast<uint32_t>(millis());
     bool knownBond = NimBLEDevice::isBonded(NimBLEAddress(desc->peer_id_addr));
-    if (!knownBond && !canAcceptNewPairing(static_cast<uint32_t>(millis()))) {
+    if (knownBond) {
+      bool spoofCooling = false;
+      portENTER_CRITICAL(&g_bleMux);
+      spoofCooling = isSpoofCooldownLocked(desc->peer_id_addr, nowMs);
+      portEXIT_CRITICAL(&g_bleMux);
+      if (spoofCooling) {
+        pServer->disconnect(desc->conn_handle);
+        return;
+      }
+    } else if (!canAcceptNewPairing(nowMs)) {
       pServer->disconnect(desc->conn_handle);
       return;
     }
@@ -403,11 +429,12 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
     g_connHandle = desc->conn_handle;
     ++g_connGen;
     g_connWasBonded = knownBond;
+    g_connPeerAddr = desc->peer_id_addr;
     g_peerConnected = true;
     g_linkEncrypted = isBleLinkTrusted(desc);
     g_bleHostLeds = 0;
     g_inputSubscribed = false;
-    g_connectMs = nonZeroBleMs(static_cast<uint32_t>(millis()));
+    g_connectMs = nonZeroBleMs(nowMs);
     portEXIT_CRITICAL(&g_bleMux);
   }
 
@@ -419,6 +446,7 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
     g_connHandle = BLE_HS_CONN_HANDLE_NONE;
     ++g_connGen;
     g_connWasBonded = false;
+    g_connPeerAddr = {};
     g_peerConnected = false;
     g_linkEncrypted = false;
     g_bleHostLeds = 0;
@@ -440,17 +468,23 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
   void onAuthenticationComplete(ble_gap_conn_desc* desc) override {
     ScopedBleCbGuard cbGuard;
     uint32_t nowMs = static_cast<uint32_t>(millis());
+    bool isCurrent = false;
     portENTER_CRITICAL(&g_bleMux);
-    if (g_pairState.active && !g_pairState.needConfirm) {
+    isCurrent = (desc != nullptr) && (desc->conn_handle == g_connHandle);
+    if (isCurrent && g_pairState.active && !g_pairState.needConfirm) {
       clearPairStateLocked();
     }
     portEXIT_CRITICAL(&g_bleMux);
+    if (!isCurrent) return;
 
     if (g_bleRunning && !g_stopping && isBleLinkTrusted(desc)) {
       portENTER_CRITICAL(&g_bleMux);
       g_linkEncrypted = true;
       g_connectMs = 0;
       g_pairWindowUntilMs = 0;
+      if (sameBleAddr(g_spoofAddr, desc->peer_id_addr)) {
+        g_spoofCooldownUntilMs = 0;
+      }
       portEXIT_CRITICAL(&g_bleMux);
     } else {
       portENTER_CRITICAL(&g_bleMux);
@@ -458,10 +492,14 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
       bool wasBonded = g_connWasBonded;
       if (!wasBonded) {
         setDenyCooldownLocked(nowMs);
+      } else {
+        // 既有 bond 認證失敗不刪 bond，但對該 identity 設短冷卻以防冒用無限佔槽 DoS
+        g_spoofAddr = desc->peer_id_addr;
+        g_spoofCooldownUntilMs = nonZeroBleMs(nowMs + BLE_SPOOF_COOLDOWN_MS);
       }
       portEXIT_CRITICAL(&g_bleMux);
       // 未達標的新建 bond 將於 disconnect 後由 purgeUntrustedBonds() 清除（此處尚未 persist）；既有 bond 僅斷線不刪
-      if (g_bleServer && desc && desc->conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+      if (g_bleServer && desc->conn_handle != BLE_HS_CONN_HANDLE_NONE) {
         g_bleServer->disconnect(desc->conn_handle);
       }
     }
@@ -630,6 +668,12 @@ bool skeyBleKbdStart() {
 
   portENTER_CRITICAL(&g_bleMux);
   g_connectMs = 0;
+  g_connPeerAddr = {};
+  g_spoofCooldownUntilMs = 0;
+  g_txPending = false;
+  g_txReq.cancelled = false;
+  g_txReq.ok = false;
+  skey::secureZero(g_txReq.report, sizeof(g_txReq.report));
   g_stopping = false;
   g_bleRunning = true;
   portEXIT_CRITICAL(&g_bleMux);
@@ -745,6 +789,10 @@ void skeyBleKbdTick() {
       g_connectMs != 0 && static_cast<uint32_t>(nowMs - g_connectMs) >= BLE_UNENC_TIMEOUT_MS) {
     unencTimeout = true;
     g_connectMs = 0;
+    if (g_connWasBonded) {
+      g_spoofAddr = g_connPeerAddr;
+      g_spoofCooldownUntilMs = nonZeroBleMs(nowMs + BLE_SPOOF_COOLDOWN_MS);
+    }
   }
   portEXIT_CRITICAL(&g_bleMux);
   if (expired) {
@@ -792,6 +840,9 @@ bool skeyBleKbdClearBonds() {
     return false;
   }
   g_cachedBondCount = 0;
+  portENTER_CRITICAL(&g_bleMux);
+  g_spoofCooldownUntilMs = 0;
+  portEXIT_CRITICAL(&g_bleMux);
   if (wasRunning) {
     return skeyBleKbdStart();
   }
@@ -805,21 +856,25 @@ static void bleHostTxCb(struct ble_npl_event* ev) {
   bool sent = false;
   if (req) {
     bool allowed = false;
+    uint8_t localReport[8] = {0};
     portENTER_CRITICAL(&g_bleMux);
     allowed = !req->cancelled && g_bleRunning && !g_stopping && g_peerConnected && g_linkEncrypted &&
               g_inputSubscribed && g_connHandle == req->connH && g_connGen == req->connGen;
+    if (allowed) {
+      memcpy(localReport, req->report, sizeof(localReport));
+    }
+    skey::secureZero(req->report, sizeof(req->report));
     portEXIT_CRITICAL(&g_bleMux);
     if (allowed) {
       ble_gap_conn_desc desc;
       if (ble_gap_conn_find(req->connH, &desc) == 0 && isBleLinkTrusted(&desc)) {
-        os_mbuf* om = ble_hs_mbuf_from_flat(req->report, static_cast<uint16_t>(sizeof(req->report)));
-        skey::secureZero(req->report, sizeof(req->report));
+        os_mbuf* om = ble_hs_mbuf_from_flat(localReport, static_cast<uint16_t>(sizeof(localReport)));
         if (om) {
           sent = (ble_gatts_notify_custom(req->connH, req->attrHandle, om) == 0);
         }
       }
     }
-    skey::secureZero(req->report, sizeof(req->report));
+    skey::secureZero(localReport, sizeof(localReport));
     portENTER_CRITICAL(&g_bleMux);
     req->ok = sent;
     g_txPending = false;
@@ -900,7 +955,9 @@ bool skeyBleKbdSubmitPairDecision(uint32_t expectedSeq, bool approve) {
     g_pairState.decision = approve ? 1 : 0;
     g_pairState.active = false;
     g_pairState.passkey = 0;
-    if (!approve) {
+    if (approve) {
+      g_connectMs = nonZeroBleMs(nowMs); // 重置未加密逾時，給 SMP 核准後完成加密的寬限視窗
+    } else {
       setDenyCooldownLocked(nowMs);
     }
     ok = true;

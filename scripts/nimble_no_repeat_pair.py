@@ -29,6 +29,15 @@ def patch_nimble_no_repeat_pairing():
     with target.open("r", encoding="utf-8", newline="") as f:
         text = f.read()
     if MARKER in text:
+        existing = PATTERN.search(text)
+        if (
+            not existing
+            or "BLE_GAP_REPEAT_PAIRING_IGNORE" not in existing.group(0)
+            or "ble_store_util_delete_peer" in existing.group(0)
+        ):
+            raise RuntimeError(
+                f"Corrupt or incomplete BLE_GAP_EVENT_REPEAT_PAIRING patch in {target}"
+            )
         return
     if not PATTERN.search(text):
         raise RuntimeError(
