@@ -3413,6 +3413,7 @@ void drawSysMenu() {
       uint32_t rem = skeyBleKbdPairWindowRemainingSec();
       if (!cfg.bleKbdEnabled) snprintf(pBuf, sizeof(pBuf), "[OFF]");
       else if (rem > 0) snprintf(pBuf, sizeof(pBuf), "[%lus]", (unsigned long)rem);
+      else if (bleBondCnt < 0) snprintf(pBuf, sizeof(pBuf), "[-]");
       else if (bleBondCnt >= CONFIG_BT_NIMBLE_MAX_BONDS) snprintf(pBuf, sizeof(pBuf), "[Full]");
       else snprintf(pBuf, sizeof(pBuf), "[Ready]");
       u8g2.drawStr(3, row.y, labels[row.sel]);
@@ -6978,8 +6979,9 @@ void loop() {
         else if (sysMenuSel == 4) { sysMenuEditing = true; sysEditBackupVal = cfg.apFixedMode ? 1 : 0; }
         else if (sysMenuSel == 5) { sysMenuEditing = true; sysEditBackupVal = cfg.bleKbdEnabled ? 1 : 0; }
         else if (sysMenuSel == 6) {
+          int bc = skeyBleKbdBondCount();
           if (!cfg.bleKbdEnabled || !skeyBleKbdIsRunning() ||
-              skeyBleKbdBondCount() >= CONFIG_BT_NIMBLE_MAX_BONDS) {
+              bc < 0 || bc >= CONFIG_BT_NIMBLE_MAX_BONDS) {
             feedback(120, 0xFF0000);
           } else {
             pendingSysPinAction = SYS_PIN_BLE_PAIR;
@@ -7277,6 +7279,11 @@ void loop() {
                 int bc = skeyBleKbdBondCount();
                 if (bc == 0) ok = skeyBleKbdOpenPairWindow(60000UL);
                 else if (bc < 0) ok = false;
+              }
+              if (!ok) {
+                skeyBleKbdStop();
+                cfg.bleKbdEnabled = oldVal;
+                saveConfig();
               }
             } else {
               skeyBleKbdStop();

@@ -175,7 +175,7 @@ static int collectUntrustedBondCb(int objType, union ble_store_value* val, void*
     return 0;
   }
   const struct ble_store_value_sec& sec = val->sec;
-  if (sec.authenticated && sec.sc && sec.key_size >= 16) {
+  if (sec.authenticated && sec.sc && sec.key_size == 16) {
     return 0;
   }
   auto* list = static_cast<UntrustedBondList*>(cookie);
@@ -274,8 +274,16 @@ static int countNvsBondsLocked() {
     size_t sz = 0;
     snprintf(key, sizeof(key), "our_sec_%d", i);
     esp_err_t eOur = nvs_get_blob(h, key, nullptr, &sz);
+    if (eOur != ESP_OK && eOur != ESP_ERR_NVS_NOT_FOUND) {
+      nvs_close(h);
+      return -1;
+    }
     snprintf(key, sizeof(key), "peer_sec_%d", i);
     esp_err_t ePeer = nvs_get_blob(h, key, nullptr, &sz);
+    if (ePeer != ESP_OK && ePeer != ESP_ERR_NVS_NOT_FOUND) {
+      nvs_close(h);
+      return -1;
+    }
     if (eOur == ESP_OK || ePeer == ESP_OK) {
       ++count;
     }
@@ -362,12 +370,12 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
       pServer->disconnect(desc->conn_handle);
       return;
     }
+    portENTER_CRITICAL(&g_bleMux);
     g_connHandle = desc->conn_handle;
     g_connWasBonded = knownBond;
     g_peerConnected = true;
     g_linkEncrypted = isBleLinkTrusted(desc);
     g_bleHostLeds = 0;
-    portENTER_CRITICAL(&g_bleMux);
     g_inputSubscribed = false;
     g_connectMs = nonZeroBleMs(static_cast<uint32_t>(millis()));
     portEXIT_CRITICAL(&g_bleMux);
@@ -377,12 +385,12 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
     ScopedBleCbGuard cbGuard;
     (void)pServer;
     (void)desc;
+    portENTER_CRITICAL(&g_bleMux);
     g_connHandle = BLE_HS_CONN_HANDLE_NONE;
     g_connWasBonded = false;
     g_peerConnected = false;
     g_linkEncrypted = false;
     g_bleHostLeds = 0;
-    portENTER_CRITICAL(&g_bleMux);
     g_inputSubscribed = false;
     g_connectMs = 0;
     portEXIT_CRITICAL(&g_bleMux);
@@ -408,9 +416,8 @@ class SkeyBleServerCallbacks : public NimBLEServerCallbacks {
     portEXIT_CRITICAL(&g_bleMux);
 
     if (g_bleRunning && !g_stopping && isBleLinkTrusted(desc)) {
-      g_linkEncrypted = true;
-      g_cachedBondCount = NimBLEDevice::getNumBonds();
       portENTER_CRITICAL(&g_bleMux);
+      g_linkEncrypted = true;
       g_connectMs = 0;
       g_pairWindowUntilMs = 0;
       portEXIT_CRITICAL(&g_bleMux);
@@ -644,7 +651,8 @@ bool skeyBleKbdIsRunning() {
 
 bool skeyBleKbdOpenPairWindow(uint32_t durationMs) {
   if (!g_bleRunning || g_stopping || durationMs == 0) return false;
-  if (g_cachedBondCount < 0 || g_cachedBondCount >= BLE_MAX_BONDS_CFG) return false;
+  int bc = skeyBleKbdBondCount();
+  if (bc < 0 || bc >= BLE_MAX_BONDS_CFG) return false;
   if (g_peerConnected) {
     uint16_t connH = g_connHandle;
     if (g_bleServer && connH != BLE_HS_CONN_HANDLE_NONE) {
@@ -729,6 +737,8 @@ uint8_t skeyBleKbdGetHostLeds() {
 
 int skeyBleKbdBondCount() {
   if (g_bleRunning && !g_stopping) {
+    // ble_sm_persist_keys() runs after onAuthenticationComplete(), so query live store on Core 1
+    g_cachedBondCount = NimBLEDevice::getNumBonds();
     return g_cachedBondCount;
   }
   g_cachedBondCount = countNvsBondsLocked();
@@ -758,12 +768,22 @@ bool skeyBleKbdClearBonds() {
 }
 
 bool skeyBleKbdSendReport(uint8_t modifiers, uint8_t keycode) {
-  uint16_t connH = g_connHandle;
-  bool subscribed = false;
+  uint16_t connH = BLE_HS_CONN_HANDLE_NONE;
+  uint16_t attrHandle = 0;
+  bool ready = false;
   portENTER_CRITICAL(&g_bleMux);
-  subscribed = g_inputSubscribed;
+  if (g_bleRunning && !g_stopping && g_peerConnected && g_linkEncrypted &&
+      g_inputSubscribed && g_inputReport && g_connHandle != BLE_HS_CONN_HANDLE_NONE) {
+    connH = g_connHandle;
+    attrHandle = g_inputReport->getHandle();
+    ready = (attrHandle != 0);
+  }
   portEXIT_CRITICAL(&g_bleMux);
-  if (!skeyBleKbdIsConnected() || !g_inputReport || !subscribed || connH == BLE_HS_CONN_HANDLE_NONE) {
+  if (!ready) {
+    return false;
+  }
+  ble_gap_conn_desc desc;
+  if (ble_gap_conn_find(connH, &desc) != 0 || !isBleLinkTrusted(&desc)) {
     return false;
   }
   uint8_t report[8] = {modifiers, 0, keycode, 0, 0, 0, 0, 0};
@@ -772,7 +792,7 @@ bool skeyBleKbdSendReport(uint8_t modifiers, uint8_t keycode) {
   if (!om) {
     return false;
   }
-  int rc = ble_gatts_notify_custom(connH, g_inputReport->getHandle(), om);
+  int rc = ble_gatts_notify_custom(connH, attrHandle, om);
   return (rc == 0);
 }
 

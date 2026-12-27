@@ -23,8 +23,11 @@ def patch_nimble_no_repeat_pairing():
     pioenv = env.subst("$PIOENV")
     target = libdeps_dir / pioenv / "NimBLE-Arduino" / "src" / "NimBLEServer.cpp"
     if not target.is_file():
+        if env.GetOption("clean") or "compiledb" in COMMAND_LINE_TARGETS:
+            return
         raise RuntimeError(f"Expected NimBLEServer.cpp not found at: {target}")
-    text = target.read_text(encoding="utf-8")
+    with target.open("r", encoding="utf-8", newline="") as f:
+        text = f.read()
     if MARKER in text:
         return
     if not PATTERN.search(text):
@@ -34,7 +37,8 @@ def patch_nimble_no_repeat_pairing():
     patched, count = PATTERN.subn(REPLACEMENT, text, count=1)
     if count != 1 or "ble_store_util_delete_peer" in PATTERN.search(patched).group(0):
         raise RuntimeError(f"Failed to patch BLE_GAP_EVENT_REPEAT_PAIRING in {target}")
-    target.write_text(patched, encoding="utf-8")
+    with target.open("w", encoding="utf-8", newline="") as f:
+        f.write(patched)
     print(f"[skey] Patched BLE_GAP_EVENT_REPEAT_PAIRING -> IGNORE in {target}")
 
 
