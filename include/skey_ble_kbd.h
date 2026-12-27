@@ -14,9 +14,7 @@ struct BlePairPromptSnapshot {
   uint32_t deadlineMs  = 0;
 };
 
-using BlePairAllowFn = bool (*)();
-
-void skeyBleKbdSetPairAllowCallback(BlePairAllowFn fn);
+void skeyBleKbdSetPairAllowed(bool allowed);
 
 bool skeyBleKbdStart();
 void skeyBleKbdStop();
@@ -31,7 +29,6 @@ uint32_t skeyBleKbdPairWindowRemainingSec();
 
 // 僅在連線完成且通過加密驗證（encrypted + authenticated + 128-bit）後回傳 true
 bool skeyBleKbdIsConnected();
-bool skeyBleKbdIsPeerConnected();
 
 uint8_t skeyBleKbdGetHostLeds();
 
@@ -44,6 +41,6 @@ bool skeyBleKbdSendReport(uint8_t modifiers, uint8_t keycode);
 
 void skeyBleKbdSnapshotPairPrompt(BlePairPromptSnapshot& out);
 bool skeyBleKbdSubmitPairDecision(uint32_t expectedSeq, bool approve);
-void skeyBleKbdCancelPairPrompt();
+void skeyBleKbdCancelPairPrompt(bool triggerCooldown = false);
 
 #endif // SKEY_BLE_KBD_H

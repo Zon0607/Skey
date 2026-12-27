@@ -916,6 +916,8 @@ void noteRcFailure() {
   if (rcFailCount >= MAX_RC_FAIL_WIPE) {
     rcWipePending = true;
     rcWipeWaitRelease = true;
+    skeyBleKbdCancelPairPrompt(false);
+    skeyBleKbdStop();
   }
   if (!saveFailCounts()) showFatalError("NVS lock save err");
 }
@@ -3217,7 +3219,8 @@ void drawFillMenu() {
     "3. Acct+PW (Tab)",
     "4. TOTP Code"
   };
-  const bool canToggle = (cfg.usbMode != USB_MODE_FIDO_ONLY && isBleAutoTypeActive());
+  const bool canToggle = (cfg.usbMode != USB_MODE_FIDO_ONLY &&
+                          (activeFillOverBle || isBleAutoTypeActive()));
   u8g2.setFont(u8g2_font_6x10_tf);
   if (canToggle) {
     u8g2.drawStr(4, 10, activeFillOverBle ? "MODE [BT]  K4:USB" : "MODE [USB] K4:BT");
@@ -3411,7 +3414,7 @@ void drawSysMenu() {
       if (!cfg.bleKbdEnabled) snprintf(pBuf, sizeof(pBuf), "[OFF]");
       else if (rem > 0) snprintf(pBuf, sizeof(pBuf), "[%lus]", (unsigned long)rem);
       else if (bleBondCnt >= CONFIG_BT_NIMBLE_MAX_BONDS) snprintf(pBuf, sizeof(pBuf), "[Full]");
-      else snprintf(pBuf, sizeof(pBuf), "[Open]");
+      else snprintf(pBuf, sizeof(pBuf), "[Ready]");
       u8g2.drawStr(3, row.y, labels[row.sel]);
       int lw = u8g2.getStrWidth(pBuf);
       u8g2.drawStr(115 - lw, row.y, pBuf);
@@ -6185,18 +6188,14 @@ void setup() {
   markOledDirty();
   if (!cfg.isInitialized) {
     if (LittleFS.exists("/vault.json") || LittleFS.exists("/vault.restore") ||
-        g_fidoStore.hasUsageState() || pinLocked || pinFailCount > 0 ||
+        g_fidoStore.hasUsageState() || skeyBleKbdHasNvsBonds() ||
+        pinLocked || pinFailCount > 0 ||
         rcFailCount > 0 || rcWipePending || pinLockEndEpoch != 0 || rcLockEndEpoch != 0) {
       showFatalError("Config missing");
     }
     currentMode = MODE_FIRST_BOOT;
   }
-  skeyBleKbdSetPairAllowCallback([]() -> bool {
-    return cfg.isInitialized && !pinLocked && !rcWipePending &&
-           !isLockActive(pinLockUntil, millis()) &&
-           !webServerRunning && !isFidoPromptActive() && !g_webUsbPromptActive &&
-           (currentMode == MODE_BROWSE || currentMode == MODE_SYS_MENU);
-  });
+  skeyBleKbdSetPairAllowed(false);
   if (canRunBleKbd()) {
     skeyBleKbdStart();
   }
@@ -6248,6 +6247,11 @@ void loop() {
 
   // ── RC 50 次失敗待確認清除（必須在阻塞式 getButton() 之前處理）────
   if (rcWipePending || currentMode == MODE_RC_WIPE) {
+    skeyBleKbdSetPairAllowed(false);
+    if (skeyBleKbdIsRunning()) {
+      skeyBleKbdCancelPairPrompt(false);
+      skeyBleKbdStop();
+    }
     if (webServerRunning) { delay(150); stopWebServer(); }
     currentMode = MODE_RC_WIPE;
 
@@ -6285,6 +6289,9 @@ void loop() {
         recordActivity();
         currentMode = pinLocked ? MODE_PIN_LOCKED : MODE_BROWSE;
         lastDrawnMode = -1;
+        if (canRunBleKbd() && !skeyBleKbdIsRunning()) {
+          skeyBleKbdStart();
+        }
         markOledDirty();
         feedback(50, 0xFF6600);
         return;
@@ -6426,8 +6433,12 @@ void loop() {
   }
 
   // ── BLE Secure Connections 配對確認攔截 ──
-  if (pinLocked || isLockActive(pinLockUntil, millis())) {
-    skeyBleKbdCancelPairPrompt();
+  bool canPromptBle = canRunBleKbd() && !isFidoPromptActive() && !g_webUsbPromptActive &&
+                      (currentMode == MODE_BROWSE || currentMode == MODE_SYS_MENU ||
+                       currentMode == MODE_BLE_PAIR_PROMPT);
+  skeyBleKbdSetPairAllowed(canPromptBle);
+  if (!canPromptBle) {
+    skeyBleKbdCancelPairPrompt(false);
   }
   static SystemMode bleReturnMode = MODE_BROWSE;
   static uint32_t bleDrawnSeq = 0;
@@ -6436,7 +6447,8 @@ void loop() {
   static bool bleWaitRelease = false;
   BlePairPromptSnapshot bleSnap;
   skeyBleKbdSnapshotPairPrompt(bleSnap);
-  if (bleSnap.active && (currentMode != MODE_BLE_PAIR_PROMPT || bleSnap.seq != bleDrawnSeq)) {
+  if (canPromptBle && bleSnap.active &&
+      (currentMode != MODE_BLE_PAIR_PROMPT || bleSnap.seq != bleDrawnSeq)) {
     if (currentMode != MODE_BLE_PAIR_PROMPT) bleReturnMode = currentMode;
     currentMode = MODE_BLE_PAIR_PROMPT;
     bleDrawnSeq = bleSnap.seq;
@@ -6464,7 +6476,7 @@ void loop() {
     uint32_t nowBleMs = static_cast<uint32_t>(millis());
     int32_t remBleMs = static_cast<int32_t>(bleSnap.deadlineMs - nowBleMs);
     if (!bleSnap.needConfirm && remBleMs <= 0) {
-      skeyBleKbdCancelPairPrompt();
+      skeyBleKbdCancelPairPrompt(true);
       currentMode = bleReturnMode;
       lastDrawnMode = -1;
       markOledDirty();
@@ -6504,7 +6516,7 @@ void loop() {
     }
     if (e.val == KEY_VAL_DEL || e.val == KEY_VAL_BACK) {
       skeyBleKbdSubmitPairDecision(bleDrawnSeq, false);
-      skeyBleKbdCancelPairPrompt();
+      skeyBleKbdCancelPairPrompt(true);
       currentMode = bleReturnMode;
       lastDrawnMode = -1;
       markOledDirty();
@@ -6823,7 +6835,8 @@ void loop() {
   case MODE_FILL_MENU:
     if (e.val == '1') fillMenuSel = (fillMenuSel - 1 + FILL_MENU_COUNT) % FILL_MENU_COUNT;
     else if (e.val == '2') fillMenuSel = (fillMenuSel + 1) % FILL_MENU_COUNT;
-    else if (e.val == KEY_VAL_DEL && cfg.usbMode != USB_MODE_FIDO_ONLY && isBleAutoTypeActive()) {
+    else if (e.val == KEY_VAL_DEL && cfg.usbMode != USB_MODE_FIDO_ONLY &&
+             (activeFillOverBle || isBleAutoTypeActive())) {
       activeFillOverBle = !activeFillOverBle;
       markOledDirty();
       feedback(20, 0);
@@ -7260,8 +7273,10 @@ void loop() {
               ok = false;
             } else if (wantOn) {
               ok = skeyBleKbdStart();
-              if (ok && skeyBleKbdBondCount() == 0) {
-                skeyBleKbdOpenPairWindow(60000UL);
+              if (ok) {
+                int bc = skeyBleKbdBondCount();
+                if (bc == 0) ok = skeyBleKbdOpenPairWindow(60000UL);
+                else if (bc < 0) ok = false;
               }
             } else {
               skeyBleKbdStop();
@@ -7346,6 +7361,9 @@ void loop() {
   }
   if (currentMode != MODE_BROWSE) {
     setFidoPromptAllowed(false);
+  }
+  if (currentMode != MODE_BROWSE && currentMode != MODE_SYS_MENU) {
+    skeyBleKbdSetPairAllowed(false);
   }
 
   // ── 繪製 ──────────────────────────────────────────────────────
