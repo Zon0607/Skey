@@ -47,12 +47,12 @@ SKey 是一款完全離線的硬體密碼管理裝置，以 ESP32-S3 為核心�
   - 純 CTAP2.1（不含舊版 U2F），支援 `MakeCredential`、`GetAssertion`、`GetNextAssertion`、`Selection`、`Reset`（開機 10 秒內獨立清除 FIDO 區，不影響帳密與 TOTP）。
   - 完整 **`ClientPIN`（Protocol 2 / 1）**：3 次錯誤斷電鎖定、8 次錯誤永久鎖定。
   - **加密 Resident Keys（Passkeys，最多 64 筆）**：支援 `credProtect` (1–3) 與 **`hmac-secret`** 擴充（磁碟／密碼庫硬體解鎖）。
-  - **`CredentialManagement (0x0A)`**：支援 Chrome / Edge / OS 原生管理頁面列舉 RP、檢視／更新／刪除憑證。
+  - **`CredentialManagement (0x0A)`**：實作標準 CTAP2.1 憑證管理協定，可搭配支援該協定的工具／系統介面（如 `fido2-token`、macOS / Linux Chrome）；Windows 上瀏覽器內建管理頁未必顯示外接金鑰，建議直接透過本機 OLED `Passkeys` 列表或 WebUSB 管理頁檢視與刪除。
   - **`FIDO Backup` 雙策略**（僅 RK 為空時可切換）：預設 `Hardware-Bound`（不可匯出、單調遞增 `signCount`）或 `Exportable Seed`（允許加密備份還原、固定 `signCount = 0`）。
   - **OLED `Passkeys` 列表與自動鑰匙圖示**：System Menu → `Passkeys` 可檢視已收錄 Passkey 與對應 Vault 帳號，主畫面 TOTP/帳密自動偵測並顯示鑰匙圖示。
 - **WebUSB 免驅 PC 管理頁（[web/skey-web.html](web/skey-web.html)）**：
   - 線上管理頁：[https://zon0607.github.io/Skey/](https://zon0607.github.io/Skey/)（純靜態零外部依賴，亦可透過 System Menu → `USB Notify` 開關插拔通知，預設開啟）。
-  - 單檔離線零 CDN，支援鍵盤／觸控 PIN 解鎖、自動 UTC 校時、即時搜尋與排序、16 碼密碼產生、15 秒倒數明文顯示＋複製、單筆刪除 Passkey、透過 USB 修改裝置 PIN，以及 **端對端加密備份／還原（`.skeybak`，PBKDF2-SHA256 200,000 次 + AES-256-GCM）**。
+  - 單檔離線零 CDN，支援鍵盤／觸控 PIN 解鎖、自動 UTC 校時、即時搜尋與排序、16 碼密碼產生、15 秒倒數明文顯示＋複製、單筆刪除 Passkey、透過 USB 修改裝置 PIN，以及 **端對端加密備份／還原（`.skeybak`，PBKDF2-SHA256 600,000 次 + AES-256-GCM，密碼至少 12 字元，解密端向下相容舊版 200,000 次備份）**。
   - WebUSB 需在安全環境（`https://` 或 `localhost`）開啟，本機啟動範例：
     ```bash
     python3 -m http.server 8080 --directory web
@@ -70,7 +70,7 @@ SKey 是一款完全離線的硬體密碼管理裝置，以 ESP32-S3 為核心�
   python3 scripts/skey_check.py
 
   # 空機／測試機完整驗證（新增並自動刪除臨時測試帳號、DS3231 校時、.skeybak 加解密往返）
-  python3 scripts/skey_check.py --full --pin 1234
+  python3 scripts/skey_check.py --full --pin 123A
 
   # 無硬體離線自測腳本本身
   python3 scripts/skey_check.py --selftest
@@ -207,6 +207,8 @@ pio device monitor --baud 921600
 ```
 
 > ⚠️ Recovery Code 僅顯示一次，明文不儲存，請務必抄下保存於安全處。
+
+> 🔐 **立即設定 FIDO2 PIN**：開機設定的 **4 碼裝置 PIN（`1/2/3/A/B/C`）與 FIDO2 PIN 是完全獨立的**。初始化完成後，請立即在**受信任的電腦**透過「Windows 設定 → 帳戶 → 登入選項 → 安全性金鑰」（或首次註冊 Passkey 時）建立 FIDO2 PIN，避免未受信任的主機搶先設定。
 
 ---
 
@@ -372,6 +374,47 @@ SKey is a fully offline hardware password manager powered by the ESP32-S3 microc
 
 ---
 
+### v3.0 Overview (FIDO2 / WebUSB / Redesigned Web UI)
+
+- **Dual USB Modes (System Menu → `USB Mode`)**:
+  - **`Hybrid (KBD+FIDO)` (Default)**: Exposes **HID Keyboard**, **WebUSB vendor interface**, and **FIDO2 CTAPHID** (3 interfaces) simultaneously for Passkey sign-in, auto-fill/TOTP typing, and WebUSB management.
+  - **`FIDO-Only`**: Exposes **WebUSB + FIDO2** (2 interfaces) as a compatibility fallback for mobile OTG hosts that dislike 3-interface composites.
+- **FIDO2 / CTAP2.1 Hardware Passkeys**:
+  - Pure CTAP2.1 (no legacy U2F), supporting `MakeCredential`, `GetAssertion`, `GetNextAssertion`, `Selection`, and `Reset` (independent FIDO wipe within 10s of boot without touching Vault accounts/TOTP).
+  - Full **`ClientPIN` (Protocol 2 / 1)**: 3 consecutive errors trigger power-cycle lockout; 8 errors trigger permanent lockout.
+  - **Encrypted Resident Keys (Passkeys, up to 64)**: Supports `credProtect` (1–3) and the **`hmac-secret`** extension.
+  - **`CredentialManagement (0x0A)`**: Implements the standard CTAP2.1 credential management protocol for compatible tools/OS interfaces (e.g., `fido2-token`, macOS/Linux Chrome). On Windows, browser built-in Passkey managers may not display external security keys—use the on-device OLED `Passkeys` list or the WebUSB console to view and delete them.
+  - **`FIDO Backup` Policy** (changeable only when RK count is 0): Defaults to `Hardware-Bound` (non-exportable, monotonic `signCount`), with an optional `Exportable Seed` mode for end-to-end encrypted backup/restore.
+  - **On-device `Passkeys` List & Key Icon**: System Menu → `Passkeys` lists stored Passkeys and linked Vault accounts; the main TOTP/account browser shows a key icon when a matching Passkey is detected.
+- **Driverless WebUSB PC Console ([web/skey-web.html](web/skey-web.html))**:
+  - Hosted at [https://zon0607.github.io/Skey/](https://zon0607.github.io/Skey/) (static, zero external dependencies; plug-in notification can be toggled via System Menu → `USB Notify`, enabled by default).
+  - Supports PIN unlock, automatic UTC time sync, live search & reordering, 16-char password generation, 15s timed secret reveal/copy, per-Passkey deletion, USB device PIN changes, and **end-to-end encrypted `.skeybak` backup/restore (PBKDF2-SHA256 600,000 iterations + AES-256-GCM, min 12-char password; decryption remains backward-compatible with legacy 200,000-iteration backups)**.
+  - WebUSB requires a secure context (`https://` or `localhost`):
+    ```bash
+    python3 -m http.server 8080 --directory web
+    # Open http://localhost:8080/skey-web.html in Chrome / Edge
+    ```
+- **Linux Permissions ([udev/99-skey-fido.rules](udev/99-skey-fido.rules))**:
+  ```bash
+  sudo cp udev/99-skey-fido.rules /etc/udev/rules.d/
+  sudo udevadm control --reload-rules && sudo udevadm trigger
+  ```
+- **Boot Cryptographic Self-Test (POST / KAT)**: Runs Known-Answer Tests before loading master keys (TRNG, SHA-256, HMAC-SHA-256, AES-256-GCM including tamper rejection, P-256 public key/ECDH/ECDSA sign & verify) and halts fail-closed on failure; reported via WebUSB `info` (`postOk: true`).
+- **PC Diagnostic Script ([scripts/skey_check.py](scripts/skey_check.py))**:
+  ```bash
+  # Default read-only check (safe for daily-driver devices)
+  python3 scripts/skey_check.py
+
+  # Full QA on blank/test devices (temporary account CRUD, DS3231 sync, .skeybak round-trip)
+  python3 scripts/skey_check.py --full --pin 123A
+
+  # Offline self-test without hardware
+  python3 scripts/skey_check.py --selftest
+  ```
+- **Redesigned Wi-Fi AP Portal & Two-Page OLED**: Dark glassmorphic UI with live search, smooth DOM reordering, 15s timed reveal, and toast alerts. The device AP screen uses two pages (`K1/K2` to toggle: Page 1 quiet-zone QR Code, Page 2 SSID/password) and adds an `AP Pass` mode switch (random 8-char password per session by default, or fixed bound password requiring `K3` physical confirmation on login).
+
+---
+
 ### Bill of Materials (BOM)
 
 | Component | Specifications | Qty | Purpose | Reference Purchase Link |
@@ -506,6 +549,8 @@ Enter Main UI
 ```
 
 > ⚠️ The Recovery Code is only displayed once and its plain text is never stored. Please ensure you document it and store it in a safe place.
+
+> 🔐 **Set Your FIDO2 PIN Immediately**: The **4-character device PIN (`1/2/3/A/B/C`) and the FIDO2 PIN are completely independent**. Immediately after initial setup, connect to a **trusted computer** and set your FIDO2 PIN via OS security-key settings (e.g., Windows Settings → Accounts → Sign-in options → Security key) or during your first Passkey registration, so an untrusted host cannot claim it first.
 
 ---
 
