@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 Zon0607
 """SKey Pro v3.0 M0 — CTAPHID USB Dual-HID PoC Verification Script.
 
