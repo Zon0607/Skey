@@ -98,9 +98,10 @@ GPIO 18 ───────── K4
 
 ESP32-S3          震動馬達電路
 GPIO 13 ──[10kΩ]── NPN Base  （早期 v1.0 接線為 GPIO 4，可於 include/pin_config.h 調整）
-                   NPN Collector ── 馬達(+) ── 3.3V
+                   NPN Collector ── 馬達(-)
+                   3.3V          ── 馬達(+)
                    NPN Emitter   ── GND
-                   二極體並聯於馬達兩端（陰極接+）
+                   二極體並聯於馬達兩端（陰極/銀環接 3.3V）
 
 ```
 
